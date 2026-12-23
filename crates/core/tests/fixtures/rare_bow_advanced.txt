@@ -1,0 +1,34 @@
+Item Class: Bows
+Rarity: Rare
+Demon Volley
+Dualstring Bow
+--------
+Quality: +20% (augmented)
+Physical Damage: 40-75 (augmented)
+Elemental Damage: 12-24
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.15
+--------
+Requirements:
+Level: 28
+Dex: 68
+--------
+Sockets: S S
+--------
+Item Level: 34
+--------
+{ Implicit Modifier — Projectile }
+Bow Attacks have 100(100-100)% Surpassing chance to fire an additional Projectile (implicit)
+--------
+{ Prefix Modifier "Heavy" (Tier: 6) — Damage, Physical }
+19(15-19)% increased Physical Damage
+{ Suffix Modifier "of the Sniper" (Tier: 5) — Attack }
++20(15-25) to Accuracy Rating
+{ Prefix Modifier "Catalysing" (Tier: 5) — Elemental, Damage, Attack }
+19(15-22)% increased Elemental Damage with Attacks
+{ Suffix Modifier "of the Worthy" (Tier: 4) }
+15(10-15)% reduced Attribute Requirements
+{ Suffix Modifier "of the Fox" (Tier: 7) — Attribute }
++17(13-17) to Dexterity
+{ Suffix Modifier "of the Leech" (Tier: 6) — Life, Attack }
+Grants 2(2-3) Life per Enemy Hit

@@ -1,0 +1,14 @@
+Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 15
+Cast Time: 0.70s
+--------
+Requirements:
+Level: 64
+Int: 145
+--------
+Launches unpredictable sparks that move randomly until they hit an enemy or expire.
+--------
+Place into an empty Skill Socket.

@@ -1,0 +1,18 @@
+Item Class: Bows
+Rarity: Magic
+Heavy Dualstring Bow of the Fox
+--------
+Physical Damage: 32-60 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.15
+--------
+Requirements:
+Level: 28
+Dex: 68
+--------
+Item Level: 42
+--------
+Bow Attacks have 100% Surpassing chance to fire an additional Projectile (implicit)
+--------
+24% increased Physical Damage
++19 to Dexterity

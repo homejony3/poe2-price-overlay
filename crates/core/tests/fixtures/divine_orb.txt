@@ -1,0 +1,9 @@
+Item Class: Stackable Currency
+Rarity: Currency
+Divine Orb
+--------
+Stack Size: 1/20
+--------
+Randomises the numeric values of modifiers on an item
+--------
+Right click this item then left click an item to apply it.

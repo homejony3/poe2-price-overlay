@@ -1,0 +1,10 @@
+Item Class: Body Armours
+Rarity: Rare
+Dread Shell
+Expert Hexer's Robe
+--------
+Energy Shield: 310
+--------
+Item Level: 80
+--------
+Unidentified

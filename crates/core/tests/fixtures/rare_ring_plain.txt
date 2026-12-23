@@ -1,0 +1,17 @@
+Item Class: Rings
+Rarity: Rare
+Viper Loop
+Ruby Ring
+--------
+Requirements:
+Level: 44
+--------
+Item Level: 68
+--------
++28% to Fire Resistance (implicit)
+--------
++62 to maximum Life
++35% to Cold Resistance
++29% to Lightning Resistance
++18 to Intelligence
++14% to all Elemental Resistances
