@@ -1,5 +1,4 @@
 use crate::config::AppConfig;
-use crate::hud::{BadgeTier, HudBadge, HudController, InventoryGrid};
 use crate::tray;
 use crate::win;
 use egui::{Color32, RichText, Stroke, Vec2};
@@ -12,7 +11,6 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +24,6 @@ pub enum Tab {
 pub struct SessionJob {
     pub id: u64,
     pub item: ParsedItem,
-    pub cell: Option<(u8, u8)>,
 }
 
 #[derive(Debug)]
@@ -34,23 +31,20 @@ pub enum AppEvent {
     PriceCheck {
         raw_text: String,
         game_hwnd: Option<isize>,
-        cursor: Option<(i32, i32)>,
     },
     PriceResult {
         seq: u64,
         result: PriceResult,
-        cell: Option<(u8, u8)>,
     },
     SessionQueued {
         id: u64,
         item: ParsedItem,
         raw_text: String,
-        cell: Option<(u8, u8)>,
+        instant: PriceResult,
     },
     SessionPriced {
         id: u64,
         result: PriceResult,
-        cell: Option<(u8, u8)>,
     },
     MarketRefreshed {
         stats_count: usize,
@@ -59,13 +53,13 @@ pub enum AppEvent {
         leagues: Vec<String>,
         error: Option<String>,
     },
+    TrendsSynced {
+        added: usize,
+        total: usize,
+        error: Option<String>,
+    },
     FocusTab(Option<Tab>),
     ClearSession,
-    CapturedCorner {
-        top_left: bool,
-        x: i32,
-        y: i32,
-    },
     Toast(String),
     Quit,
 }
@@ -81,7 +75,6 @@ pub struct SessionEntry {
     pub recommendation: String,
     pub source: Option<PriceSource>,
     pub raw_text: String,
-    pub cell: Option<(u8, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,33 +83,6 @@ pub enum SessionItemStatus {
     Pricing,
     Done,
     Error(String),
-}
-
-pub fn badge_from_result(result: &PriceResult, narrow_threshold_ex: f64) -> HudBadge {
-    let item_name = result.item.display_name();
-    if result.error.is_some() || result.estimate.confidence == Confidence::None {
-        return HudBadge {
-            text: "?".to_string(),
-            tier: BadgeTier::Uncertain,
-            item_name,
-        };
-    }
-    let price_ex = result.estimate.list_price_ex;
-    let text = format_price_short(price_ex, result.divine_in_ex);
-    let tier = if result.recommendation.contains("Vendor") {
-        BadgeTier::Vendor
-    } else if price_ex >= narrow_threshold_ex {
-        BadgeTier::HighValue
-    } else if result.estimate.confidence == Confidence::Low {
-        BadgeTier::Uncertain
-    } else {
-        BadgeTier::Sell
-    };
-    HudBadge {
-        text,
-        tier,
-        item_name,
-    }
 }
 
 pub struct OverlayApp {
@@ -131,7 +97,6 @@ pub struct OverlayApp {
     pub hwnd: Arc<AtomicIsize>,
     pub capture_enabled: Arc<AtomicBool>,
     pub restore_clipboard: Arc<AtomicBool>,
-    pub hud: HudController,
 
     active_tab: Tab,
     last_game_hwnd: Option<isize>,
@@ -157,12 +122,12 @@ pub struct OverlayApp {
     available_leagues: Vec<String>,
     stats_count: usize,
     ninja_count: usize,
+    obs_count: usize,
     divine_in_ex: Option<f64>,
     ninja_last_update: String,
     market_refreshing: bool,
+    trends_syncing: bool,
     settings_msg: Option<String>,
-    calibration_preview: bool,
-    capture_corner_pending: Option<&'static str>,
 }
 
 impl OverlayApp {
@@ -178,7 +143,6 @@ impl OverlayApp {
         hwnd: Arc<AtomicIsize>,
         capture_enabled: Arc<AtomicBool>,
         restore_clipboard: Arc<AtomicBool>,
-        hud: HudController,
         tx: Sender<AppEvent>,
         rx: Receiver<AppEvent>,
         startup_warning: Option<String>,
@@ -191,6 +155,7 @@ impl OverlayApp {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .total_stats;
+        let obs_count = engine.observation_count();
         let (ninja_count, divine_in_ex, ninja_last_update) = {
             let n = engine.ninja.read().unwrap_or_else(|e| e.into_inner());
             let upd = n
@@ -226,7 +191,6 @@ impl OverlayApp {
             hwnd,
             capture_enabled,
             restore_clipboard,
-            hud,
             active_tab: Tab::Settings,
             last_game_hwnd: None,
             was_focused: false,
@@ -245,12 +209,12 @@ impl OverlayApp {
             available_leagues: leagues_dedup,
             stats_count,
             ninja_count,
+            obs_count,
             divine_in_ex,
             ninja_last_update,
             market_refreshing: false,
+            trends_syncing: false,
             settings_msg: None,
-            calibration_preview: false,
-            capture_corner_pending: None,
         };
 
         app.trigger_market_refresh(false, ctx);
@@ -266,17 +230,6 @@ impl OverlayApp {
 
     fn set_toast(&mut self, msg: impl Into<String>, secs: u64) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(secs)));
-    }
-
-    fn update_hud_summary(&self) {
-        let count = self.session_items.len();
-        let total_list: f64 = self.session_items.iter().filter_map(|e| e.list_price_ex).sum();
-        let total_text = if total_list > 0.0 {
-            format_price_short(total_list, self.divine_in_ex)
-        } else {
-            String::new()
-        };
-        self.hud.set_session_summary(count, total_text);
     }
 
     fn trigger_market_refresh(&mut self, force: bool, ctx: egui::Context) {
@@ -332,6 +285,35 @@ impl OverlayApp {
         });
     }
 
+    fn trigger_sync_trends(&mut self, ctx: egui::Context) {
+        if self.trends_syncing {
+            return;
+        }
+        self.trends_syncing = true;
+        self.settings_msg = Some("Syncing market trends (5 small Trade API queries)...".to_string());
+        let engine = self.current_engine();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match engine.sync_market_trends().await {
+                Ok((added, total)) => {
+                    let _ = tx.send(AppEvent::TrendsSynced {
+                        added,
+                        total,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::TrendsSynced {
+                        added: 0,
+                        total: engine.observation_count(),
+                        error: Some(err),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn start_price_check(
         &mut self,
         item: ParsedItem,
@@ -339,50 +321,52 @@ impl OverlayApp {
         overrides: Option<Vec<FilterRow>>,
         ctx: &egui::Context,
         also_add_to_session: bool,
-        cell: Option<(u8, u8)>,
+        force_live: bool,
     ) {
         self.active_tab = Tab::Item;
         self.current_seq += 1;
         let seq = self.current_seq;
-        self.loading = true;
         self.current_mode = mode;
         self.current_item = Some(item.clone());
-        if overrides.is_none() {
-            self.editable_filters.clear();
-        }
         self.paste_error = None;
 
-        if also_add_to_session {
-            self.enqueue_session_item(item.clone(), item.raw_text.clone(), false, cell);
+        let engine = self.current_engine();
+
+        // 1. Frame-1 instant local estimate (< 5 ms).
+        let instant = engine.predict_instant(&item, mode);
+        if overrides.is_none() {
+            self.editable_filters = instant.filters.clone();
         }
-        if let Some(c) = cell {
-            self.hud.set_badge(
-                c,
-                HudBadge {
-                    text: "...".to_string(),
-                    tier: BadgeTier::Pending,
-                    item_name: item.display_name(),
-                },
-            );
+        self.divine_in_ex = instant.divine_in_ex.or(self.divine_in_ex);
+        if also_add_to_session {
+            self.enqueue_session_item(item.clone(), item.raw_text.clone(), false);
+            self.apply_result_to_session(&item.raw_text, &instant);
+        }
+        let is_ninja = instant.source == PriceSource::Ninja;
+        self.current_result = Some(instant);
+
+        // 2. Ninja prices need no live trade search.
+        if is_ninja && overrides.is_none() {
+            self.loading = false;
+            return;
         }
 
-        let engine = self.current_engine();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.clone();
-        self.rt.spawn(async move {
-            let result = engine.check(item, mode, overrides).await;
-            let _ = tx.send(AppEvent::PriceResult { seq, result, cell });
-            ctx_clone.request_repaint();
-        });
+        // 3. Optionally refine live via Trade API.
+        if force_live || self.config.auto_live_search {
+            self.loading = true;
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+            self.rt.spawn(async move {
+                let result = engine.check(item, mode, overrides).await;
+                let _ = tx.send(AppEvent::PriceResult { seq, result });
+                ctx_clone.request_repaint();
+            });
+        } else {
+            self.loading = false;
+        }
     }
 
-    fn enqueue_session_item(
-        &mut self,
-        item: ParsedItem,
-        raw_text: String,
-        auto_queue: bool,
-        cell: Option<(u8, u8)>,
-    ) {
+    fn enqueue_session_item(&mut self, item: ParsedItem, raw_text: String, auto_queue: bool) {
         if self.session_items.iter().any(|e| e.raw_text == raw_text) {
             return;
         }
@@ -403,12 +387,10 @@ impl OverlayApp {
             recommendation: "Queued...".to_string(),
             source: None,
             raw_text,
-            cell,
         });
         if auto_queue && self.config.auto_price_session {
-            let _ = self.session_queue_tx.send(SessionJob { id, item, cell });
+            let _ = self.session_queue_tx.send(SessionJob { id, item });
         }
-        self.update_hud_summary();
     }
 
     fn apply_result_to_session(&mut self, raw_text: &str, result: &PriceResult) {
@@ -426,7 +408,6 @@ impl OverlayApp {
             entry.recommendation = result.recommendation.clone();
             entry.source = Some(result.source);
         }
-        self.update_hud_summary();
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -435,12 +416,10 @@ impl OverlayApp {
                 AppEvent::PriceCheck {
                     raw_text,
                     game_hwnd,
-                    cursor,
                 } => {
                     if game_hwnd.is_some() {
                         self.last_game_hwnd = game_hwnd;
                     }
-                    let cell = cursor.and_then(|(cx, cy)| self.hud.grid().cell_at(cx, cy));
                     let bases = self.current_engine().base_types();
                     match parse_item_text_with_bases(&raw_text, &bases) {
                         Ok(item) => {
@@ -450,7 +429,7 @@ impl OverlayApp {
                                 None,
                                 ctx,
                                 true,
-                                cell,
+                                false,
                             );
                         }
                         Err(err) => {
@@ -458,11 +437,8 @@ impl OverlayApp {
                         }
                     }
                 }
-                AppEvent::PriceResult { seq, result, cell } => {
-                    if let Some(c) = cell {
-                        self.hud
-                            .set_badge(c, badge_from_result(&result, self.config.narrow_threshold_ex));
-                    }
+                AppEvent::PriceResult { seq, result } => {
+                    self.obs_count = self.current_engine().observation_count();
                     if seq == self.current_seq {
                         self.loading = false;
                         self.editable_filters = result.filters.clone();
@@ -477,25 +453,30 @@ impl OverlayApp {
                     id,
                     item,
                     raw_text,
-                    cell,
+                    instant,
                 } => {
                     if !self.session_items.iter().any(|e| e.raw_text == raw_text) {
                         self.session_items.push(SessionEntry {
                             id,
                             item,
-                            status: SessionItemStatus::Pricing,
-                            list_price_ex: None,
-                            quick_sell_ex: None,
-                            confidence: Confidence::None,
-                            recommendation: "Pricing...".to_string(),
-                            source: None,
+                            status: if instant.source == PriceSource::Ninja {
+                                SessionItemStatus::Done
+                            } else {
+                                SessionItemStatus::Pricing
+                            },
+                            list_price_ex: (instant.estimate.list_price_ex > 0.0)
+                                .then_some(instant.estimate.list_price_ex),
+                            quick_sell_ex: (instant.estimate.quick_sell_ex > 0.0)
+                                .then_some(instant.estimate.quick_sell_ex),
+                            confidence: instant.estimate.confidence,
+                            recommendation: instant.recommendation,
+                            source: Some(instant.source),
                             raw_text,
-                            cell,
                         });
-                        self.update_hud_summary();
                     }
                 }
-                AppEvent::SessionPriced { id, result, cell } => {
+                AppEvent::SessionPriced { id, result } => {
+                    self.obs_count = self.current_engine().observation_count();
                     self.divine_in_ex = result.divine_in_ex.or(self.divine_in_ex);
                     if let Some(entry) = self.session_items.iter_mut().find(|e| e.id == id) {
                         entry.status = if let Some(err) = &result.error {
@@ -508,14 +489,9 @@ impl OverlayApp {
                         entry.quick_sell_ex = (result.estimate.quick_sell_ex > 0.0)
                             .then_some(result.estimate.quick_sell_ex);
                         entry.confidence = result.estimate.confidence;
-                        entry.recommendation = result.recommendation.clone();
+                        entry.recommendation = result.recommendation;
                         entry.source = Some(result.source);
                     }
-                    if let Some(c) = cell {
-                        self.hud
-                            .set_badge(c, badge_from_result(&result, self.config.narrow_threshold_ex));
-                    }
-                    self.update_hud_summary();
                 }
                 AppEvent::MarketRefreshed {
                     stats_count,
@@ -544,6 +520,21 @@ impl OverlayApp {
                         )),
                     };
                 }
+                AppEvent::TrendsSynced {
+                    added,
+                    total,
+                    error,
+                } => {
+                    self.trends_syncing = false;
+                    self.obs_count = total;
+                    self.settings_msg = match error {
+                        Some(e) => Some(format!("Trend sync error: {}", e)),
+                        None => Some(format!(
+                            "Synced +{} listings ({} total in local trend DB).",
+                            added, total
+                        )),
+                    };
+                }
                 AppEvent::FocusTab(tab_opt) => {
                     if let Some(t) = tab_opt {
                         self.active_tab = t;
@@ -552,38 +543,6 @@ impl OverlayApp {
                 AppEvent::ClearSession => {
                     self.session_items.clear();
                     self.last_export_msg = None;
-                    self.hud.clear_badges();
-                }
-                AppEvent::CapturedCorner { top_left, x, y } => {
-                    self.capture_corner_pending = None;
-                    let g = self.hud.grid();
-                    if top_left {
-                        let right = g.left + g.width;
-                        let bottom = g.top + g.height;
-                        self.config.inv_grid_left = x;
-                        self.config.inv_grid_top = y;
-                        self.config.inv_grid_width = (right - x).max(120);
-                        self.config.inv_grid_height = (bottom - y).max(60);
-                        self.set_toast(format!("Captured Top-Left: ({}, {})", x, y), 3);
-                    } else {
-                        let cur_left = if self.config.inv_grid_width > 0 {
-                            self.config.inv_grid_left
-                        } else {
-                            g.left
-                        };
-                        let cur_top = if self.config.inv_grid_height > 0 {
-                            self.config.inv_grid_top
-                        } else {
-                            g.top
-                        };
-                        self.config.inv_grid_left = cur_left;
-                        self.config.inv_grid_top = cur_top;
-                        self.config.inv_grid_width = (x - cur_left).max(120);
-                        self.config.inv_grid_height = (y - cur_top).max(60);
-                        self.set_toast(format!("Captured Bottom-Right: ({}, {})", x, y), 3);
-                    }
-                    self.apply_grid_to_hud();
-                    let _ = self.config.save();
                 }
                 AppEvent::Toast(msg) => {
                     self.set_toast(msg, 3);
@@ -594,35 +553,6 @@ impl OverlayApp {
                 }
             }
         }
-    }
-
-    fn apply_grid_to_hud(&self) {
-        let g = InventoryGrid::from_config_or_auto(
-            self.config.inv_grid_left,
-            self.config.inv_grid_top,
-            self.config.inv_grid_width,
-            self.config.inv_grid_height,
-        );
-        self.hud.set_grid(g);
-    }
-
-    fn start_corner_capture(&mut self, top_left: bool, ctx: &egui::Context) {
-        self.capture_corner_pending = Some(if top_left { "top-left" } else { "bottom-right" });
-        self.set_toast(
-            format!(
-                "Hover the {} corner of PoE2 inventory in 3s...",
-                if top_left { "top-left" } else { "bottom-right" }
-            ),
-            4,
-        );
-        let tx = self.tx.clone();
-        let ctx_c = ctx.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(3));
-            let (x, y) = win::cursor_pos();
-            let _ = tx.send(AppEvent::CapturedCorner { top_left, x, y });
-            ctx_c.request_repaint();
-        });
     }
 
     fn hide_window(&mut self, restore_game_focus: bool) {
@@ -682,8 +612,6 @@ impl OverlayApp {
         let cache_dir = app_data_dir().join("cache");
         self.restore_clipboard
             .store(self.config.restore_clipboard, Ordering::Relaxed);
-        self.hud.set_enabled(self.config.hud_enabled);
-        self.apply_grid_to_hud();
         let new_engine = Arc::new(PriceEngine::new(
             self.trade.clone(),
             stats,
@@ -788,14 +716,6 @@ impl OverlayApp {
 
                 ui.add_space(6.0);
 
-                if self.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Checking {} market...", self.current_mode.label()));
-                    });
-                    ui.add_space(6.0);
-                }
-
                 if let Some(res) = self.current_result.clone() {
                     let est = &res.estimate;
                     egui::Frame::new()
@@ -820,6 +740,15 @@ impl OverlayApp {
                                 ui.add_space(8.0);
                                 let conf_col = confidence_color(est.confidence);
                                 ui.colored_label(conf_col, format!("[{}]", est.confidence.label()));
+                                if self.loading {
+                                    ui.add_space(6.0);
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Refining with live trade...")
+                                            .small()
+                                            .color(Color32::from_rgb(155, 185, 230)),
+                                    );
+                                }
                             });
                             ui.label(format!(
                                 "Quick: {}  →  High: {}   •   {}/{} listings   •   {}",
@@ -869,7 +798,7 @@ impl OverlayApp {
                                 None,
                                 ctx,
                                 false,
-                                None,
+                                true,
                             );
                         }
                         if mode_btn(ui, SearchMode::Standard) {
@@ -879,7 +808,7 @@ impl OverlayApp {
                                 None,
                                 ctx,
                                 false,
-                                None,
+                                true,
                             );
                         }
                         if mode_btn(ui, SearchMode::Narrow) {
@@ -889,7 +818,17 @@ impl OverlayApp {
                                 None,
                                 ctx,
                                 false,
+                                true,
+                            );
+                        }
+                        if ui.button("Live Search").clicked() {
+                            self.start_price_check(
+                                item.clone(),
+                                self.current_mode,
                                 None,
+                                ctx,
+                                false,
+                                true,
                             );
                         }
                         if ui.button("Search with my filters").clicked() {
@@ -900,7 +839,7 @@ impl OverlayApp {
                                 Some(ov),
                                 ctx,
                                 false,
-                                None,
+                                true,
                             );
                         }
                         if let Some(url) = &res.trade_url {
@@ -910,7 +849,7 @@ impl OverlayApp {
                         }
                         if ui.button("Add to session").clicked() {
                             let raw = item.raw_text.clone();
-                            self.enqueue_session_item(item.clone(), raw.clone(), false, None);
+                            self.enqueue_session_item(item.clone(), raw.clone(), false);
                             self.apply_result_to_session(&raw, &res);
                             self.set_toast("Saved to session", 2);
                         }
@@ -1009,7 +948,7 @@ impl OverlayApp {
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new(format!(
-                        "Hover an item in Path of Exile 2 and press {} to check its price.",
+                        "Hover an item in Path of Exile 2 and press {} for an instant price estimate.",
                         self.config.hotkey
                     ))
                     .color(Color32::from_rgb(185, 195, 210)),
@@ -1044,7 +983,7 @@ impl OverlayApp {
                                     None,
                                     ctx,
                                     true,
-                                    None,
+                                    false,
                                 );
                             }
                             Err(err) => {
@@ -1061,7 +1000,6 @@ impl OverlayApp {
         ui.horizontal(|ui| {
             if ui.checkbox(&mut cap_on, "Capture mode").changed() {
                 self.capture_enabled.store(cap_on, Ordering::Relaxed);
-                self.hud.set_capture_mode(cap_on);
             }
             ui.label(
                 RichText::new(if cap_on {
@@ -1121,7 +1059,6 @@ impl OverlayApp {
             if ui.button("Clear").clicked() {
                 self.session_items.clear();
                 self.last_export_msg = None;
-                self.hud.clear_badges();
             }
             if ui.button("Export CSV").clicked() {
                 self.export_session_csv();
@@ -1143,7 +1080,7 @@ impl OverlayApp {
             pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let mut run_narrow_for: Option<(ParsedItem, Option<(u8, u8)>)> = None;
+        let mut run_narrow_for: Option<ParsedItem> = None;
         let mut remove_idx: Option<usize> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1165,15 +1102,19 @@ impl OverlayApp {
                                         .strong()
                                         .color(rarity_color(e.item.rarity)),
                                 );
+                                let price_str = e
+                                    .list_price_ex
+                                    .map(|v| format_price_short(v, self.divine_in_ex))
+                                    .unwrap_or_else(|| "—".to_string());
                                 let sub = match &e.status {
                                     SessionItemStatus::Pending => "Pending".to_string(),
-                                    SessionItemStatus::Pricing => "Pricing...".to_string(),
+                                    SessionItemStatus::Pricing => {
+                                        format!("{} [est.] — refining live...", price_str)
+                                    }
                                     SessionItemStatus::Error(err) => format!("Error: {}", err),
                                     SessionItemStatus::Done => format!(
                                         "{} [{}] — {}",
-                                        e.list_price_ex
-                                            .map(|v| format_price_short(v, self.divine_in_ex))
-                                            .unwrap_or_else(|| "—".to_string()),
+                                        price_str,
                                         e.confidence.label(),
                                         e.recommendation
                                     ),
@@ -1185,7 +1126,7 @@ impl OverlayApp {
                                     remove_idx = Some(idx);
                                 }
                                 if ui.button("Narrow").clicked() {
-                                    run_narrow_for = Some((e.item.clone(), e.cell));
+                                    run_narrow_for = Some(e.item.clone());
                                 }
                             });
                         });
@@ -1196,10 +1137,9 @@ impl OverlayApp {
 
         if let Some(idx) = remove_idx {
             self.session_items.remove(idx);
-            self.update_hud_summary();
         }
-        if let Some((item, cell)) = run_narrow_for {
-            self.start_price_check(item, SearchMode::Narrow, None, ctx, false, cell);
+        if let Some(item) = run_narrow_for {
+            self.start_price_check(item, SearchMode::Narrow, None, ctx, false, true);
         }
     }
 
@@ -1233,73 +1173,7 @@ impl OverlayApp {
                     ui.label("Capture toggle:");
                     ui.text_edit_singleline(&mut self.config.capture_toggle_hotkey);
                     ui.end_row();
-                    ui.label("Inventory badges:");
-                    ui.text_edit_singleline(&mut self.config.hud_toggle_hotkey);
-                    ui.end_row();
                 });
-
-            ui.separator();
-            ui.label(RichText::new("Inventory Price Badges HUD").strong());
-            if ui
-                .checkbox(&mut self.config.hud_enabled, "Enable Inventory Price Badges HUD")
-                .changed()
-            {
-                self.hud.set_enabled(self.config.hud_enabled);
-            }
-            if ui
-                .checkbox(
-                    &mut self.calibration_preview,
-                    "Show 12×5 calibration grid preview",
-                )
-                .changed()
-            {
-                self.hud.set_calibration_preview(self.calibration_preview);
-            }
-            ui.horizontal_wrapped(|ui| {
-                let busy = self.capture_corner_pending.is_some();
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Capture Top-Left (3s)"))
-                    .clicked()
-                {
-                    self.start_corner_capture(true, ctx);
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Capture Bottom-Right (3s)"))
-                    .clicked()
-                {
-                    self.start_corner_capture(false, ctx);
-                }
-                if ui.button("Reset to Auto").clicked() {
-                    self.config.inv_grid_left = 0;
-                    self.config.inv_grid_top = 0;
-                    self.config.inv_grid_width = 0;
-                    self.config.inv_grid_height = 0;
-                    self.apply_grid_to_hud();
-                    let _ = self.config.save();
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut changed = false;
-                ui.label("L:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.inv_grid_left).speed(2))
-                    .changed();
-                ui.label("T:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.inv_grid_top).speed(2))
-                    .changed();
-                ui.label("W:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.inv_grid_width).speed(2))
-                    .changed();
-                ui.label("H:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.inv_grid_height).speed(2))
-                    .changed();
-                if changed {
-                    self.apply_grid_to_hud();
-                }
-            });
 
             ui.separator();
             ui.add(egui::Slider::new(&mut self.config.broad_pct, 40.0..=95.0).text("Broad mod %"));
@@ -1344,6 +1218,10 @@ impl OverlayApp {
             });
 
             ui.checkbox(
+                &mut self.config.auto_live_search,
+                "Auto-refine instant estimate with live Trade API",
+            );
+            ui.checkbox(
                 &mut self.config.restore_clipboard,
                 "Restore clipboard after Alt+L",
             );
@@ -1357,7 +1235,7 @@ impl OverlayApp {
             );
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Save").clicked() {
                     match self.config.save() {
                         Ok(()) => {
@@ -1372,7 +1250,13 @@ impl OverlayApp {
                 if ui.button("Refresh prices now").clicked() {
                     self.trigger_market_refresh(true, ctx.clone());
                 }
-                if self.market_refreshing {
+                if ui
+                    .add_enabled(!self.trends_syncing, egui::Button::new("Sync Market Trends"))
+                    .clicked()
+                {
+                    self.trigger_sync_trends(ctx.clone());
+                }
+                if self.market_refreshing || self.trends_syncing {
                     ui.spinner();
                 }
             });
@@ -1388,6 +1272,7 @@ impl OverlayApp {
             ui.separator();
             ui.label(RichText::new("Status").strong());
             ui.label("Renderer: Software (G-Sync safe, 0 GPU flicker)");
+            ui.label(format!("Local trend DB: {} observations", self.obs_count));
             ui.label(format!("poe.ninja updated: {}", self.ninja_last_update));
             ui.label(format!(
                 "Divine Orb: {}",
@@ -1426,22 +1311,19 @@ impl egui_software_backend::App for OverlayApp {
         let _ = win::ensure_hwnd(&self.hwnd);
         self.drain_events(ctx);
 
-        // If minimized via OS shortcut/taskbar, hide cleanly to tray.
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.hide_window(true);
             return;
         }
 
-        // Hide to tray on Esc.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hide_window(true);
             return;
         }
 
-        // Hide to tray on focus loss (only after we were previously focused).
         let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        if self.config.hide_on_focus_loss && self.was_focused && !is_focused && !self.calibration_preview {
+        if self.config.hide_on_focus_loss && self.was_focused && !is_focused {
             self.hide_window(false);
             return;
         }

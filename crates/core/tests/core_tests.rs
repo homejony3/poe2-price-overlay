@@ -279,3 +279,112 @@ fn estimator_edge_cases_and_format() {
     assert_eq!(format_price(5.5, Some(300.0)), "5.5 ex");
     assert_eq!(format_price(60.0, Some(300.0)), "60 ex (0.20 div)");
 }
+
+#[test]
+fn instant_predictor_cold_start_and_speed() {
+    use poe2_price_core::{KnnPredictor, NinjaPrices, PriceEngine, PriceSource, PriceThresholds, TradeClient};
+    use std::sync::Arc;
+
+    let db = load_stats_db();
+    let mut ninja = NinjaPrices::empty("TestLeague");
+    ninja.divine_in_ex = Some(300.0);
+    ninja.by_name.insert("divine orb".to_string(), 300.0);
+
+    let tmp_obs = std::env::temp_dir().join("poe2_test_cold_obs.jsonl");
+    let _ = std::fs::remove_file(&tmp_obs);
+    let knn = KnnPredictor::load(tmp_obs.clone());
+    let trade = Arc::new(TradeClient::new().expect("trade client"));
+    let engine = PriceEngine::new(
+        trade,
+        db,
+        ninja,
+        knn,
+        "TestLeague".to_string(),
+        SearchConfig::default(),
+        PriceThresholds::default(),
+        20,
+        std::env::temp_dir(),
+    );
+
+    let bow = parse_item_text(&load_fixture("rare_bow_advanced.txt")).unwrap();
+    let ring = parse_item_text(&load_fixture("rare_ring_plain.txt")).unwrap();
+    let div = parse_item_text(&load_fixture("divine_orb.txt")).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let bow_res = engine.predict_instant(&bow, SearchMode::Standard);
+    let ring_res = engine.predict_instant(&ring, SearchMode::Standard);
+    let div_res = engine.predict_instant(&div, SearchMode::Standard);
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert!(elapsed_ms < 250, "instant predict too slow: {}ms", elapsed_ms);
+    assert_eq!(bow_res.source, PriceSource::LocalModel);
+    assert!(bow_res.estimate.list_price_ex > 0.0);
+    assert_eq!(ring_res.source, PriceSource::LocalModel);
+    assert!(ring_res.estimate.list_price_ex > 5.0, "high-res life ring should price > 5 ex, got {}", ring_res.estimate.list_price_ex);
+    assert_eq!(div_res.source, PriceSource::Ninja);
+    assert_eq!(div_res.estimate.list_price_ex, 300.0);
+
+    let _ = std::fs::remove_file(&tmp_obs);
+}
+
+#[test]
+fn instant_predictor_learns_from_observations() {
+    use poe2_price_core::{extract_item_features, KnnPredictor, Observation};
+
+    let db = load_stats_db();
+    let tmp_dir = std::env::temp_dir().join(format!("poe2_trend_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let obs_path = tmp_dir.join("observations.jsonl");
+    let _ = std::fs::remove_file(&obs_path);
+
+    let mut pred = KnnPredictor::load(obs_path);
+    let ring = parse_item_text(&load_fixture("rare_ring_plain.txt")).unwrap();
+    let (ring_stats, ring_pseudos) = extract_item_features(&ring, &db);
+    let now = Utc::now();
+
+    // Seed 12 similar rare rings around ~45 ex + 6 Astramentis uniques around ~1200 ex.
+    let mut obs = Vec::new();
+    for i in 0..12 {
+        obs.push(Observation {
+            league: "TestLeague".to_string(),
+            item_class: "Rings".to_string(),
+            base_type: "Ruby Ring".to_string(),
+            rarity: Rarity::Rare,
+            ilvl: Some(70),
+            stats: ring_stats.clone(),
+            price_ex: 40.0 + i as f64,
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+    }
+    for i in 0..6 {
+        obs.push(Observation {
+            league: "TestLeague".to_string(),
+            item_class: "Amulets".to_string(),
+            base_type: "Stellar Amulet".to_string(),
+            rarity: Rarity::Unique,
+            ilvl: Some(75),
+            stats: vec![],
+            price_ex: 1180.0 + (i as f64 * 10.0),
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: Some("Astramentis".to_string()),
+        });
+    }
+    pred.record(obs);
+
+    let (ring_est, ring_src) = pred.predict_instant_gear(&ring, &ring_stats, &ring_pseudos, "TestLeague", Some(300.0));
+    assert!(ring_src.contains("Local Trend"), "unexpected source: {}", ring_src);
+    assert!(ring_est.list_price_ex >= 35.0 && ring_est.list_price_ex <= 55.0, "got {}", ring_est.list_price_ex);
+    assert_eq!(ring_est.confidence, Confidence::Medium);
+
+    let unique = parse_item_text(&load_fixture("unique_item.txt")).unwrap();
+    let (u_est, u_src) = pred.predict_instant_gear(&unique, &[], &Default::default(), "TestLeague", Some(300.0));
+    assert_eq!(u_src, "Local unique trend");
+    assert!(u_est.list_price_ex >= 1170.0 && u_est.list_price_ex <= 1250.0, "got {}", u_est.list_price_ex);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

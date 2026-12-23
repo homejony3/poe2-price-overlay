@@ -10,12 +10,6 @@ pub struct AppConfig {
     pub hotkey: String,
     pub toggle_overlay_hotkey: String,
     pub capture_toggle_hotkey: String,
-    pub hud_toggle_hotkey: String,
-    pub hud_enabled: bool,
-    pub inv_grid_left: i32,
-    pub inv_grid_top: i32,
-    pub inv_grid_width: i32,
-    pub inv_grid_height: i32,
     pub standard_pct: f64,
     pub narrow_pct: f64,
     pub broad_pct: f64,
@@ -26,6 +20,7 @@ pub struct AppConfig {
     pub restore_clipboard: bool,
     pub hide_on_focus_loss: bool,
     pub auto_price_session: bool,
+    pub auto_live_search: bool,
 }
 
 impl Default for AppConfig {
@@ -35,22 +30,17 @@ impl Default for AppConfig {
             hotkey: "Alt+L".to_string(),
             toggle_overlay_hotkey: "Alt+O".to_string(),
             capture_toggle_hotkey: "Alt+K".to_string(),
-            hud_toggle_hotkey: "Alt+I".to_string(),
-            hud_enabled: true,
-            inv_grid_left: 0,
-            inv_grid_top: 0,
-            inv_grid_width: 0,
-            inv_grid_height: 0,
             standard_pct: 85.0,
             narrow_pct: 90.0,
             broad_pct: 70.0,
             vendor_threshold_ex: 1.0,
             narrow_threshold_ex: 5.0,
             listing_status: "online".to_string(),
-            max_listings: 30,
+            max_listings: 20,
             restore_clipboard: true,
             hide_on_focus_loss: true,
             auto_price_session: true,
+            auto_live_search: true,
         }
     }
 }

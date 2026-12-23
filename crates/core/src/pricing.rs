@@ -7,7 +7,8 @@ use crate::stats::StatDb;
 use crate::trade::{Listing, TradeClient};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -17,6 +18,7 @@ pub enum PriceSource {
     Ninja,
     Trade,
     Knn,
+    LocalModel,
 }
 
 impl PriceSource {
@@ -25,6 +27,7 @@ impl PriceSource {
             PriceSource::Ninja => "poe.ninja",
             PriceSource::Trade => "PoE2 Trade",
             PriceSource::Knn => "Local KNN",
+            PriceSource::LocalModel => "Local Trend",
         }
     }
 }
@@ -74,6 +77,7 @@ pub struct PriceEngine {
 }
 
 impl PriceEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         trade: Arc<TradeClient>,
         stats: StatDb,
@@ -102,6 +106,13 @@ impl PriceEngine {
         self.trade.current_rate_limit_wait()
     }
 
+    pub fn observation_count(&self) -> usize {
+        self.knn
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .observation_count()
+    }
+
     pub async fn refresh_market(&self, force: bool) -> Result<(usize, Option<f64>), String> {
         let new_stats = StatDb::load_or_refresh(self.trade.http(), &self.cache_dir, force)
             .await
@@ -125,6 +136,98 @@ impl PriceEngine {
             .clone()
     }
 
+    /// Synchronous instant (< 5 ms) price estimate from poe.ninja or the local trend model.
+    pub fn predict_instant(&self, item: &ParsedItem, mode: SearchMode) -> PriceResult {
+        let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let divine_in_ex = ninja_snap.divine_in_ex;
+
+        if let Some(ninja_res) = self.try_ninja(item, mode, &ninja_snap) {
+            return ninja_res;
+        }
+
+        let (filters, item_stat_vec, pseudos) = {
+            let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
+            let (_q, f) = build_query(item, &db, mode, &self.search_config, None);
+            let (sv, ps) = extract_item_features(item, &db);
+            (f, sv, ps)
+        };
+
+        let (est, _label) = self
+            .knn
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .predict_instant_gear(item, &item_stat_vec, &pseudos, &self.league, divine_in_ex);
+
+        let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
+
+        PriceResult {
+            item: item.clone(),
+            mode,
+            source: PriceSource::LocalModel,
+            estimate: est,
+            knn_estimate: None,
+            divine_in_ex,
+            listings: Vec::new(),
+            filters,
+            query_json: None,
+            trade_url: None,
+            search_total: 0,
+            recommendation: rec,
+            error: None,
+        }
+    }
+
+    fn try_ninja(
+        &self,
+        item: &ParsedItem,
+        mode: SearchMode,
+        ninja_snap: &NinjaPrices,
+    ) -> Option<PriceResult> {
+        if !item.is_ninja_candidate() {
+            return None;
+        }
+        let divine_in_ex = ninja_snap.divine_in_ex;
+        let lookup_name = item.name.as_deref().unwrap_or(&item.base_type);
+        let each_ex = ninja_snap
+            .lookup(lookup_name)
+            .or_else(|| ninja_snap.lookup(&item.base_type))?;
+        let stack = item.stack_count() as f64;
+        let total_ex = each_ex * stack;
+        let mut note = if stack > 1.0 {
+            format!(
+                "{}× {} each",
+                item.stack_count(),
+                format_price(each_ex, divine_in_ex)
+            )
+        } else {
+            "poe.ninja exchange rate".to_string()
+        };
+        if let Some(chg) = ninja_snap.lookup_change_pct(lookup_name) {
+            note.push_str(&format!(" ({:+.1}% 7d)", chg));
+        }
+        let est = PriceEstimate::from_single(total_ex, note);
+        let rec = if total_ex < self.thresholds.vendor_threshold_ex {
+            "Vendor / salvage".to_string()
+        } else {
+            format!("List at {}", format_price(total_ex, divine_in_ex))
+        };
+        Some(PriceResult {
+            item: item.clone(),
+            mode,
+            source: PriceSource::Ninja,
+            estimate: est,
+            knn_estimate: None,
+            divine_in_ex,
+            listings: Vec::new(),
+            filters: Vec::new(),
+            query_json: None,
+            trade_url: None,
+            search_total: 0,
+            recommendation: rec,
+            error: None,
+        })
+    }
+
     pub async fn check(
         &self,
         item: ParsedItem,
@@ -132,50 +235,10 @@ impl PriceEngine {
         overrides: Option<Vec<FilterRow>>,
     ) -> PriceResult {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let divine_in_ex = ninja_snap.divine_in_ex;
 
-        // 1. Try instant poe.ninja lookup for stackables / currency / gems / runes / etc.
-        if item.is_ninja_candidate() && overrides.is_none() {
-            let lookup_name = item.name.as_deref().unwrap_or(&item.base_type);
-            let price_each = ninja_snap
-                .lookup(lookup_name)
-                .or_else(|| ninja_snap.lookup(&item.base_type));
-            if let Some(each_ex) = price_each {
-                let stack = item.stack_count() as f64;
-                let total_ex = each_ex * stack;
-                let mut note = if stack > 1.0 {
-                    format!(
-                        "{}× {} each",
-                        item.stack_count(),
-                        format_price(each_ex, divine_in_ex)
-                    )
-                } else {
-                    "poe.ninja exchange rate".to_string()
-                };
-                if let Some(chg) = ninja_snap.lookup_change_pct(lookup_name) {
-                    note.push_str(&format!(" ({:+.1}% 7d)", chg));
-                }
-                let est = PriceEstimate::from_single(total_ex, note);
-                let rec = if total_ex < self.thresholds.vendor_threshold_ex {
-                    "Vendor / salvage".to_string()
-                } else {
-                    format!("List at {}", format_price(total_ex, divine_in_ex))
-                };
-                return PriceResult {
-                    item,
-                    mode,
-                    source: PriceSource::Ninja,
-                    estimate: est,
-                    knn_estimate: None,
-                    divine_in_ex,
-                    listings: Vec::new(),
-                    filters: Vec::new(),
-                    query_json: None,
-                    trade_url: None,
-                    search_total: 0,
-                    recommendation: rec,
-                    error: None,
-                };
+        if overrides.is_none() {
+            if let Some(ninja_res) = self.try_ninja(&item, mode, &ninja_snap) {
+                return ninja_res;
             }
         }
 
@@ -211,18 +274,10 @@ impl PriceEngine {
     ) -> PriceResult {
         let divine_in_ex = ninja_snap.divine_in_ex;
 
-        // 2. Build query and match item stats for KNN.
         let (query_json, filters, item_stat_vec) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
             let (q, f) = build_query(&item, &db, mode, &self.search_config, overrides);
-            let mut sv = Vec::new();
-            for m in &item.mods {
-                if let Some(sm) = db.match_mod(m, &item.item_class) {
-                    if let Some(&v) = sm.values.first() {
-                        sv.push((sm.id, v));
-                    }
-                }
-            }
+            let (sv, _) = extract_item_features(&item, &db);
             (q, f, sv)
         };
 
@@ -232,10 +287,15 @@ impl PriceEngine {
             .unwrap_or_else(|e| e.into_inner())
             .predict(&item_stat_vec, &item.item_class, &self.league);
 
-        // 3. Query official PoE2 trade API.
+        // Single-fetch fast path (10 listings) for Standard/Broad; full depth for Narrow.
+        let fetch_limit = match mode {
+            SearchMode::Standard | SearchMode::Broad => self.max_listings.min(10).max(1),
+            SearchMode::Narrow => self.max_listings,
+        };
+
         match self
             .trade
-            .search_and_fetch(&self.league, &query_json, self.max_listings, &ninja_snap)
+            .search_and_fetch(&self.league, &query_json, fetch_limit, ninja_snap)
             .await
         {
             Ok((search, mut listings)) => {
@@ -258,28 +318,48 @@ impl PriceEngine {
                 let est = estimate(&samples, now);
                 let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
 
-                // Record fetched listings to observations.jsonl for future KNN estimates.
-                if !item.rarity.is_stackable_or_currency() {
-                    let obs: Vec<Observation> = listings
-                        .iter()
-                        .filter_map(|l| {
-                            let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
-                            Some(Observation {
-                                league: self.league.clone(),
-                                item_class: item.item_class.clone(),
-                                base_type: item.base_type.clone(),
-                                rarity: item.rarity,
-                                ilvl: l.item_summary.ilvl,
-                                stats: item_stat_vec.clone(),
-                                price_ex,
-                                indexed: l.indexed,
-                                fetched_at: now,
-                            })
+                // Record each listing's OWN stats/rarity/corrupted flag for accurate local trends.
+                let obs: Vec<Observation> = listings
+                    .iter()
+                    .filter_map(|l| {
+                        let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                        let stats = if l.stat_values.is_empty() {
+                            item_stat_vec.clone()
+                        } else {
+                            l.stat_values.clone()
+                        };
+                        let base_type = if l.item_summary.type_line.is_empty() {
+                            item.base_type.clone()
+                        } else {
+                            l.item_summary.type_line.clone()
+                        };
+                        let rarity = if l.item_summary.rarity == Rarity::Unique
+                            || item.rarity == Rarity::Unique
+                        {
+                            Rarity::Unique
+                        } else {
+                            l.item_summary.rarity
+                        };
+                        let name = (!l.item_summary.name.is_empty())
+                            .then(|| l.item_summary.name.clone())
+                            .or_else(|| item.name.clone());
+                        Some(Observation {
+                            league: self.league.clone(),
+                            item_class: item.item_class.clone(),
+                            base_type,
+                            rarity,
+                            ilvl: l.item_summary.ilvl,
+                            stats,
+                            price_ex,
+                            indexed: l.indexed,
+                            fetched_at: now,
+                            corrupted: l.item_summary.corrupted,
+                            name,
                         })
-                        .collect();
-                    if !obs.is_empty() {
-                        self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
-                    }
+                    })
+                    .collect();
+                if !obs.is_empty() {
+                    self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
                 }
 
                 listings.truncate(15);
@@ -301,7 +381,6 @@ impl PriceEngine {
                 }
             }
             Err(err) => {
-                // Fall back to KNN if we have a local estimate.
                 let (source, est, rec) = if let Some((knn_ex, n)) = knn_estimate {
                     let e = PriceEstimate {
                         quick_sell_ex: knn_ex * 0.85,
@@ -338,6 +417,147 @@ impl PriceEngine {
             }
         }
     }
+
+    /// Seeds the local market trend DB by fetching 10 recent listings across 4 core gear categories + uniques.
+    pub async fn sync_market_trends(&self) -> Result<(usize, usize), String> {
+        let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let targets: &[(&str, Value)] = &[
+            (
+                "Rings",
+                json!({
+                    "query": {
+                        "status": { "option": "online" },
+                        "filters": { "type_filters": { "filters": { "category": { "option": "accessory.ring" }, "rarity": { "option": "rare" } } } }
+                    },
+                    "sort": { "indexed": "desc" }
+                }),
+            ),
+            (
+                "Boots",
+                json!({
+                    "query": {
+                        "status": { "option": "online" },
+                        "filters": { "type_filters": { "filters": { "category": { "option": "armour.boots" }, "rarity": { "option": "rare" } } } }
+                    },
+                    "sort": { "indexed": "desc" }
+                }),
+            ),
+            (
+                "Bows",
+                json!({
+                    "query": {
+                        "status": { "option": "online" },
+                        "filters": { "type_filters": { "filters": { "category": { "option": "weapon.bow" }, "rarity": { "option": "rare" } } } }
+                    },
+                    "sort": { "indexed": "desc" }
+                }),
+            ),
+            (
+                "Body Armours",
+                json!({
+                    "query": {
+                        "status": { "option": "online" },
+                        "filters": { "type_filters": { "filters": { "category": { "option": "armour.chest" }, "rarity": { "option": "rare" } } } }
+                    },
+                    "sort": { "indexed": "desc" }
+                }),
+            ),
+            (
+                "Uniques",
+                json!({
+                    "query": {
+                        "status": { "option": "online" },
+                        "filters": { "type_filters": { "filters": { "rarity": { "option": "unique" } } } }
+                    },
+                    "sort": { "indexed": "desc" }
+                }),
+            ),
+        ];
+
+        let mut added_total = 0usize;
+        let now = Utc::now();
+        for (item_class, q) in targets {
+            match self
+                .trade
+                .search_and_fetch(&self.league, q, 10, &ninja_snap)
+                .await
+            {
+                Ok((_search, listings)) => {
+                    let obs: Vec<Observation> = listings
+                        .into_iter()
+                        .filter_map(|l| {
+                            let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                            Some(Observation {
+                                league: self.league.clone(),
+                                item_class: (*item_class).to_string(),
+                                base_type: l.item_summary.type_line,
+                                rarity: l.item_summary.rarity,
+                                ilvl: l.item_summary.ilvl,
+                                stats: l.stat_values,
+                                price_ex,
+                                indexed: l.indexed,
+                                fetched_at: now,
+                                corrupted: l.item_summary.corrupted,
+                                name: (!l.item_summary.name.is_empty())
+                                    .then_some(l.item_summary.name),
+                            })
+                        })
+                        .collect();
+                    added_total += obs.len();
+                    if !obs.is_empty() {
+                        self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
+                    }
+                }
+                Err(e) => {
+                    if added_total == 0 {
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        Ok((added_total, self.observation_count()))
+    }
+}
+
+pub fn extract_item_features(
+    item: &ParsedItem,
+    db: &StatDb,
+) -> (Vec<(String, f64)>, HashMap<String, f64>) {
+    let mut sv = Vec::new();
+    for m in &item.mods {
+        if let Some(sm) = db.match_mod(m, &item.item_class) {
+            if let Some(&v) = sm.values.first() {
+                sv.push((sm.id, v));
+            }
+        }
+    }
+    if let Some(wp) = &item.weapon_props {
+        if let Some(v) = wp.dps() {
+            sv.push(("__dps".to_string(), v));
+        }
+        if let Some(v) = wp.pdps() {
+            sv.push(("__pdps".to_string(), v));
+        }
+        if let Some(v) = wp.edps() {
+            sv.push(("__edps".to_string(), v));
+        }
+    }
+    if let Some(ap) = &item.armour_props {
+        if let Some(v) = ap.armour {
+            sv.push(("__ar".to_string(), v));
+        }
+        if let Some(v) = ap.evasion {
+            sv.push(("__ev".to_string(), v));
+        }
+        if let Some(v) = ap.energy_shield {
+            sv.push(("__es".to_string(), v));
+        }
+    }
+    if let Some(l) = item.ilvl {
+        sv.push(("__ilvl".to_string(), l as f64));
+    }
+    let pseudos = db.pseudo_totals(item);
+    (sv, pseudos)
 }
 
 pub fn compute_recommendation(

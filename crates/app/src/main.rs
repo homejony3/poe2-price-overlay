@@ -4,7 +4,6 @@ mod app;
 mod capture;
 mod config;
 mod hotkey;
-mod hud;
 mod tray;
 mod win;
 
@@ -12,7 +11,6 @@ use app::{AppEvent, OverlayApp, SessionJob};
 use config::AppConfig;
 use egui_software_backend::{run_app_with_software_backend, SoftwareBackendAppConfiguration};
 use global_hotkey::GlobalHotKeyManager;
-use hud::{HudController, InventoryGrid};
 use poe2_price_core::{
     app_data_dir, KnnPredictor, NinjaPrices, PriceEngine, SearchMode, StatDb, TradeClient,
 };
@@ -49,7 +47,6 @@ fn main() {
         .expect("Failed to start tokio runtime");
     let rt_handle = runtime.handle().clone();
 
-    // GlobalHotKeyManager must be created on the main thread (which runs the Win32 message loop).
     let mut warnings = Vec::new();
     let hotkey_manager = match GlobalHotKeyManager::new() {
         Ok(m) => Some(m),
@@ -63,7 +60,6 @@ fn main() {
     let toggle_overlay_hk_id =
         register_hk(&hotkey_manager, &config.toggle_overlay_hotkey, &mut warnings);
     let capture_hk_id = register_hk(&hotkey_manager, &config.capture_toggle_hotkey, &mut warnings);
-    let hud_hk_id = register_hk(&hotkey_manager, &config.hud_toggle_hotkey, &mut warnings);
 
     let startup_warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
     let hwnd = Arc::new(AtomicIsize::new(0));
@@ -71,7 +67,6 @@ fn main() {
     let restore_clipboard = Arc::new(AtomicBool::new(config.restore_clipboard));
     let (tx, rx) = mpsc::channel();
 
-    // Prepare core pricing engine before UI starts so background capture works even while minimized to tray.
     let data_dir = app_data_dir();
     let cache_dir = data_dir.join("cache");
     let obs_path = data_dir.join("data").join("observations.jsonl");
@@ -107,15 +102,6 @@ fn main() {
     ));
     let engine_slot = Arc::new(RwLock::new(engine));
 
-    let grid = InventoryGrid::from_config_or_auto(
-        config.inv_grid_left,
-        config.inv_grid_top,
-        config.inv_grid_width,
-        config.inv_grid_height,
-    );
-    let hud = HudController::new(config.hud_enabled, grid);
-    hud.start_thread();
-
     let (sq_tx, sq_rx) = tokio::sync::mpsc::unbounded_channel::<SessionJob>();
 
     let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
@@ -140,7 +126,6 @@ fn main() {
         hwnd,
         capture_enabled,
         restore_clipboard,
-        hud,
         tx,
         rx,
         startup_warning,
@@ -158,7 +143,6 @@ fn main() {
             hwnd,
             capture_enabled,
             restore_clipboard,
-            hud,
             tx,
             rx,
             startup_warning,
@@ -167,7 +151,6 @@ fn main() {
         if let Some(mut sq_rx_local) = sq_rx_slot.take() {
             let worker_slot = engine_slot.clone();
             let worker_tx = tx.clone();
-            let worker_hud = hud.clone();
             let worker_ctx = ctx.clone();
             rt_handle.spawn(async move {
                 while let Some(job) = sq_rx_local.recv().await {
@@ -175,16 +158,8 @@ fn main() {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let narrow_thresh = eng.thresholds.narrow_threshold_ex;
                     let result = eng.check(job.item, SearchMode::Standard, None).await;
-                    if let Some(cell) = job.cell {
-                        worker_hud.set_badge(cell, app::badge_from_result(&result, narrow_thresh));
-                    }
-                    let _ = worker_tx.send(AppEvent::SessionPriced {
-                        id: job.id,
-                        result,
-                        cell: job.cell,
-                    });
+                    let _ = worker_tx.send(AppEvent::SessionPriced { id: job.id, result });
                     worker_ctx.request_repaint();
                 }
             });
@@ -194,18 +169,15 @@ fn main() {
             price_hk_id.unwrap_or(u32::MAX),
             toggle_overlay_hk_id.unwrap_or(u32::MAX - 1),
             capture_hk_id.unwrap_or(u32::MAX - 2),
-            hud_hk_id.unwrap_or(u32::MAX - 3),
             hwnd.clone(),
             capture_enabled.clone(),
             restore_clipboard.clone(),
-            hud.clone(),
             tx.clone(),
             ctx.clone(),
         );
         capture::spawn_capture_thread(
             capture_enabled.clone(),
             engine_slot.clone(),
-            hud.clone(),
             sq_tx.clone(),
             tx.clone(),
             ctx.clone(),
@@ -213,7 +185,6 @@ fn main() {
         tray::start_tray_thread(
             hwnd.clone(),
             capture_enabled.clone(),
-            hud.clone(),
             tx.clone(),
             ctx.clone(),
         );
@@ -229,7 +200,6 @@ fn main() {
             hwnd,
             capture_enabled,
             restore_clipboard,
-            hud,
             tx,
             rx,
             startup_warning,

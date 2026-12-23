@@ -1,8 +1,11 @@
+use crate::item::Rarity;
 use crate::ninja::NinjaPrices;
 use crate::parser::strip_markup;
 use crate::ratelimit::RateLimiter;
 use crate::stats::DEFAULT_USER_AGENT;
 use chrono::{DateTime, Utc};
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -13,6 +16,8 @@ use thiserror::Error;
 const TRADE_BASE: &str = "https://www.pathofexile.com/api/trade2";
 const LEAGUES_URL: &str = "https://www.pathofexile.com/api/trade2/data/leagues";
 const CACHE_TTL: Duration = Duration::from_secs(600);
+
+static RE_STAT_NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
 
 #[derive(Debug, Error)]
 pub enum TradeError {
@@ -39,6 +44,26 @@ pub struct ItemSummary {
     pub type_line: String,
     pub ilvl: Option<u32>,
     pub mods: Vec<String>,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default = "default_rare")]
+    pub rarity: Rarity,
+    #[serde(default)]
+    pub dps: Option<f64>,
+    #[serde(default)]
+    pub pdps: Option<f64>,
+    #[serde(default)]
+    pub edps: Option<f64>,
+    #[serde(default)]
+    pub ar: Option<f64>,
+    #[serde(default)]
+    pub ev: Option<f64>,
+    #[serde(default)]
+    pub es: Option<f64>,
+}
+
+fn default_rare() -> Rarity {
+    Rarity::Rare
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +75,8 @@ pub struct Listing {
     pub account: String,
     pub item_summary: ItemSummary,
     pub stat_ids: Vec<String>,
+    #[serde(default)]
+    pub stat_values: Vec<(String, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +308,31 @@ fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn parse_item_rarity(v: Option<&Value>) -> Rarity {
+    match v.and_then(|x| x.as_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("normal") => Rarity::Normal,
+        Some("magic") => Rarity::Magic,
+        Some("unique") => Rarity::Unique,
+        Some("currency") => Rarity::Currency,
+        Some("gem") => Rarity::Gem,
+        _ => Rarity::Rare,
+    }
+}
+
+fn extract_stat_value(desc: &str) -> Option<f64> {
+    let nums: Vec<f64> = RE_STAT_NUM
+        .captures_iter(desc)
+        .filter_map(|c| c.get(1)?.as_str().parse::<f64>().ok())
+        .collect();
+    if nums.is_empty() {
+        None
+    } else if nums.len() == 2 {
+        Some((nums[0] + nums[1]) / 2.0)
+    } else {
+        Some(nums[0])
+    }
+}
+
 fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let price_obj = entry.pointer("/listing/price")?;
     let price_amount = price_obj.get("amount").and_then(|v| v.as_f64())?;
@@ -318,9 +370,34 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .and_then(|i| i.get("ilvl"))
         .and_then(|v| v.as_u64())
         .map(|n| n as u32);
+    let corrupted = item
+        .and_then(|i| i.get("corrupted"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let rarity = parse_item_rarity(item.and_then(|i| i.get("rarity")));
+
+    let ext = item.and_then(|i| i.get("extended"));
+    let get_ext_f64 = |k: &str| {
+        ext.and_then(|e| e.get(k))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let dps = get_ext_f64("dps");
+    let pdps = get_ext_f64("pdps");
+    let edps = get_ext_f64("edps");
+    let ar = get_ext_f64("ar");
+    let ev = get_ext_f64("ev");
+    let es = get_ext_f64("es");
 
     let mut mods = Vec::new();
-    for key in ["implicitMods", "explicitMods", "fracturedMods", "desecratedMods", "enchantMods"] {
+    let mut stat_values = Vec::new();
+    for key in [
+        "implicitMods",
+        "explicitMods",
+        "fracturedMods",
+        "desecratedMods",
+        "enchantMods",
+    ] {
         if let Some(arr) = item.and_then(|i| i.get(key)).and_then(|v| v.as_array()) {
             for m in arr {
                 let txt = if let Some(s) = m.as_str() {
@@ -332,6 +409,12 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                 };
                 if let Some(t) = txt {
                     if !t.is_empty() {
+                        if let Some(hash) = m.get("hash").and_then(|h| h.as_str()) {
+                            let id = hash.strip_prefix("stat.").unwrap_or(hash);
+                            if let Some(val) = extract_stat_value(&t) {
+                                stat_values.push((id.to_string(), val));
+                            }
+                        }
                         mods.push(t);
                     }
                 }
@@ -339,9 +422,31 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         }
     }
 
+    if let Some(v) = dps {
+        stat_values.push(("__dps".to_string(), v));
+    }
+    if let Some(v) = pdps {
+        stat_values.push(("__pdps".to_string(), v));
+    }
+    if let Some(v) = edps {
+        stat_values.push(("__edps".to_string(), v));
+    }
+    if let Some(v) = ar {
+        stat_values.push(("__ar".to_string(), v));
+    }
+    if let Some(v) = ev {
+        stat_values.push(("__ev".to_string(), v));
+    }
+    if let Some(v) = es {
+        stat_values.push(("__es".to_string(), v));
+    }
+    if let Some(l) = ilvl {
+        stat_values.push(("__ilvl".to_string(), l as f64));
+    }
+
     let mut stat_ids = Vec::new();
-    if let Some(hashes) = item
-        .and_then(|i| i.pointer("/extended/hashes"))
+    if let Some(hashes) = ext
+        .and_then(|e| e.get("hashes"))
         .and_then(|v| v.as_object())
     {
         for (_group, list) in hashes {
@@ -370,7 +475,16 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             type_line,
             ilvl,
             mods,
+            corrupted,
+            rarity,
+            dps,
+            pdps,
+            edps,
+            ar,
+            ev,
+            es,
         },
         stat_ids,
+        stat_values,
     })
 }

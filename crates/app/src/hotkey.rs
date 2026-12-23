@@ -1,5 +1,4 @@
 use crate::app::AppEvent;
-use crate::hud::HudController;
 use crate::win;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -53,11 +52,9 @@ pub fn spawn_hotkey_thread(
     price_hk_id: u32,
     toggle_overlay_hk_id: u32,
     capture_hk_id: u32,
-    hud_hk_id: u32,
     hwnd: Arc<AtomicIsize>,
     capture_enabled: Arc<AtomicBool>,
     restore_clipboard: Arc<AtomicBool>,
-    hud: HudController,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
 ) {
@@ -81,7 +78,6 @@ pub fn spawn_hotkey_thread(
             if event.id == capture_hk_id {
                 let next = !capture_enabled.load(Ordering::Relaxed);
                 capture_enabled.store(next, Ordering::Relaxed);
-                hud.set_capture_mode(next);
                 let msg = if next {
                     "Capture mode ON — press Ctrl+Alt+C on items in-game"
                 } else {
@@ -91,26 +87,12 @@ pub fn spawn_hotkey_thread(
                 ctx.request_repaint();
                 continue;
             }
-            if event.id == hud_hk_id {
-                let next = hud.toggle_enabled();
-                let _ = tx.send(AppEvent::Toast(
-                    if next {
-                        "Inventory badges ON"
-                    } else {
-                        "Inventory badges OFF"
-                    }
-                    .to_string(),
-                ));
-                ctx.request_repaint();
-                continue;
-            }
             if event.id != price_hk_id {
                 continue;
             }
 
             let game_hwnd = win::foreground_window();
             let from_poe2 = win::is_poe2(game_hwnd);
-            let cursor = from_poe2.then(win::cursor_pos);
             let mut old_clip: Option<String> = None;
 
             let item_text = if from_poe2 {
@@ -141,7 +123,6 @@ pub fn spawn_hotkey_thread(
                 let _ = tx.send(AppEvent::PriceCheck {
                     raw_text: text,
                     game_hwnd: if from_poe2 { Some(game_hwnd) } else { None },
-                    cursor,
                 });
             } else {
                 let _ = tx.send(AppEvent::Toast(

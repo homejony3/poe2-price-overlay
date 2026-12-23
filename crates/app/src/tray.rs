@@ -1,5 +1,4 @@
 use crate::app::{AppEvent, Tab};
-use crate::hud::HudController;
 use crate::win;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
@@ -25,14 +24,12 @@ const TRAY_ICON_ID: u32 = 1;
 const CMD_OPEN: usize = 1001;
 const CMD_SETTINGS: usize = 1002;
 const CMD_TOGGLE_CAPTURE: usize = 1003;
-const CMD_TOGGLE_HUD: usize = 1004;
-const CMD_CLEAR_BADGES: usize = 1005;
-const CMD_QUIT: usize = 1006;
+const CMD_CLEAR_SESSION: usize = 1004;
+const CMD_QUIT: usize = 1005;
 
 struct TrayContext {
     overlay_hwnd: Arc<AtomicIsize>,
     capture_enabled: Arc<AtomicBool>,
-    hud: HudController,
     tx: Sender<AppEvent>,
     egui_ctx: egui::Context,
     tray_hwnd: AtomicIsize,
@@ -43,14 +40,12 @@ static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
 pub fn start_tray_thread(
     overlay_hwnd: Arc<AtomicIsize>,
     capture_enabled: Arc<AtomicBool>,
-    hud: HudController,
     tx: Sender<AppEvent>,
     egui_ctx: egui::Context,
 ) {
     let _ = TRAY_CTX.set(TrayContext {
         overlay_hwnd,
         capture_enabled,
-        hud,
         tx,
         egui_ctx,
         tray_hwnd: AtomicIsize::new(0),
@@ -75,9 +70,8 @@ pub fn remove_tray_icon() {
 }
 
 fn create_gold_orb_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
-    // 16x16 32-bit BGRA gold orb + AND mask (all 0 for alpha-like mask, transparent corners via mask).
     let mut xor_bits = [0u8; 16 * 16 * 4];
-    let mut and_bits = [0xFFu8; 16 * 2]; // 2 bytes per row (16 bits).
+    let mut and_bits = [0xFFu8; 16 * 2];
     for y in 0..16i32 {
         for x in 0..16i32 {
             let dx = x as f32 - 7.5;
@@ -89,17 +83,15 @@ fn create_gold_orb_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON 
                 let byte_idx = (y * 2 + x / 8) as usize;
                 and_bits[byte_idx] &= !bit;
                 if dist >= 5.2 {
-                    // Dark bronze rim
-                    xor_bits[idx] = 40; // B
-                    xor_bits[idx + 1] = 105; // G
-                    xor_bits[idx + 2] = 160; // R
+                    xor_bits[idx] = 40;
+                    xor_bits[idx + 1] = 105;
+                    xor_bits[idx + 2] = 160;
                     xor_bits[idx + 3] = 255;
                 } else {
-                    // Warm gold center
                     let glow = ((1.0 - dist / 6.0).clamp(0.0, 1.0) * 60.0) as u8;
-                    xor_bits[idx] = 75u8.saturating_add(glow / 2); // B
-                    xor_bits[idx + 1] = 185u8.saturating_add(glow); // G
-                    xor_bits[idx + 2] = 235u8.saturating_add(glow / 3); // R
+                    xor_bits[idx] = 75u8.saturating_add(glow / 2);
+                    xor_bits[idx + 1] = 185u8.saturating_add(glow);
+                    xor_bits[idx + 2] = 235u8.saturating_add(glow / 3);
                     xor_bits[idx + 3] = 255;
                 }
             }
@@ -157,7 +149,7 @@ fn run_tray_loop() {
         nid.uCallbackMessage = WM_TRAY_CALLBACK;
         nid.hIcon = create_gold_orb_icon();
 
-        let tip = win::to_wide("PoE2 Price Overlay — Alt+L check | Alt+O open | Alt+I badges");
+        let tip = win::to_wide("PoE2 Price Overlay — Alt+L check | Alt+O open | Alt+K capture");
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -215,7 +207,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         return;
     }
     let cap_on = tc.capture_enabled.load(Ordering::Relaxed);
-    let hud_on = tc.hud.is_enabled();
 
     let s_open = win::to_wide("Open Overlay (Alt+O)");
     let s_settings = win::to_wide("Settings");
@@ -224,25 +215,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     } else {
         "Capture Mode: OFF (Alt+K)"
     });
-    let s_hud = win::to_wide(if hud_on {
-        "Inventory Badges: ON (Alt+I)"
-    } else {
-        "Inventory Badges: OFF (Alt+I)"
-    });
-    let s_clear = win::to_wide("Clear Inventory Badges");
+    let s_clear = win::to_wide("Clear Session");
     let s_quit = win::to_wide("Quit");
 
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, s_open.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, s_settings.as_ptr());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_CAPTURE, s_cap.as_ptr());
-    let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, s_hud.as_ptr());
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CLEAR_BADGES, s_clear.as_ptr());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CLEAR_SESSION, s_clear.as_ptr());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, s_quit.as_ptr());
 
     let (px, py) = win::cursor_pos();
-    // Required by Win32 so the popup dismisses properly when clicking outside.
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, px, py, 0, hwnd, null_mut())
         as usize;
@@ -263,7 +247,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         CMD_TOGGLE_CAPTURE => {
             let next = !tc.capture_enabled.load(Ordering::Relaxed);
             tc.capture_enabled.store(next, Ordering::Relaxed);
-            tc.hud.set_capture_mode(next);
             let _ = tc.tx.send(AppEvent::Toast(
                 if next {
                     "Capture mode ON — press Ctrl+Alt+C on items in-game"
@@ -274,20 +257,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             ));
             tc.egui_ctx.request_repaint();
         }
-        CMD_TOGGLE_HUD => {
-            let next = tc.hud.toggle_enabled();
-            let _ = tc.tx.send(AppEvent::Toast(
-                if next {
-                    "Inventory badges ON"
-                } else {
-                    "Inventory badges OFF"
-                }
-                .to_string(),
-            ));
-            tc.egui_ctx.request_repaint();
-        }
-        CMD_CLEAR_BADGES => {
-            tc.hud.clear_badges();
+        CMD_CLEAR_SESSION => {
             let _ = tc.tx.send(AppEvent::ClearSession);
             tc.egui_ctx.request_repaint();
         }

@@ -1,5 +1,6 @@
 use crate::item::{ItemMod, ModKind, ParsedItem};
 use chrono::{DateTime, Duration, Utc};
+use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -76,6 +77,7 @@ struct RawItemEntry {
 struct CompiledStat {
     id: String,
     text: String,
+    probe: String,
     regex: Regex,
     is_local: bool,
     is_option: bool,
@@ -178,12 +180,14 @@ impl StatDb {
                             options.insert(oi.text.trim().to_ascii_lowercase(), oi.id);
                         }
                     }
+                    let probe = longest_literal_chunk(&clean_pattern);
                     by_type
                         .entry(entry.stat_type.to_ascii_lowercase())
                         .or_default()
                         .push(CompiledStat {
                             id: entry.id,
                             text: entry.text,
+                            probe,
                             regex,
                             is_local,
                             is_option,
@@ -338,6 +342,9 @@ impl StatDb {
         let mut candidates: Vec<(bool, StatMatch)> = Vec::new();
 
         for stat in list {
+            if !stat.probe.is_empty() && !normalized.contains(&stat.probe) {
+                continue;
+            }
             if let Some(caps) = stat.regex.captures(normalized) {
                 if stat.is_option {
                     if stat.placeholder_count >= 1 {
@@ -622,9 +629,18 @@ fn is_local_preferred_class(item_class: &str) -> bool {
         || c.contains("focus")
 }
 
+fn longest_literal_chunk(pattern: &str) -> String {
+    pattern
+        .split(['#', '\n'])
+        .map(|s| s.trim_start_matches('+'))
+        .max_by_key(|s| s.len())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn extract_first_number(s: &str) -> Option<f64> {
-    let re = regex::Regex::new(r"([+-]?\d+(?:\.\d+)?)").ok()?;
-    re.captures(s)?.get(1)?.as_str().parse::<f64>().ok()
+    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
+    RE.captures(s)?.get(1)?.as_str().parse::<f64>().ok()
 }
 
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, StatsError> {

@@ -13,10 +13,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowTextW, IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    HTCAPTION, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW,
+    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
+    HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
 
 pub fn hwnd_from_isize(val: isize) -> HWND {
@@ -71,15 +70,6 @@ pub fn cursor_pos() -> (i32, i32) {
         let _ = GetCursorPos(&mut pt);
     }
     (pt.x, pt.y)
-}
-
-pub fn primary_screen_size() -> (i32, i32) {
-    // SAFETY: Read-only Win32 metric queries.
-    unsafe {
-        let w = GetSystemMetrics(SM_CXSCREEN).max(640);
-        let h = GetSystemMetrics(SM_CYSCREEN).max(480);
-        (w, h)
-    }
 }
 
 pub fn window_title(hwnd_val: isize) -> String {

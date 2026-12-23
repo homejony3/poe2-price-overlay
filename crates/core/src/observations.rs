@@ -1,11 +1,14 @@
-use crate::estimate::weighted_quantile;
-use crate::item::Rarity;
+use crate::estimate::{weighted_quantile, Confidence, PriceEstimate};
+use crate::item::{ParsedItem, Rarity};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+
+const RETENTION_DAYS: i64 = 14;
+const UNIQUE_MAX_AGE_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
@@ -18,6 +21,180 @@ pub struct Observation {
     pub price_ex: f64,
     pub indexed: Option<DateTime<Utc>>,
     pub fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UniquePriceEntry {
+    pub quick_ex: f64,
+    pub list_ex: f64,
+    pub high_ex: f64,
+    pub n_samples: usize,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatTrend {
+    pub premium_per_unit_ex: f64,
+    pub median_val: f64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassTrend {
+    pub sample_count: usize,
+    pub median_ex: f64,
+    pub base_medians: HashMap<String, f64>,
+    pub stat_premiums: HashMap<String, StatTrend>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MarketModel {
+    pub uniques: HashMap<String, UniquePriceEntry>,
+    pub class_baselines: HashMap<String, ClassTrend>,
+}
+
+impl MarketModel {
+    pub fn build(observations: &[Observation]) -> Self {
+        let now = Utc::now();
+        let cutoff = now - Duration::days(RETENTION_DAYS);
+        let unique_cutoff = now - Duration::days(UNIQUE_MAX_AGE_DAYS);
+
+        let mut unique_groups: HashMap<String, Vec<(f64, DateTime<Utc>)>> = HashMap::new();
+        let mut class_groups: HashMap<String, Vec<&Observation>> = HashMap::new();
+
+        for obs in observations {
+            if obs.fetched_at < cutoff || !obs.price_ex.is_finite() || obs.price_ex <= 0.0 {
+                continue;
+            }
+            if obs.rarity == Rarity::Unique && obs.fetched_at >= unique_cutoff {
+                let u_name = obs
+                    .name
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or(&obs.base_type)
+                    .trim()
+                    .to_ascii_lowercase();
+                if !u_name.is_empty() {
+                    let key = format!(
+                        "{}::{}::{}",
+                        obs.league.trim().to_ascii_lowercase(),
+                        u_name,
+                        obs.corrupted
+                    );
+                    unique_groups
+                        .entry(key)
+                        .or_default()
+                        .push((obs.price_ex, obs.fetched_at));
+                }
+            } else if obs.rarity.is_gear() {
+                let key = format!(
+                    "{}::{}",
+                    obs.league.trim().to_ascii_lowercase(),
+                    obs.item_class.trim().to_ascii_lowercase()
+                );
+                class_groups.entry(key).or_default().push(obs);
+            }
+        }
+
+        let mut uniques = HashMap::new();
+        for (key, entries) in unique_groups {
+            let mut pairs: Vec<(f64, f64)> = entries
+                .iter()
+                .map(|(p, ts)| {
+                    let age = now.signed_duration_since(*ts);
+                    let w = if age < Duration::hours(24) { 1.0 } else { 0.6 };
+                    (*p, w)
+                })
+                .collect();
+            pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let updated_at = entries.iter().map(|(_, ts)| *ts).max().unwrap_or(now);
+            uniques.insert(
+                key,
+                UniquePriceEntry {
+                    quick_ex: weighted_quantile(&pairs, 0.15),
+                    list_ex: weighted_quantile(&pairs, 0.30),
+                    high_ex: weighted_quantile(&pairs, 0.75),
+                    n_samples: pairs.len(),
+                    updated_at,
+                },
+            );
+        }
+
+        let mut class_baselines = HashMap::new();
+        for (key, list) in class_groups {
+            let sample_count = list.len();
+            if sample_count == 0 {
+                continue;
+            }
+            let mut prices: Vec<f64> = list.iter().map(|o| o.price_ex).collect();
+            prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median_ex = simple_median(&prices);
+
+            // Base type medians (when >= 3 samples).
+            let mut by_base: HashMap<String, Vec<f64>> = HashMap::new();
+            let mut by_stat: HashMap<String, Vec<(f64, f64)>> = HashMap::new(); // stat_id -> (val, price_ex)
+            for obs in &list {
+                let b = obs.base_type.trim().to_ascii_lowercase();
+                if !b.is_empty() {
+                    by_base.entry(b).or_default().push(obs.price_ex);
+                }
+                for (id, val) in &obs.stats {
+                    if val.is_finite() && *val > 0.0 && !id.starts_with("__") {
+                        by_stat.entry(id.clone()).or_default().push((*val, obs.price_ex));
+                    }
+                }
+            }
+
+            let mut base_medians = HashMap::new();
+            for (b, mut bp) in by_base {
+                if bp.len() >= 3 {
+                    bp.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    base_medians.insert(b, simple_median(&bp));
+                }
+            }
+
+            let mut stat_premiums = HashMap::new();
+            for (id, vp) in by_stat {
+                if vp.len() < 3 {
+                    continue;
+                }
+                let mut vals: Vec<f64> = vp.iter().map(|(v, _)| *v).collect();
+                let mut s_prices: Vec<f64> = vp.iter().map(|(_, p)| *p).collect();
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                s_prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let med_val = simple_median(&vals);
+                let med_price = simple_median(&s_prices);
+                let premium = ((med_price - median_ex) / med_val.max(1.0)).max(0.0);
+                stat_premiums.insert(
+                    id,
+                    StatTrend {
+                        premium_per_unit_ex: premium,
+                        median_val: med_val,
+                        count: vp.len(),
+                    },
+                );
+            }
+
+            class_baselines.insert(
+                key,
+                ClassTrend {
+                    sample_count,
+                    median_ex,
+                    base_medians,
+                    stat_premiums,
+                },
+            );
+        }
+
+        Self {
+            uniques,
+            class_baselines,
+        }
+    }
 }
 
 /// Append fetched listings to `observations.jsonl`.
@@ -37,17 +214,23 @@ pub fn append_observations(path: &Path, observations: &[Observation]) -> std::io
     Ok(())
 }
 
-/// Simple local k-NN predictor over previously fetched trade listings.
+/// Local market-trend + k-NN predictor backed by `observations.jsonl` and `market_model.json`.
 #[derive(Debug, Clone)]
 pub struct KnnPredictor {
     path: PathBuf,
+    model_path: PathBuf,
     observations: Vec<Observation>,
+    pub model: MarketModel,
 }
 
 impl KnnPredictor {
     pub fn load(path: PathBuf) -> Self {
+        let model_path = path
+            .parent()
+            .map(|p| p.join("market_model.json"))
+            .unwrap_or_else(|| PathBuf::from("market_model.json"));
         let mut observations = Vec::new();
-        let cutoff = Utc::now() - Duration::days(7);
+        let cutoff = Utc::now() - Duration::days(RETENTION_DAYS);
         if let Ok(file) = fs::File::open(&path) {
             let reader = BufReader::new(file);
             for line in reader.lines().map_while(Result::ok) {
@@ -58,7 +241,17 @@ impl KnnPredictor {
                 }
             }
         }
-        Self { path, observations }
+        let model = MarketModel::build(&observations);
+        let pred = Self {
+            path,
+            model_path,
+            observations,
+            model,
+        };
+        if !pred.observations.is_empty() {
+            pred.save_model();
+        }
+        pred
     }
 
     pub fn observation_count(&self) -> usize {
@@ -71,20 +264,42 @@ impl KnnPredictor {
         }
         let _ = append_observations(&self.path, &obs);
         self.observations.extend(obs);
+        self.model = MarketModel::build(&self.observations);
+        self.save_model();
     }
 
-    /// Predicts `(median_ex, neighbor_count)` if at least 8 recent observations from the same
-    /// `item_class` and `league` have similarity >= 0.6.
+    fn save_model(&self) {
+        if let Some(parent) = self.model_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&self.model) {
+            let _ = fs::write(&self.model_path, json);
+        }
+    }
+
+    /// Secondary k-NN estimate shown alongside live Trade results (>= 8 neighbors, sim >= 0.6).
     pub fn predict(
         &self,
         item_stats: &[(String, f64)],
         item_class: &str,
         league: &str,
     ) -> Option<(f64, usize)> {
+        let res = self.knn_stats(item_stats, item_class, league, 0.6, 8)?;
+        Some((res.list_ex, res.count))
+    }
+
+    fn knn_stats(
+        &self,
+        item_stats: &[(String, f64)],
+        item_class: &str,
+        league: &str,
+        min_sim: f64,
+        min_neighbors: usize,
+    ) -> Option<KnnResult> {
         if item_stats.is_empty() {
             return None;
         }
-        let cutoff = Utc::now() - Duration::days(7);
+        let cutoff = Utc::now() - Duration::days(RETENTION_DAYS);
         let item_map: HashMap<&str, f64> = item_stats
             .iter()
             .filter(|(_, v)| v.is_finite() && *v != 0.0)
@@ -94,7 +309,7 @@ impl KnnPredictor {
             return None;
         }
 
-        let mut neighbors: Vec<(f64, f64)> = Vec::new(); // (similarity, price_ex)
+        let mut neighbors: Vec<(f64, f64)> = Vec::new();
         for obs in &self.observations {
             if obs.fetched_at < cutoff {
                 continue;
@@ -105,32 +320,373 @@ impl KnnPredictor {
                 continue;
             }
             let sim = stat_similarity(&item_map, &obs.stats);
-            if sim >= 0.6 {
+            if sim >= min_sim {
                 neighbors.push((sim, obs.price_ex));
             }
         }
 
-        if neighbors.len() < 8 {
+        if neighbors.len() < min_neighbors {
             return None;
         }
 
-        // Keep top-k = 15 by similarity descending.
         neighbors.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         neighbors.truncate(15);
         let count = neighbors.len();
+        let mean_sim = neighbors.iter().map(|(s, _)| *s).sum::<f64>() / count as f64;
 
-        // Weighted median by similarity score.
-        let mut price_weight: Vec<(f64, f64)> = neighbors
-            .into_iter()
-            .map(|(sim, price)| (price, sim))
-            .collect();
-        price_weight.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let med = weighted_quantile(&price_weight, 0.5);
-        if med.is_finite() && med > 0.0 {
-            Some((med, count))
+        let mut pw: Vec<(f64, f64)> = neighbors.into_iter().map(|(s, p)| (p, s)).collect();
+        pw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let quick_ex = weighted_quantile(&pw, 0.15);
+        let list_ex = weighted_quantile(&pw, 0.30);
+        let high_ex = weighted_quantile(&pw, 0.75);
+        if list_ex.is_finite() && list_ex > 0.0 {
+            Some(KnnResult {
+                quick_ex,
+                list_ex,
+                high_ex,
+                count,
+                mean_sim,
+            })
         } else {
             None
         }
+    }
+
+    /// Instant (< 5 ms) local price estimate combining:
+    /// - Unique index (for Uniques)
+    /// - Layer A: Local k-NN over similar cached listings
+    /// - Layer B: Learned per-class stat-trend model
+    /// - Layer C: Cold-start PoE2 market priors
+    pub fn predict_instant_gear(
+        &self,
+        item: &ParsedItem,
+        item_stats: &[(String, f64)],
+        pseudos: &HashMap<String, f64>,
+        league: &str,
+        divine_in_ex: Option<f64>,
+    ) -> (PriceEstimate, String) {
+        let league_low = league.trim().to_ascii_lowercase();
+
+        if item.rarity == Rarity::Unique {
+            let u_name = item
+                .name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&item.base_type)
+                .trim()
+                .to_ascii_lowercase();
+            let key = format!("{}::{}::{}", league_low, u_name, item.corrupted);
+            if let Some(entry) = self.model.uniques.get(&key) {
+                let conf = if entry.n_samples >= 5 {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                };
+                return (
+                    PriceEstimate {
+                        quick_sell_ex: entry.quick_ex,
+                        list_price_ex: entry.list_ex,
+                        high_ex: entry.high_ex,
+                        n_raw: entry.n_samples,
+                        n_used: entry.n_samples,
+                        confidence: conf,
+                        notes: vec![format!(
+                            "Instant local unique trend ({} listings)",
+                            entry.n_samples
+                        )],
+                    },
+                    "Local unique trend".to_string(),
+                );
+            }
+            return (
+                PriceEstimate::empty(0, "Unseen unique — checking live trade..."),
+                "Unseen unique".to_string(),
+            );
+        }
+
+        // Layer A: k-NN.
+        let layer_a = self.knn_stats(item_stats, &item.item_class, league, 0.45, 3);
+
+        // Layer B: Learned stat-trend model.
+        let class_key = format!("{}::{}", league_low, item.item_class.trim().to_ascii_lowercase());
+        let layer_b = self
+            .model
+            .class_baselines
+            .get(&class_key)
+            .filter(|ct| ct.sample_count >= 10)
+            .map(|ct| {
+                let base_low = item.base_type.trim().to_ascii_lowercase();
+                let mut est = ct
+                    .base_medians
+                    .get(&base_low)
+                    .copied()
+                    .unwrap_or(ct.median_ex);
+
+                let mut contribs: Vec<f64> = item_stats
+                    .iter()
+                    .filter(|(id, v)| !id.starts_with("__") && *v > 0.0)
+                    .filter_map(|(id, v)| {
+                        let st = ct.stat_premiums.get(id)?;
+                        let c = *v * st.premium_per_unit_ex;
+                        (c.is_finite() && c > 0.0).then_some(c)
+                    })
+                    .collect();
+                contribs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                let bonus: f64 = contribs.into_iter().take(4).sum();
+                est = (est + bonus).min((ct.median_ex * 50.0).max(50.0)).max(0.5);
+                (est, ct.sample_count)
+            });
+
+        match (layer_a, layer_b) {
+            (Some(a), Some((b_ex, _b_n))) if a.count >= 5 && a.mean_sim >= 0.55 => {
+                let quick = 0.7 * a.quick_ex + 0.3 * (0.75 * b_ex);
+                let list = 0.7 * a.list_ex + 0.3 * b_ex;
+                let high = 0.7 * a.high_ex + 0.3 * (1.35 * b_ex);
+                (
+                    PriceEstimate {
+                        quick_sell_ex: quick,
+                        list_price_ex: list,
+                        high_ex: high,
+                        n_raw: a.count,
+                        n_used: a.count,
+                        confidence: Confidence::Medium,
+                        notes: vec![format!(
+                            "Instant local trend ({} similar listings)",
+                            a.count
+                        )],
+                    },
+                    "Local Trend (k-NN + model)".to_string(),
+                )
+            }
+            (Some(a), Some((b_ex, _b_n))) => {
+                let quick = 0.5 * a.quick_ex + 0.5 * (0.75 * b_ex);
+                let list = 0.5 * a.list_ex + 0.5 * b_ex;
+                let high = 0.5 * a.high_ex + 0.5 * (1.35 * b_ex);
+                (
+                    PriceEstimate {
+                        quick_sell_ex: quick,
+                        list_price_ex: list,
+                        high_ex: high,
+                        n_raw: a.count,
+                        n_used: a.count,
+                        confidence: Confidence::Low,
+                        notes: vec![format!(
+                            "Instant local trend ({} similar listings — refining live)",
+                            a.count
+                        )],
+                    },
+                    "Local Trend (blended)".to_string(),
+                )
+            }
+            (None, Some((b_ex, b_n))) => {
+                let conf = if b_n >= 30 {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                };
+                (
+                    PriceEstimate {
+                        quick_sell_ex: b_ex * 0.75,
+                        list_price_ex: b_ex,
+                        high_ex: b_ex * 1.35,
+                        n_raw: b_n,
+                        n_used: b_n,
+                        confidence: conf,
+                        notes: vec![format!("Instant local trend ({} class listings)", b_n)],
+                    },
+                    "Local Trend (class model)".to_string(),
+                )
+            }
+            (Some(a), None) => (
+                PriceEstimate {
+                    quick_sell_ex: a.quick_ex,
+                    list_price_ex: a.list_ex,
+                    high_ex: a.high_ex,
+                    n_raw: a.count,
+                    n_used: a.count,
+                    confidence: if a.count >= 5 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                    notes: vec![format!(
+                        "Instant local trend ({} similar listings)",
+                        a.count
+                    )],
+                },
+                "Local Trend (k-NN)".to_string(),
+            ),
+            (None, None) => {
+                // Layer C: Cold-start PoE2 market priors.
+                let score = cold_start_prior_ex(item, pseudos, divine_in_ex);
+                (
+                    PriceEstimate {
+                        quick_sell_ex: (score * 0.7).max(0.3),
+                        list_price_ex: score,
+                        high_ex: score * 1.5,
+                        n_raw: 0,
+                        n_used: 0,
+                        confidence: Confidence::Low,
+                        notes: vec![
+                            "Instant estimate (PoE2 market priors — refining live)".to_string(),
+                        ],
+                    },
+                    "PoE2 market priors".to_string(),
+                )
+            }
+        }
+    }
+}
+
+struct KnnResult {
+    quick_ex: f64,
+    list_ex: f64,
+    high_ex: f64,
+    count: usize,
+    mean_sim: f64,
+}
+
+fn cold_start_prior_ex(
+    item: &ParsedItem,
+    pseudos: &HashMap<String, f64>,
+    divine_in_ex: Option<f64>,
+) -> f64 {
+    let mut score = 0.0;
+    let mut strong_hits = 0usize;
+
+    // Pseudo totals (res & life).
+    for (id, &val) in pseudos {
+        let low = id.to_ascii_lowercase();
+        if low.contains("total_elemental_resistance") {
+            if val >= 120.0 {
+                score += 15.0;
+                strong_hits += 1;
+            } else if val >= 90.0 {
+                score += 5.0;
+                strong_hits += 1;
+            } else if val >= 60.0 {
+                score += 1.5;
+            }
+        } else if low.contains("chaos_resistance") {
+            if val >= 30.0 {
+                score += 10.0;
+                strong_hits += 1;
+            } else if val >= 20.0 {
+                score += 3.0;
+                strong_hits += 1;
+            }
+        } else if low.contains("total_life") || low.ends_with("maximum_life") {
+            if val >= 140.0 {
+                score += 15.0;
+                strong_hits += 1;
+            } else if val >= 100.0 {
+                score += 5.0;
+                strong_hits += 1;
+            } else if val >= 60.0 {
+                score += 1.0;
+            }
+        }
+    }
+
+    let cls = item.item_class.to_ascii_lowercase();
+    for m in &item.mods {
+        let low = m.text.to_ascii_lowercase();
+        let v = m.values.first().copied().unwrap_or(0.0);
+        if cls.contains("boots") && low.contains("movement speed") {
+            if v >= 35.0 {
+                score += 25.0;
+                strong_hits += 1;
+            } else if v >= 30.0 {
+                score += 8.0;
+                strong_hits += 1;
+            } else if v >= 25.0 {
+                score += 2.0;
+            }
+        } else if low.contains("to level of all") {
+            if v >= 4.0 {
+                score += 60.0;
+                strong_hits += 1;
+            } else if v >= 3.0 {
+                score += 25.0;
+                strong_hits += 1;
+            } else if v >= 2.0 {
+                score += 8.0;
+                strong_hits += 1;
+            } else if v >= 1.0 {
+                score += 2.0;
+            }
+        } else if low.contains("to spirit") {
+            if v >= 50.0 {
+                score += 12.0;
+                strong_hits += 1;
+            } else if v >= 30.0 {
+                score += 3.0;
+                strong_hits += 1;
+            }
+        } else if (low.contains("critical hit chance") || low.contains("critical damage bonus"))
+            && v >= 20.0
+        {
+            score += 2.0;
+        } else if (low.contains("attack speed") || low.contains("cast speed")) && v >= 12.0 {
+            score += 2.0;
+        }
+    }
+
+    if let Some(wp) = &item.weapon_props {
+        if let Some(dps) = wp.dps() {
+            if dps >= 600.0 {
+                score += 40.0;
+                strong_hits += 1;
+            } else if dps >= 400.0 {
+                score += 10.0;
+                strong_hits += 1;
+            } else if dps >= 250.0 {
+                score += 2.0;
+            }
+        }
+    }
+
+    if let Some(ap) = &item.armour_props {
+        if let Some(es) = ap.energy_shield {
+            if es >= 500.0 {
+                score += 20.0;
+                strong_hits += 1;
+            } else if es >= 300.0 {
+                score += 4.0;
+                strong_hits += 1;
+            }
+        }
+    }
+
+    if item.ilvl.unwrap_or(0) >= 80 {
+        score += 1.0;
+    }
+
+    if strong_hits >= 4 {
+        score *= 2.5;
+    } else if strong_hits >= 3 {
+        score *= 1.5;
+    }
+
+    let scale = (divine_in_ex.unwrap_or(200.0) / 200.0).clamp(0.5, 3.0);
+    let scaled = score * scale;
+    if scaled < 0.8 {
+        0.5
+    } else {
+        scaled
+    }
+}
+
+fn simple_median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
     }
 }
 
