@@ -379,12 +379,94 @@ fn instant_predictor_learns_from_observations() {
     let (ring_est, ring_src) = pred.predict_instant_gear(&ring, &ring_stats, &ring_pseudos, "TestLeague", Some(300.0));
     assert!(ring_src.contains("Local Trend"), "unexpected source: {}", ring_src);
     assert!(ring_est.list_price_ex >= 35.0 && ring_est.list_price_ex <= 55.0, "got {}", ring_est.list_price_ex);
-    assert_eq!(ring_est.confidence, Confidence::Medium);
+    assert_eq!(ring_est.confidence, Confidence::High);
 
     let unique = parse_item_text(&load_fixture("unique_item.txt")).unwrap();
     let (u_est, u_src) = pred.predict_instant_gear(&unique, &[], &Default::default(), "TestLeague", Some(300.0));
     assert_eq!(u_src, "Local unique trend");
     assert!(u_est.list_price_ex >= 1170.0 && u_est.list_price_ex <= 1250.0, "got {}", u_est.list_price_ex);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn ridge_regression_learns_multiplicative_pricing() {
+    use poe2_price_core::{KnnPredictor, Observation};
+
+    let tmp_dir = std::env::temp_dir().join(format!("poe2_ridge_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let obs_path = tmp_dir.join("observations.jsonl");
+    let _ = std::fs::remove_file(&obs_path);
+
+    let mut pred = KnnPredictor::load(obs_path);
+    let now = Utc::now();
+    let mut obs = Vec::new();
+    // 15 cheap low-life rings (~1.5 ex) and 15 high-life/res rings (~40-60 ex).
+    for i in 0..15 {
+        obs.push(Observation {
+            league: "TestLeague".to_string(),
+            item_class: "Rings".to_string(),
+            base_type: "Iron Ring".to_string(),
+            rarity: Rarity::Rare,
+            ilvl: Some(50),
+            stats: vec![
+                ("explicit.life".to_string(), 15.0 + i as f64),
+                ("explicit.fire".to_string(), 10.0),
+            ],
+            price_ex: 1.0 + (i as f64 * 0.1),
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+        obs.push(Observation {
+            league: "TestLeague".to_string(),
+            item_class: "Rings".to_string(),
+            base_type: "Ruby Ring".to_string(),
+            rarity: Rarity::Rare,
+            ilvl: Some(80),
+            stats: vec![
+                ("explicit.life".to_string(), 95.0 + i as f64),
+                ("explicit.fire".to_string(), 42.0),
+            ],
+            price_ex: 40.0 + (i as f64 * 1.5),
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+    }
+    pred.record(obs);
+
+    let trend = pred
+        .model
+        .class_baselines
+        .get("testleague::rings")
+        .expect("rings trend built");
+    let low = trend
+        .predict_ridge_ex(
+            "Iron Ring",
+            &[
+                ("explicit.life".to_string(), 18.0),
+                ("explicit.fire".to_string(), 10.0),
+            ],
+        )
+        .expect("low pred");
+    let high = trend
+        .predict_ridge_ex(
+            "Ruby Ring",
+            &[
+                ("explicit.life".to_string(), 105.0),
+                ("explicit.fire".to_string(), 42.0),
+            ],
+        )
+        .expect("high pred");
+    assert!(
+        high > low * 5.0,
+        "expected high-stat ring ({}) >> low-stat ring ({})",
+        high,
+        low
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

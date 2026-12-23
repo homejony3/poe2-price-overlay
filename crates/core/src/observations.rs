@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 
 const RETENTION_DAYS: i64 = 14;
 const UNIQUE_MAX_AGE_DAYS: i64 = 7;
+const MAX_OBSERVATIONS: usize = 4_000;
+const COMPACT_THRESHOLD: usize = 4_500;
+const MAX_RIDGE_FEATURES: usize = 40;
+const RIDGE_LAMBDA: f64 = 4.0;
+const RIDGE_ITERS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
@@ -43,12 +48,56 @@ pub struct StatTrend {
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClassTrend {
     pub sample_count: usize,
     pub median_ex: f64,
+    #[serde(default)]
+    pub min_ex: f64,
+    #[serde(default)]
+    pub max_ex: f64,
     pub base_medians: HashMap<String, f64>,
     pub stat_premiums: HashMap<String, StatTrend>,
+    #[serde(default)]
+    pub log_intercept: f64,
+    #[serde(default)]
+    pub feature_scales: HashMap<String, f64>,
+    #[serde(default)]
+    pub feature_weights: HashMap<String, f64>,
+    #[serde(default)]
+    pub base_log_offsets: HashMap<String, f64>,
+}
+
+impl ClassTrend {
+    /// Evaluates the learned log-price Ridge regression model on an item.
+    pub fn predict_ridge_ex(&self, base_type: &str, item_stats: &[(String, f64)]) -> Option<f64> {
+        if self.sample_count < 12 || self.feature_scales.is_empty() {
+            return None;
+        }
+        let mut pred_log = self.log_intercept;
+        let base_low = base_type.trim().to_ascii_lowercase();
+        if let Some(&off) = self.base_log_offsets.get(&base_low) {
+            pred_log += off;
+        }
+        for (id, val) in item_stats {
+            if !val.is_finite() || *val <= 0.0 {
+                continue;
+            }
+            if let (Some(&scale), Some(&w)) =
+                (self.feature_scales.get(id), self.feature_weights.get(id))
+            {
+                let z = (*val / scale.max(1e-3)).clamp(0.0, 4.0);
+                pred_log += w * z;
+            }
+        }
+        let raw = pred_log.exp();
+        if !raw.is_finite() {
+            return None;
+        }
+        let lo = (self.min_ex * 0.5).max(0.3);
+        let hi = (self.max_ex * 2.0).max(50.0);
+        Some(raw.clamp(lo, hi))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -133,18 +182,27 @@ impl MarketModel {
             let mut prices: Vec<f64> = list.iter().map(|o| o.price_ex).collect();
             prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let median_ex = simple_median(&prices);
+            let min_ex = *prices.first().unwrap_or(&0.5);
+            let max_ex = *prices.last().unwrap_or(&50.0);
 
-            // Base type medians (when >= 3 samples).
             let mut by_base: HashMap<String, Vec<f64>> = HashMap::new();
-            let mut by_stat: HashMap<String, Vec<(f64, f64)>> = HashMap::new(); // stat_id -> (val, price_ex)
+            let mut by_stat: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+            let mut feat_vals: HashMap<String, Vec<f64>> = HashMap::new();
+
             for obs in &list {
                 let b = obs.base_type.trim().to_ascii_lowercase();
                 if !b.is_empty() {
                     by_base.entry(b).or_default().push(obs.price_ex);
                 }
                 for (id, val) in &obs.stats {
-                    if val.is_finite() && *val > 0.0 && !id.starts_with("__") {
-                        by_stat.entry(id.clone()).or_default().push((*val, obs.price_ex));
+                    if val.is_finite() && *val > 0.0 {
+                        feat_vals.entry(id.clone()).or_default().push(*val);
+                        if !id.starts_with("__") {
+                            by_stat
+                                .entry(id.clone())
+                                .or_default()
+                                .push((*val, obs.price_ex));
+                        }
                     }
                 }
             }
@@ -179,13 +237,27 @@ impl MarketModel {
                 );
             }
 
+            // Fast log-price Ridge regression via coordinate descent (6 iterations).
+            let (log_intercept, feature_scales, feature_weights, base_log_offsets) =
+                if sample_count >= 12 {
+                    fit_log_ridge(&list, &feat_vals, &base_medians)
+                } else {
+                    (median_ex.max(0.1).ln(), HashMap::new(), HashMap::new(), HashMap::new())
+                };
+
             class_baselines.insert(
                 key,
                 ClassTrend {
                     sample_count,
                     median_ex,
+                    min_ex,
+                    max_ex,
                     base_medians,
                     stat_premiums,
+                    log_intercept,
+                    feature_scales,
+                    feature_weights,
+                    base_log_offsets,
                 },
             );
         }
@@ -195,6 +267,146 @@ impl MarketModel {
             class_baselines,
         }
     }
+}
+
+fn fit_log_ridge(
+    list: &[&Observation],
+    feat_vals: &HashMap<String, Vec<f64>>,
+    base_medians: &HashMap<String, f64>,
+) -> (f64, HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) {
+    // Select synthetic equipment features + top frequent stat IDs (up to MAX_RIDGE_FEATURES).
+    let mut feat_counts: Vec<(&String, usize, bool)> = feat_vals
+        .iter()
+        .filter(|(_, vs)| vs.len() >= 2)
+        .map(|(k, vs)| (k, vs.len(), k.starts_with("__")))
+        .collect();
+    feat_counts.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    feat_counts.truncate(MAX_RIDGE_FEATURES);
+
+    let mut feature_scales = HashMap::with_capacity(feat_counts.len());
+    let mut feature_idx = HashMap::with_capacity(feat_counts.len());
+    let mut feat_names = Vec::with_capacity(feat_counts.len());
+    for (idx, (id, _, _)) in feat_counts.into_iter().enumerate() {
+        let mut vs = feat_vals[id].clone();
+        vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let scale = simple_median(&vs).max(1.0);
+        feature_scales.insert(id.clone(), scale);
+        feature_idx.insert(id.as_str(), idx);
+        feat_names.push(id.clone());
+    }
+
+    let n = list.len();
+    let f = feat_names.len();
+    let ys: Vec<f64> = list.iter().map(|o| o.price_ex.max(0.05).ln()).collect();
+    let bases: Vec<String> = list
+        .iter()
+        .map(|o| o.base_type.trim().to_ascii_lowercase())
+        .collect();
+
+    // Sparse standardized feature rows: Vec<(feat_idx, z_val)>.
+    let rows: Vec<Vec<(usize, f64)>> = list
+        .iter()
+        .map(|obs| {
+            let mut r = Vec::new();
+            for (id, val) in &obs.stats {
+                if !val.is_finite() || *val <= 0.0 {
+                    continue;
+                }
+                if let Some(&idx) = feature_idx.get(id.as_str()) {
+                    let scale = feature_scales[&feat_names[idx]];
+                    let z = (*val / scale).clamp(0.0, 4.0);
+                    r.push((idx, z));
+                }
+            }
+            r
+        })
+        .collect();
+
+    // Precompute column postings for O(nnz) coordinate descent.
+    let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); f];
+    let mut col_sq: Vec<f64> = vec![0.0; f];
+    for (row_i, row) in rows.iter().enumerate() {
+        for &(col_j, z) in row {
+            col_entries[col_j].push((row_i, z));
+            col_sq[col_j] += z * z;
+        }
+    }
+
+    let mut intercept = ys.iter().sum::<f64>() / n as f64;
+    let mut weights = vec![0.0_f64; f];
+    let mut base_offsets: HashMap<String, f64> = base_medians
+        .keys()
+        .map(|b| (b.clone(), 0.0))
+        .collect();
+
+    // Maintain residuals r_i = y_i - y_hat_i.
+    let mut resid: Vec<f64> = ys.iter().map(|&y| y - intercept).collect();
+
+    for _ in 0..RIDGE_ITERS {
+        // Intercept update.
+        let mean_r = resid.iter().sum::<f64>() / n as f64;
+        intercept += mean_r;
+        for r in &mut resid {
+            *r -= mean_r;
+        }
+
+        // Feature weight updates.
+        for j in 0..f {
+            let denom = col_sq[j] + RIDGE_LAMBDA;
+            if denom <= 1e-9 || col_entries[j].is_empty() {
+                continue;
+            }
+            let old_w = weights[j];
+            let mut dot = 0.0;
+            for &(row_i, z) in &col_entries[j] {
+                dot += z * (resid[row_i] + old_w * z);
+            }
+            let new_w = (dot / denom).clamp(-1.5, 2.5);
+            let delta = new_w - old_w;
+            if delta.abs() > 1e-6 {
+                weights[j] = new_w;
+                for &(row_i, z) in &col_entries[j] {
+                    resid[row_i] -= delta * z;
+                }
+            }
+        }
+
+        // Base-type residual offsets.
+        let mut base_sum: HashMap<&str, (f64, usize)> = HashMap::new();
+        for (i, b) in bases.iter().enumerate() {
+            if let Some(&old_off) = base_offsets.get(b) {
+                let entry = base_sum.entry(b.as_str()).or_insert((0.0, 0));
+                entry.0 += resid[i] + old_off;
+                entry.1 += 1;
+            }
+        }
+        let mut deltas: HashMap<String, f64> = HashMap::new();
+        for (b, (s, c)) in base_sum {
+            let old_off = base_offsets.get(b).copied().unwrap_or(0.0);
+            let new_off = (s / (c as f64 + RIDGE_LAMBDA)).clamp(-1.5, 1.5);
+            let d = new_off - old_off;
+            if d.abs() > 1e-6 {
+                base_offsets.insert(b.to_string(), new_off);
+                deltas.insert(b.to_string(), d);
+            }
+        }
+        if !deltas.is_empty() {
+            for (i, b) in bases.iter().enumerate() {
+                if let Some(&d) = deltas.get(b) {
+                    resid[i] -= d;
+                }
+            }
+        }
+    }
+
+    let mut feature_weights = HashMap::with_capacity(f);
+    for (j, name) in feat_names.into_iter().enumerate() {
+        if weights[j].abs() > 1e-4 {
+            feature_weights.insert(name, weights[j]);
+        }
+    }
+
+    (intercept, feature_scales, feature_weights, base_offsets)
 }
 
 /// Append fetched listings to `observations.jsonl`.
@@ -214,7 +426,20 @@ pub fn append_observations(path: &Path, observations: &[Observation]) -> std::io
     Ok(())
 }
 
-/// Local market-trend + k-NN predictor backed by `observations.jsonl` and `market_model.json`.
+fn rewrite_observations(path: &Path, observations: &[Observation]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::File::create(path)?;
+    for obs in observations {
+        if let Ok(line) = serde_json::to_string(obs) {
+            let _ = writeln!(file, "{}", line);
+        }
+    }
+    Ok(())
+}
+
+/// Local market-trend + log-price Ridge + k-NN predictor backed by `observations.jsonl` and `market_model.json`.
 #[derive(Debug, Clone)]
 pub struct KnnPredictor {
     path: PathBuf,
@@ -230,10 +455,12 @@ impl KnnPredictor {
             .map(|p| p.join("market_model.json"))
             .unwrap_or_else(|| PathBuf::from("market_model.json"));
         let mut observations = Vec::new();
+        let mut raw_lines = 0usize;
         let cutoff = Utc::now() - Duration::days(RETENTION_DAYS);
         if let Ok(file) = fs::File::open(&path) {
             let reader = BufReader::new(file);
             for line in reader.lines().map_while(Result::ok) {
+                raw_lines += 1;
                 if let Ok(obs) = serde_json::from_str::<Observation>(&line) {
                     if obs.fetched_at >= cutoff && obs.price_ex.is_finite() && obs.price_ex > 0.0 {
                         observations.push(obs);
@@ -241,6 +468,14 @@ impl KnnPredictor {
                 }
             }
         }
+        if observations.len() > MAX_OBSERVATIONS {
+            let drop_n = observations.len() - MAX_OBSERVATIONS;
+            observations.drain(0..drop_n);
+        }
+        if raw_lines > COMPACT_THRESHOLD {
+            let _ = rewrite_observations(&path, &observations);
+        }
+
         let model = MarketModel::build(&observations);
         let pred = Self {
             path,
@@ -258,12 +493,24 @@ impl KnnPredictor {
         self.observations.len()
     }
 
+    pub fn fresh_observation_count(&self, hours: i64) -> usize {
+        let cutoff = Utc::now() - Duration::hours(hours);
+        self.observations
+            .iter()
+            .filter(|o| o.fetched_at >= cutoff)
+            .count()
+    }
+
     pub fn record(&mut self, obs: Vec<Observation>) {
         if obs.is_empty() {
             return;
         }
         let _ = append_observations(&self.path, &obs);
         self.observations.extend(obs);
+        if self.observations.len() > MAX_OBSERVATIONS {
+            let drop_n = self.observations.len() - MAX_OBSERVATIONS;
+            self.observations.drain(0..drop_n);
+        }
         self.model = MarketModel::build(&self.observations);
         self.save_model();
     }
@@ -356,7 +603,7 @@ impl KnnPredictor {
     /// Instant (< 5 ms) local price estimate combining:
     /// - Unique index (for Uniques)
     /// - Layer A: Local k-NN over similar cached listings
-    /// - Layer B: Learned per-class stat-trend model
+    /// - Layer B: Log-price Ridge regression model
     /// - Layer C: Cold-start PoE2 market priors
     pub fn predict_instant_gear(
         &self,
@@ -408,61 +655,53 @@ impl KnnPredictor {
         // Layer A: k-NN.
         let layer_a = self.knn_stats(item_stats, &item.item_class, league, 0.45, 3);
 
-        // Layer B: Learned stat-trend model.
+        // Layer B: Log-price Ridge regression (falls back to base median + stat premiums).
         let class_key = format!("{}::{}", league_low, item.item_class.trim().to_ascii_lowercase());
         let layer_b = self
             .model
             .class_baselines
             .get(&class_key)
             .filter(|ct| ct.sample_count >= 10)
-            .map(|ct| {
-                let base_low = item.base_type.trim().to_ascii_lowercase();
-                let mut est = ct
-                    .base_medians
-                    .get(&base_low)
-                    .copied()
-                    .unwrap_or(ct.median_ex);
-
-                let mut contribs: Vec<f64> = item_stats
-                    .iter()
-                    .filter(|(id, v)| !id.starts_with("__") && *v > 0.0)
-                    .filter_map(|(id, v)| {
-                        let st = ct.stat_premiums.get(id)?;
-                        let c = *v * st.premium_per_unit_ex;
-                        (c.is_finite() && c > 0.0).then_some(c)
-                    })
-                    .collect();
-                contribs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                let bonus: f64 = contribs.into_iter().take(4).sum();
-                est = (est + bonus).min((ct.median_ex * 50.0).max(50.0)).max(0.5);
-                (est, ct.sample_count)
+            .and_then(|ct| {
+                let est = ct
+                    .predict_ridge_ex(&item.base_type, item_stats)
+                    .unwrap_or_else(|| {
+                        let base_low = item.base_type.trim().to_ascii_lowercase();
+                        let mut e = ct
+                            .base_medians
+                            .get(&base_low)
+                            .copied()
+                            .unwrap_or(ct.median_ex);
+                        let mut contribs: Vec<f64> = item_stats
+                            .iter()
+                            .filter(|(id, v)| !id.starts_with("__") && *v > 0.0)
+                            .filter_map(|(id, v)| {
+                                let st = ct.stat_premiums.get(id)?;
+                                let c = *v * st.premium_per_unit_ex;
+                                (c.is_finite() && c > 0.0).then_some(c)
+                            })
+                            .collect();
+                        contribs
+                            .sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                        e += contribs.into_iter().take(4).sum::<f64>();
+                        e.clamp(0.5, (ct.median_ex * 50.0).max(50.0))
+                    });
+                est.is_finite().then_some((est, ct.sample_count))
             });
 
         match (layer_a, layer_b) {
-            (Some(a), Some((b_ex, _b_n))) if a.count >= 5 && a.mean_sim >= 0.55 => {
-                let quick = 0.7 * a.quick_ex + 0.3 * (0.75 * b_ex);
-                let list = 0.7 * a.list_ex + 0.3 * b_ex;
-                let high = 0.7 * a.high_ex + 0.3 * (1.35 * b_ex);
-                (
-                    PriceEstimate {
-                        quick_sell_ex: quick,
-                        list_price_ex: list,
-                        high_ex: high,
-                        n_raw: a.count,
-                        n_used: a.count,
-                        confidence: Confidence::Medium,
-                        notes: vec![format!(
-                            "Instant local trend ({} similar listings)",
-                            a.count
-                        )],
-                    },
-                    "Local Trend (k-NN + model)".to_string(),
-                )
-            }
             (Some(a), Some((b_ex, _b_n))) => {
-                let quick = 0.5 * a.quick_ex + 0.5 * (0.75 * b_ex);
-                let list = 0.5 * a.list_ex + 0.5 * b_ex;
-                let high = 0.5 * a.high_ex + 0.5 * (1.35 * b_ex);
+                let spread = (a.high_ex - a.quick_ex) / a.list_ex.max(0.1);
+                let (w_a, w_b, conf) = if a.count >= 8 && a.mean_sim >= 0.58 && spread < 0.7 {
+                    (0.65, 0.35, Confidence::High)
+                } else if a.count >= 5 && a.mean_sim >= 0.52 {
+                    (0.65, 0.35, Confidence::Medium)
+                } else {
+                    (0.5, 0.5, Confidence::Low)
+                };
+                let quick = w_a * a.quick_ex + w_b * (0.75 * b_ex);
+                let list = w_a * a.list_ex + w_b * b_ex;
+                let high = w_a * a.high_ex + w_b * (1.35 * b_ex);
                 (
                     PriceEstimate {
                         quick_sell_ex: quick,
@@ -470,17 +709,17 @@ impl KnnPredictor {
                         high_ex: high,
                         n_raw: a.count,
                         n_used: a.count,
-                        confidence: Confidence::Low,
+                        confidence: conf,
                         notes: vec![format!(
-                            "Instant local trend ({} similar listings — refining live)",
+                            "Instant local model ({} similar listings)",
                             a.count
                         )],
                     },
-                    "Local Trend (blended)".to_string(),
+                    "Local Trend (k-NN + Ridge)".to_string(),
                 )
             }
             (None, Some((b_ex, b_n))) => {
-                let conf = if b_n >= 30 {
+                let conf = if b_n >= 40 {
                     Confidence::Medium
                 } else {
                     Confidence::Low
@@ -493,9 +732,9 @@ impl KnnPredictor {
                         n_raw: b_n,
                         n_used: b_n,
                         confidence: conf,
-                        notes: vec![format!("Instant local trend ({} class listings)", b_n)],
+                        notes: vec![format!("Instant log-price model ({} class listings)", b_n)],
                     },
-                    "Local Trend (class model)".to_string(),
+                    "Local Trend (Ridge model)".to_string(),
                 )
             }
             (Some(a), None) => (
@@ -518,7 +757,6 @@ impl KnnPredictor {
                 "Local Trend (k-NN)".to_string(),
             ),
             (None, None) => {
-                // Layer C: Cold-start PoE2 market priors.
                 let score = cold_start_prior_ex(item, pseudos, divine_in_ex);
                 (
                     PriceEstimate {
@@ -528,9 +766,7 @@ impl KnnPredictor {
                         n_raw: 0,
                         n_used: 0,
                         confidence: Confidence::Low,
-                        notes: vec![
-                            "Instant estimate (PoE2 market priors — refining live)".to_string(),
-                        ],
+                        notes: vec!["Instant estimate (PoE2 priors — building local DB)".to_string()],
                     },
                     "PoE2 market priors".to_string(),
                 )
@@ -555,7 +791,6 @@ fn cold_start_prior_ex(
     let mut score = 0.0;
     let mut strong_hits = 0usize;
 
-    // Pseudo totals (res & life).
     for (id, &val) in pseudos {
         let low = id.to_ascii_lowercase();
         if low.contains("total_elemental_resistance") {

@@ -60,6 +60,7 @@ pub enum AppEvent {
         total: usize,
         error: Option<String>,
     },
+    ObsCountUpdated(usize),
     FocusTab(Option<Tab>),
     ClearSession,
     Toast(String),
@@ -100,6 +101,7 @@ pub struct OverlayApp {
     pub hwnd: Arc<AtomicIsize>,
     pub capture_enabled: Arc<AtomicBool>,
     pub restore_clipboard: Arc<AtomicBool>,
+    pub background_harvest: Arc<AtomicBool>,
     icon_cache: IconCache,
 
     active_tab: Tab,
@@ -109,6 +111,7 @@ pub struct OverlayApp {
 
     // Item tab state
     loading: bool,
+    last_check_ms: Option<u128>,
     current_seq: u64,
     current_item: Option<ParsedItem>,
     current_result: Option<PriceResult>,
@@ -147,6 +150,7 @@ impl OverlayApp {
         hwnd: Arc<AtomicIsize>,
         capture_enabled: Arc<AtomicBool>,
         restore_clipboard: Arc<AtomicBool>,
+        background_harvest: Arc<AtomicBool>,
         tx: Sender<AppEvent>,
         rx: Receiver<AppEvent>,
         startup_warning: Option<String>,
@@ -197,12 +201,14 @@ impl OverlayApp {
             hwnd,
             capture_enabled,
             restore_clipboard,
+            background_harvest,
             icon_cache,
             active_tab: Tab::Item,
             last_game_hwnd: None,
             was_focused: false,
             toast: startup_warning.map(|w| (w, Instant::now() + Duration::from_secs(6))),
             loading: false,
+            last_check_ms: None,
             current_seq: 0,
             current_item: None,
             current_result: None,
@@ -401,7 +407,9 @@ impl OverlayApp {
 
         let engine = self.current_engine();
 
+        let t0 = Instant::now();
         let instant = engine.predict_instant(&item, mode);
+        self.last_check_ms = Some(t0.elapsed().as_millis());
         if overrides.is_none() {
             self.editable_filters = instant.filters.clone();
         }
@@ -411,9 +419,14 @@ impl OverlayApp {
             self.apply_result_to_session(&item.raw_text, &instant);
         }
         let is_ninja = instant.source == PriceSource::Ninja;
+        let smart_skip = !force_live
+            && self.config.smart_live_refine
+            && (instant.estimate.confidence == Confidence::High
+                || (instant.estimate.confidence == Confidence::Medium
+                    && instant.estimate.list_price_ex < self.config.vendor_threshold_ex));
         self.current_result = Some(instant);
 
-        if is_ninja && overrides.is_none() {
+        if (is_ninja && overrides.is_none()) || smart_skip {
             self.loading = false;
             return;
         }
@@ -615,6 +628,9 @@ impl OverlayApp {
                         None => Some(format!("Synced +{} listings ({} total)", added, total)),
                     };
                 }
+                AppEvent::ObsCountUpdated(total) => {
+                    self.obs_count = total;
+                }
                 AppEvent::FocusTab(tab_opt) => {
                     if let Some(t) = tab_opt {
                         self.active_tab = t;
@@ -692,6 +708,8 @@ impl OverlayApp {
         let cache_dir = app_data_dir().join("cache");
         self.restore_clipboard
             .store(self.config.restore_clipboard, Ordering::Relaxed);
+        self.background_harvest
+            .store(self.config.background_harvest, Ordering::Relaxed);
         let new_engine = Arc::new(PriceEngine::new(
             self.trade.clone(),
             stats,
@@ -918,6 +936,11 @@ impl OverlayApp {
                                     theme::confidence_color(est.confidence),
                                 );
                                 theme::meta_pill(ui, res.source.label(), theme::TEXT_SECONDARY);
+                                if let Some(ms) = self.last_check_ms {
+                                    if !self.loading {
+                                        theme::meta_pill(ui, &format!("{} ms", ms), theme::TEXT_MUTED);
+                                    }
+                                }
                                 if self.loading {
                                     ui.spinner();
                                     ui.label(
@@ -1677,6 +1700,14 @@ impl OverlayApp {
                     ui.checkbox(
                         &mut self.config.auto_live_search,
                         "Auto-refine instant estimate with live Trade API",
+                    );
+                    ui.checkbox(
+                        &mut self.config.smart_live_refine,
+                        "Smart skip live query on confident local / vendor hits",
+                    );
+                    ui.checkbox(
+                        &mut self.config.background_harvest,
+                        "Background market trend collector (~1 query / 40s)",
                     );
                     ui.checkbox(
                         &mut self.config.restore_clipboard,

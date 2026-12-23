@@ -468,8 +468,8 @@ fn build_default_rows(
         }
     }
 
-    if mode == SearchMode::Broad {
-        // Keep only the top 4 non-junk filters enabled, ranked by importance.
+    if matches!(mode, SearchMode::Broad | SearchMode::Standard) {
+        // Keep only the top 4 non-junk filters enabled by default so Standard rarely 0-matches.
         let mut ranked: Vec<(usize, u8)> = rows
             .iter()
             .enumerate()

@@ -98,15 +98,15 @@ pub fn spawn_hotkey_thread(
             let item_text = if from_poe2 {
                 old_clip = win::read_clipboard_retry();
                 let seq_before = win::clipboard_seq();
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(12));
                 win::send_ctrl_alt_c();
 
-                let deadline = Instant::now() + Duration::from_millis(600);
+                let deadline = Instant::now() + Duration::from_millis(500);
                 while Instant::now() < deadline {
                     if win::clipboard_seq() != seq_before {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(15));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 win::read_clipboard_retry()
             } else {

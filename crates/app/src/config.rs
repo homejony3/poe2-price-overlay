@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub hide_on_focus_loss: bool,
     pub auto_price_session: bool,
     pub auto_live_search: bool,
+    pub smart_live_refine: bool,
+    pub background_harvest: bool,
 }
 
 impl Default for AppConfig {
@@ -41,6 +43,8 @@ impl Default for AppConfig {
             hide_on_focus_loss: true,
             auto_price_session: true,
             auto_live_search: true,
+            smart_live_refine: true,
+            background_harvest: true,
         }
     }
 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -74,6 +75,7 @@ pub struct PriceEngine {
     pub thresholds: PriceThresholds,
     pub max_listings: usize,
     pub cache_dir: PathBuf,
+    last_user_activity_secs: Arc<AtomicU64>,
 }
 
 impl PriceEngine {
@@ -99,7 +101,29 @@ impl PriceEngine {
             thresholds,
             max_listings,
             cache_dir,
+            last_user_activity_secs: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn mark_user_activity(&self) {
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.last_user_activity_secs.store(now, Ordering::Relaxed);
+    }
+
+    pub fn seconds_since_user_activity(&self) -> u64 {
+        let last = self.last_user_activity_secs.load(Ordering::Relaxed);
+        if last == 0 {
+            return u64::MAX;
+        }
+        let now = Utc::now().timestamp().max(0) as u64;
+        now.saturating_sub(last)
+    }
+
+    pub fn fresh_observation_count(&self, hours: i64) -> usize {
+        self.knn
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .fresh_observation_count(hours)
     }
 
     pub fn current_rate_limit_wait(&self) -> Option<Duration> {
@@ -234,6 +258,7 @@ impl PriceEngine {
         mode: SearchMode,
         overrides: Option<Vec<FilterRow>>,
     ) -> PriceResult {
+        self.mark_user_activity();
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         if overrides.is_none() {
@@ -516,6 +541,97 @@ impl PriceEngine {
             }
         }
         Ok((added_total, self.observation_count()))
+    }
+
+    /// Politely harvests a single 10-listing market slice (yielding immediately to user activity).
+    pub async fn harvest_one_slice(&self, slice_idx: usize) -> Result<(usize, usize), String> {
+        if self.seconds_since_user_activity() < 25 || self.trade.current_rate_limit_wait().is_some()
+        {
+            return Ok((0, self.observation_count()));
+        }
+
+        const SLICES: &[(&str, &str, bool)] = &[
+            ("Rings", "accessory.ring", false),
+            ("Amulets", "accessory.amulet", false),
+            ("Belts", "accessory.belt", false),
+            ("Boots", "armour.boots", false),
+            ("Gloves", "armour.gloves", false),
+            ("Helmets", "armour.helmet", false),
+            ("Body Armours", "armour.chest", false),
+            ("Bows", "weapon.bow", false),
+            ("Crossbows", "weapon.crossbow", false),
+            ("Wands", "weapon.wand", false),
+            ("Quarterstaves", "weapon.warstaff", false),
+            ("Uniques", "", true),
+        ];
+
+        let (item_class, cat, is_unique) = SLICES[slice_idx % SLICES.len()];
+        let high_tier_pass = (slice_idx / SLICES.len()) % 2 == 1;
+
+        let q = if is_unique {
+            json!({
+                "query": {
+                    "status": { "option": "online" },
+                    "filters": { "type_filters": { "filters": { "rarity": { "option": "unique" } } } }
+                },
+                "sort": { "indexed": "desc" }
+            })
+        } else if high_tier_pass {
+            json!({
+                "query": {
+                    "status": { "option": "online" },
+                    "filters": {
+                        "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } },
+                        "trade_filters": { "filters": { "price": { "min": 3, "option": "exalted" } } }
+                    }
+                },
+                "sort": { "indexed": "desc" }
+            })
+        } else {
+            json!({
+                "query": {
+                    "status": { "option": "online" },
+                    "filters": { "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } } }
+                },
+                "sort": { "indexed": "desc" }
+            })
+        };
+
+        let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
+        match self
+            .trade
+            .search_and_fetch(&self.league, &q, 10, &ninja_snap)
+            .await
+        {
+            Ok((_search, listings)) => {
+                let now = Utc::now();
+                let obs: Vec<Observation> = listings
+                    .into_iter()
+                    .filter_map(|l| {
+                        let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                        Some(Observation {
+                            league: self.league.clone(),
+                            item_class: item_class.to_string(),
+                            base_type: l.item_summary.type_line,
+                            rarity: l.item_summary.rarity,
+                            ilvl: l.item_summary.ilvl,
+                            stats: l.stat_values,
+                            price_ex,
+                            indexed: l.indexed,
+                            fetched_at: now,
+                            corrupted: l.item_summary.corrupted,
+                            name: (!l.item_summary.name.is_empty()).then_some(l.item_summary.name),
+                        })
+                    })
+                    .collect();
+                let added = obs.len();
+                if !obs.is_empty() {
+                    self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
+                }
+                Ok((added, self.observation_count()))
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 

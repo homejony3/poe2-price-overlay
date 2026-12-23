@@ -100,6 +100,8 @@ impl TradeClient {
         let http = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .gzip(true)
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .timeout(Duration::from_secs(20))
             .build()?;
         Ok(Self {
@@ -112,6 +114,11 @@ impl TradeClient {
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Lightweight HEAD request to keep the TLS socket to pathofexile.com warm.
+    pub async fn warm_connection(&self) {
+        let _ = self.http.head(LEAGUES_URL).send().await;
     }
 
     /// Maximum wait currently enforced by either the search or fetch limiter.
@@ -255,52 +262,98 @@ impl TradeClient {
         search_id: &str,
         ninja: &NinjaPrices,
     ) -> Result<Vec<Listing>, TradeError> {
-        let mut out = Vec::new();
         let take_n = ids.len().min(max_n);
-        for chunk in ids[..take_n].chunks(10) {
-            self.fetch_limiter.acquire().await;
-            let joined = chunk.join(",");
-            let url = format!(
-                "{}/fetch/{}?query={}",
-                TRADE_BASE,
-                joined,
-                urlencoding::encode(search_id)
-            );
-            let resp = self.http.get(&url).send().await?;
+        if take_n == 0 {
+            return Ok(Vec::new());
+        }
 
-            let limit_hdr = header_str(&resp, "x-rate-limit-ip");
-            let state_hdr = header_str(&resp, "x-rate-limit-ip-state");
-            self.fetch_limiter
-                .update_from_headers(limit_hdr.as_deref(), state_hdr.as_deref());
+        let chunks: Vec<Vec<String>> = ids[..take_n].chunks(10).map(|c| c.to_vec()).collect();
+        if chunks.len() == 1 {
+            return fetch_chunk(&self.http, &self.fetch_limiter, &chunks[0], search_id, ninja).await;
+        }
 
-            let status = resp.status();
-            if status.as_u16() == 429 {
-                let retry_after = header_str(&resp, "retry-after")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(30);
-                self.fetch_limiter.mark_rate_limited(retry_after);
-                return Err(TradeError::RateLimited(retry_after));
-            }
+        // Run multiple fetch chunks concurrently to cut Narrow fetch time roughly in half.
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let http = self.http.clone();
+            let limiter = self.fetch_limiter.clone();
+            let sid = search_id.to_string();
+            let ninja_c = ninja.clone();
+            handles.push(tokio::spawn(async move {
+                fetch_chunk(&http, &limiter, &chunk, &sid, &ninja_c).await
+            }));
+        }
 
-            let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(TradeError::Api {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
-
-            let v: Value = serde_json::from_str(&text)?;
-            if let Some(arr) = v.get("result").and_then(|x| x.as_array()) {
-                for entry in arr {
-                    if let Some(listing) = parse_listing(entry, ninja) {
-                        out.push(listing);
+        let mut out = Vec::new();
+        let mut first_err: Option<TradeError> = None;
+        for h in handles {
+            match h.await {
+                Ok(Ok(listings)) => out.extend(listings),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
                 }
+                Err(_) => {}
+            }
+        }
+        if out.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(out)
     }
+}
+
+async fn fetch_chunk(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    chunk: &[String],
+    search_id: &str,
+    ninja: &NinjaPrices,
+) -> Result<Vec<Listing>, TradeError> {
+    limiter.acquire().await;
+    let joined = chunk.join(",");
+    let url = format!(
+        "{}/fetch/{}?query={}",
+        TRADE_BASE,
+        joined,
+        urlencoding::encode(search_id)
+    );
+    let resp = http.get(&url).send().await?;
+
+    let limit_hdr = header_str(&resp, "x-rate-limit-ip");
+    let state_hdr = header_str(&resp, "x-rate-limit-ip-state");
+    limiter.update_from_headers(limit_hdr.as_deref(), state_hdr.as_deref());
+
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        let retry_after = header_str(&resp, "retry-after")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(30);
+        limiter.mark_rate_limited(retry_after);
+        return Err(TradeError::RateLimited(retry_after));
+    }
+
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(TradeError::Api {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+
+    let mut out = Vec::new();
+    let v: Value = serde_json::from_str(&text)?;
+    if let Some(arr) = v.get("result").and_then(|x| x.as_array()) {
+        for entry in arr {
+            if let Some(listing) = parse_listing(entry, ninja) {
+                out.push(listing);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {

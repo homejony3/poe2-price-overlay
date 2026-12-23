@@ -69,6 +69,7 @@ fn main() {
     let hwnd = Arc::new(AtomicIsize::new(0));
     let capture_enabled = Arc::new(AtomicBool::new(false));
     let restore_clipboard = Arc::new(AtomicBool::new(config.restore_clipboard));
+    let background_harvest = Arc::new(AtomicBool::new(config.background_harvest));
     let (tx, rx) = mpsc::channel();
 
     let data_dir = app_data_dir();
@@ -133,6 +134,7 @@ fn main() {
         hwnd,
         capture_enabled,
         restore_clipboard,
+        background_harvest,
         tx,
         rx,
         startup_warning,
@@ -150,6 +152,7 @@ fn main() {
             hwnd,
             capture_enabled,
             restore_clipboard,
+            background_harvest,
             tx,
             rx,
             startup_warning,
@@ -168,6 +171,47 @@ fn main() {
                     let result = eng.check(job.item, SearchMode::Standard, None).await;
                     let _ = worker_tx.send(AppEvent::SessionPriced { id: job.id, result });
                     worker_ctx.request_repaint();
+                }
+            });
+        }
+
+        // Polite background TLS keep-alive + market trend harvester (1 slice every 40s, yields to Alt+L).
+        {
+            let h_slot = engine_slot.clone();
+            let h_trade = trade.clone();
+            let h_flag = background_harvest.clone();
+            let h_tx = tx.clone();
+            let h_ctx = ctx.clone();
+            rt_handle.spawn(async move {
+                h_trade.warm_connection().await;
+                let mut slice_idx = 0usize;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(40));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let eng = h_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    if eng.seconds_since_user_activity() >= 25 {
+                        h_trade.warm_connection().await;
+                    }
+                    if !h_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    if eng.fresh_observation_count(24) >= 1_500 {
+                        continue;
+                    }
+                    if eng.seconds_since_user_activity() < 25
+                        || eng.current_rate_limit_wait().is_some()
+                    {
+                        continue;
+                    }
+                    if let Ok((added, total)) = eng.harvest_one_slice(slice_idx).await {
+                        slice_idx = slice_idx.wrapping_add(1);
+                        if added > 0 {
+                            let _ = h_tx.send(AppEvent::ObsCountUpdated(total));
+                            h_ctx.request_repaint();
+                        }
+                    }
                 }
             });
         }
@@ -207,6 +251,7 @@ fn main() {
             hwnd,
             capture_enabled,
             restore_clipboard,
+            background_harvest,
             tx,
             rx,
             startup_warning,
