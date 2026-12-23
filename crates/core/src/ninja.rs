@@ -44,6 +44,12 @@ pub struct NinjaPrices {
     pub by_id: HashMap<String, f64>,
     /// Optional 7-day percent change by lowercase name.
     pub sparkline_change: HashMap<String, f64>,
+    /// Lowercase item name -> poe.ninja image URL.
+    #[serde(default)]
+    pub images_by_name: HashMap<String, String>,
+    /// Lowercase item id -> poe.ninja image URL.
+    #[serde(default)]
+    pub images_by_id: HashMap<String, String>,
 }
 
 impl NinjaPrices {
@@ -59,6 +65,8 @@ impl NinjaPrices {
             by_name,
             by_id,
             sparkline_change: HashMap::new(),
+            images_by_name: HashMap::new(),
+            images_by_id: HashMap::new(),
         }
     }
 
@@ -112,6 +120,14 @@ impl NinjaPrices {
         self.sparkline_change.get(&key).copied()
     }
 
+    pub fn lookup_image(&self, name: &str) -> Option<&str> {
+        let key = name.trim().to_ascii_lowercase();
+        self.images_by_name
+            .get(&key)
+            .or_else(|| self.images_by_id.get(&key))
+            .map(|s| s.as_str())
+    }
+
     pub fn cache_path(cache_dir: &Path, league: &str) -> std::path::PathBuf {
         let safe: String = league
             .chars()
@@ -143,7 +159,7 @@ impl NinjaPrices {
     ) -> Self {
         if !force_refresh {
             if let Some(cached) = Self::load_cache(cache_dir, league) {
-                if !cached.is_stale() && cached.by_name.len() > 5 {
+                if !cached.is_stale() && cached.by_name.len() > 5 && !cached.images_by_name.is_empty() {
                     return cached;
                 }
             }
@@ -204,6 +220,18 @@ impl NinjaPrices {
                         item.get("name").and_then(|v| v.as_str()),
                     ) {
                         id_to_name.insert(id.to_string(), name.to_string());
+                        if let Some(img) = item
+                            .get("image")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.images_by_id
+                                .entry(id.trim().to_ascii_lowercase())
+                                .or_insert_with(|| img.to_string());
+                            out.images_by_name
+                                .entry(name.trim().to_ascii_lowercase())
+                                .or_insert_with(|| img.to_string());
+                        }
                     }
                 }
             }
@@ -214,6 +242,18 @@ impl NinjaPrices {
                         item.get("name").and_then(|v| v.as_str()),
                     ) {
                         id_to_name.entry(id.to_string()).or_insert_with(|| name.to_string());
+                        if let Some(img) = item
+                            .get("image")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.images_by_id
+                                .entry(id.trim().to_ascii_lowercase())
+                                .or_insert_with(|| img.to_string());
+                            out.images_by_name
+                                .entry(name.trim().to_ascii_lowercase())
+                                .or_insert_with(|| img.to_string());
+                        }
                     }
                 }
             }

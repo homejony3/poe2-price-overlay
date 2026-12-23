@@ -60,6 +60,8 @@ pub struct ItemSummary {
     pub ev: Option<f64>,
     #[serde(default)]
     pub es: Option<f64>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 fn default_rare() -> Rarity {
@@ -375,6 +377,11 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let rarity = parse_item_rarity(item.and_then(|i| i.get("rarity")));
+    let icon = item
+        .and_then(|i| i.get("icon"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
 
     let ext = item.and_then(|i| i.get("extended"));
     let get_ext_f64 = |k: &str| {
@@ -483,6 +490,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             ar,
             ev,
             es,
+            icon,
         },
         stat_ids,
         stat_values,

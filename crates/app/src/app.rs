@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::icons::{self, IconCache};
 use crate::theme;
 use crate::tray;
 use crate::win;
@@ -6,7 +7,7 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use global_hotkey::GlobalHotKeyManager;
 use poe2_price_core::{
     app_data_dir, format_price, format_price_short, parse_item_text_with_bases, Confidence,
-    FilterRow, ParsedItem, PriceEngine, PriceResult, PriceSource, SearchMode, TradeClient,
+    FilterRow, ParsedItem, PriceEngine, PriceResult, PriceSource, Rarity, SearchMode, TradeClient,
 };
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -75,6 +76,7 @@ pub struct SessionEntry {
     pub confidence: Confidence,
     pub recommendation: String,
     pub source: Option<PriceSource>,
+    pub icon_url: Option<String>,
     pub raw_text: String,
 }
 
@@ -98,6 +100,7 @@ pub struct OverlayApp {
     pub hwnd: Arc<AtomicIsize>,
     pub capture_enabled: Arc<AtomicBool>,
     pub restore_clipboard: Arc<AtomicBool>,
+    icon_cache: IconCache,
 
     active_tab: Tab,
     last_game_hwnd: Option<isize>,
@@ -180,6 +183,8 @@ impl OverlayApp {
             }
         }
 
+        let icon_cache = IconCache::new(app_data_dir().join("cache").join("icons"));
+
         let mut app = Self {
             _hotkey_manager: hotkey_manager,
             config,
@@ -192,6 +197,7 @@ impl OverlayApp {
             hwnd,
             capture_enabled,
             restore_clipboard,
+            icon_cache,
             active_tab: Tab::Item,
             last_game_hwnd: None,
             was_focused: false,
@@ -227,6 +233,68 @@ impl OverlayApp {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn resolve_named_icon(
+        &mut self,
+        name: &str,
+        live_url: Option<&str>,
+        allow_poe2db: bool,
+        ctx: &egui::Context,
+    ) -> Option<egui::TextureId> {
+        let eng = self.current_engine();
+        let direct_url = live_url
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                eng.stats
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup_static_image(name)
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| {
+                eng.ninja
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup_image(name)
+                    .map(|s| s.to_string())
+            });
+        let poe2db_name = (direct_url.is_none() && allow_poe2db).then(|| name.to_string());
+        self.icon_cache
+            .get_or_request(name, direct_url, poe2db_name, self.trade.http(), &self.rt, ctx)
+    }
+
+    fn resolve_item_icon(
+        &mut self,
+        item: &ParsedItem,
+        live_url: Option<&str>,
+        ctx: &egui::Context,
+    ) -> Option<egui::TextureId> {
+        let key = if item.rarity == Rarity::Unique {
+            item.name.as_deref().unwrap_or(&item.base_type)
+        } else {
+            &item.base_type
+        };
+        let eng = self.current_engine();
+        let direct_url = live_url
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let st = eng.stats.read().unwrap_or_else(|e| e.into_inner());
+                st.lookup_static_image(key)
+                    .or_else(|| st.lookup_static_image(&item.base_type))
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| {
+                let n = eng.ninja.read().unwrap_or_else(|e| e.into_inner());
+                n.lookup_image(key)
+                    .or_else(|| n.lookup_image(&item.base_type))
+                    .map(|s| s.to_string())
+            });
+        let poe2db_name = direct_url.is_none().then(|| key.to_string());
+        self.icon_cache
+            .get_or_request(key, direct_url, poe2db_name, self.trade.http(), &self.rt, ctx)
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, secs: u64) {
@@ -333,7 +401,6 @@ impl OverlayApp {
 
         let engine = self.current_engine();
 
-        // Instant local estimate on frame 1.
         let instant = engine.predict_instant(&item, mode);
         if overrides.is_none() {
             self.editable_filters = instant.filters.clone();
@@ -385,6 +452,7 @@ impl OverlayApp {
             confidence: Confidence::None,
             recommendation: "Queued...".to_string(),
             source: None,
+            icon_url: None,
             raw_text,
         });
         if auto_queue && self.config.auto_price_session {
@@ -393,6 +461,10 @@ impl OverlayApp {
     }
 
     fn apply_result_to_session(&mut self, raw_text: &str, result: &PriceResult) {
+        let icon_url = result
+            .listings
+            .first()
+            .and_then(|l| l.item_summary.icon.clone());
         if let Some(entry) = self.session_items.iter_mut().find(|e| e.raw_text == raw_text) {
             entry.status = if let Some(err) = &result.error {
                 SessionItemStatus::Error(err.clone())
@@ -406,6 +478,9 @@ impl OverlayApp {
             entry.confidence = result.estimate.confidence;
             entry.recommendation = result.recommendation.clone();
             entry.source = Some(result.source);
+            if icon_url.is_some() {
+                entry.icon_url = icon_url;
+            }
         }
     }
 
@@ -470,6 +545,7 @@ impl OverlayApp {
                             confidence: instant.estimate.confidence,
                             recommendation: instant.recommendation,
                             source: Some(instant.source),
+                            icon_url: None,
                             raw_text,
                         });
                     }
@@ -477,6 +553,10 @@ impl OverlayApp {
                 AppEvent::SessionPriced { id, result } => {
                     self.obs_count = self.current_engine().observation_count();
                     self.divine_in_ex = result.divine_in_ex.or(self.divine_in_ex);
+                    let icon_url = result
+                        .listings
+                        .first()
+                        .and_then(|l| l.item_summary.icon.clone());
                     if let Some(entry) = self.session_items.iter_mut().find(|e| e.id == id) {
                         entry.status = if let Some(err) = &result.error {
                             SessionItemStatus::Error(err.clone())
@@ -490,6 +570,9 @@ impl OverlayApp {
                         entry.confidence = result.estimate.confidence;
                         entry.recommendation = result.recommendation;
                         entry.source = Some(result.source);
+                        if icon_url.is_some() {
+                            entry.icon_url = icon_url;
+                        }
                     }
                 }
                 AppEvent::MarketRefreshed {
@@ -518,7 +601,6 @@ impl OverlayApp {
                             stats_count, ninja_count
                         )),
                     };
-                    // Release temporary JSON parse buffers back to Windows.
                     win::trim_working_set();
                 }
                 AppEvent::TrendsSynced {
@@ -624,22 +706,18 @@ impl OverlayApp {
         *self.engine_slot.write().unwrap_or_else(|e| e.into_inner()) = new_engine;
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
+    fn render_top_bar(&mut self, ctx: &egui::Context, exalt_icon: Option<egui::TextureId>) {
         let hwnd = win::ensure_hwnd(&self.hwnd);
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_HEADER)
+                    .fill(theme::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_OUTER))
                     .inner_margin(Margin::symmetric(10, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.5, theme::GOLD);
-
+                    icons::draw_inline_icon(ui, exalt_icon, 18.0);
                     let drag_resp = ui.add(
                         egui::Label::new(
                             RichText::new("PoE2 Price")
@@ -688,9 +766,11 @@ impl OverlayApp {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("✕").size(12.0).color(theme::TEXT_MUTED))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
+                                egui::Button::new(
+                                    RichText::new("✕").size(12.0).color(theme::TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
                             )
                             .on_hover_text("Hide to tray (Esc)")
                             .clicked()
@@ -699,9 +779,11 @@ impl OverlayApp {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("—").size(12.0).color(theme::TEXT_MUTED))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
+                                egui::Button::new(
+                                    RichText::new("—").size(12.0).color(theme::TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
                             )
                             .on_hover_text("Minimize to tray")
                             .clicked()
@@ -713,85 +795,129 @@ impl OverlayApp {
             });
     }
 
-    fn render_item_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_item_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        exalt_icon: Option<egui::TextureId>,
+        divine_icon: Option<egui::TextureId>,
+    ) {
+        let item_opt = self.current_item.clone();
+        let res_opt = self.current_result.clone();
+        let live_icon_url = res_opt
+            .as_ref()
+            .and_then(|r| r.listings.first())
+            .and_then(|l| l.item_summary.icon.clone());
+        let item_tex = item_opt
+            .as_ref()
+            .and_then(|it| self.resolve_item_icon(it, live_icon_url.as_deref(), ctx));
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if let Some(wait) = self.current_engine().current_rate_limit_wait() {
-                    theme::tinted_frame(theme::AMBER_BG, theme::AMBER).show(ui, |ui| {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new(format!("Rate limited — retrying in {}s", wait.as_secs().max(1)))
-                                .color(theme::AMBER)
-                                .strong(),
+                            RichText::new(format!(
+                                "Rate limited — retrying in {}s",
+                                wait.as_secs().max(1)
+                            ))
+                            .color(theme::STATUS_WARN)
+                            .strong(),
                         );
                     });
                     ui.add_space(6.0);
                 }
 
-                if let Some(item) = self.current_item.clone() {
-                    let (fg, tint_bg) = theme::rarity_accent(item.rarity);
-                    theme::tinted_frame(tint_bg, fg.gamma_multiply(0.45)).show(ui, |ui| {
+                if let Some(item) = item_opt {
+                    let r_col = theme::rarity_color(item.rarity);
+                    // Item header card with real game icon slot.
+                    theme::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(item.display_name())
-                                .size(17.5)
-                                .strong()
-                                .color(fg),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(
-                                RichText::new(&item.item_class)
-                                    .size(theme::FONT_SM)
-                                    .color(theme::TEXT_MUTED),
+                        ui.horizontal(|ui| {
+                            icons::draw_item_icon(
+                                ui,
+                                item_tex,
+                                56.0,
+                                r_col.gamma_multiply(0.55),
+                                &item.base_type,
                             );
-                            if let Some(ilvl) = item.ilvl {
-                                theme::pill_badge(
-                                    ui,
-                                    &format!("iLvl {}", ilvl),
-                                    theme::TEXT_PRIMARY,
-                                    theme::BG_CARD,
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(item.display_name())
+                                        .size(16.5)
+                                        .strong()
+                                        .color(r_col),
                                 );
-                            }
-                            if let Some(q) = item.quality {
-                                theme::pill_badge(
-                                    ui,
-                                    &format!("Q+{}%", q),
-                                    theme::SKY,
-                                    theme::SKY_BG,
+                                ui.label(
+                                    RichText::new(&item.item_class)
+                                        .size(theme::FONT_SM)
+                                        .color(theme::TEXT_SECONDARY),
                                 );
-                            }
-                            if item.corrupted {
-                                theme::pill_badge(ui, "CORRUPTED", theme::CRIMSON, theme::CRIMSON_BG);
-                            }
-                            if item.unidentified {
-                                theme::pill_badge(ui, "UNID", theme::AMBER, theme::AMBER_BG);
-                            }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if let Some(ilvl) = item.ilvl {
+                                        theme::meta_pill(
+                                            ui,
+                                            &format!("iLvl {}", ilvl),
+                                            theme::TEXT_SECONDARY,
+                                        );
+                                    }
+                                    if let Some(q) = item.quality {
+                                        theme::meta_pill(
+                                            ui,
+                                            &format!("Q+{}%", q),
+                                            theme::TEXT_SECONDARY,
+                                        );
+                                    }
+                                    if item.corrupted {
+                                        theme::meta_pill(ui, "Corrupted", theme::STATUS_BAD);
+                                    }
+                                    if item.unidentified {
+                                        theme::meta_pill(ui, "Unidentified", theme::STATUS_WARN);
+                                    }
+                                });
+                            });
                         });
                     });
 
                     ui.add_space(8.0);
 
-                    if let Some(res) = self.current_result.clone() {
+                    if let Some(res) = res_opt {
                         let est = &res.estimate;
+                        let is_div = res
+                            .divine_in_ex
+                            .map(|d| est.list_price_ex >= d)
+                            .unwrap_or(false);
+                        let hero_orb = if is_div { divine_icon } else { exalt_icon };
+
+                        // Hero price card.
                         theme::card_frame().show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             if let Some(err) = &res.error {
-                                ui.colored_label(theme::CRIMSON, format!("Error: {}", err));
+                                ui.label(
+                                    RichText::new(format!("Error: {}", err))
+                                        .color(theme::STATUS_BAD),
+                                );
                                 ui.add_space(4.0);
                             }
 
-                            // Hero price line + badges.
                             ui.horizontal_wrapped(|ui| {
+                                icons::draw_inline_icon(ui, hero_orb, 22.0);
                                 ui.label(
                                     RichText::new(format_price(est.list_price_ex, res.divine_in_ex))
-                                        .size(25.0)
+                                        .size(24.0)
                                         .strong()
                                         .color(theme::GOLD),
                                 );
-                                let (c_fg, c_bg) = theme::confidence_colors(est.confidence);
-                                theme::pill_badge(ui, &est.confidence.label().to_uppercase(), c_fg, c_bg);
-                                theme::pill_badge(ui, res.source.label(), theme::SKY, theme::SKY_BG);
+                                theme::meta_pill(
+                                    ui,
+                                    &est.confidence.label().to_uppercase(),
+                                    theme::confidence_color(est.confidence),
+                                );
+                                theme::meta_pill(ui, res.source.label(), theme::TEXT_SECONDARY);
                                 if self.loading {
                                     ui.spinner();
                                     ui.label(
@@ -804,15 +930,15 @@ impl OverlayApp {
 
                             ui.add_space(6.0);
 
-                            // 3-tile KPI strip.
+                            // Uniform 3-tile KPI strip.
                             ui.columns(3, |cols| {
                                 kpi_mini_tile(
                                     &mut cols[0],
                                     "QUICK SELL",
                                     &format_price_short(est.quick_sell_ex, res.divine_in_ex),
                                     theme::TEXT_PRIMARY,
-                                    theme::BG_INPUT,
-                                    theme::BORDER_SUBTLE,
+                                    theme::BG_ELEVATED,
+                                    theme::BORDER,
                                 );
                                 kpi_mini_tile(
                                     &mut cols[1],
@@ -820,15 +946,15 @@ impl OverlayApp {
                                     &format_price_short(est.list_price_ex, res.divine_in_ex),
                                     theme::GOLD,
                                     theme::GOLD_BG,
-                                    theme::GOLD.gamma_multiply(0.5),
+                                    theme::GOLD_DIM,
                                 );
                                 kpi_mini_tile(
                                     &mut cols[2],
                                     "HIGH END",
                                     &format_price_short(est.high_ex, res.divine_in_ex),
-                                    theme::EMERALD,
-                                    theme::BG_INPUT,
-                                    theme::BORDER_SUBTLE,
+                                    theme::TEXT_PRIMARY,
+                                    theme::BG_ELEVATED,
+                                    theme::BORDER,
                                 );
                             });
 
@@ -844,25 +970,34 @@ impl OverlayApp {
 
                             ui.add_space(6.0);
 
-                            // Recommendation callout banner.
-                            let (rec_fg, rec_bg) = if res.recommendation.contains("Vendor") {
-                                (theme::CRIMSON, theme::CRIMSON_BG)
+                            // Uniform recommendation banner.
+                            let rec_col = if res.recommendation.contains("Vendor") {
+                                theme::STATUS_BAD
                             } else if res.recommendation.contains("uncertain") {
-                                (theme::AMBER, theme::AMBER_BG)
+                                theme::STATUS_WARN
                             } else {
-                                (theme::EMERALD, theme::EMERALD_BG)
+                                theme::STATUS_GOOD
                             };
-                            theme::tinted_frame(rec_bg, rec_fg.gamma_multiply(0.5)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&res.recommendation).strong().color(rec_fg));
-                            });
+                            egui::Frame::new()
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(9, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&res.recommendation)
+                                            .strong()
+                                            .color(rec_col),
+                                    );
+                                });
 
                             if est.n_raw > 0 || res.knn_estimate.is_some() || !est.notes.is_empty() {
                                 ui.add_space(4.0);
                                 if est.n_raw > 0 {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Sample: {}/{} valid listings after anti-bait & dedupe",
+                                            "{}/{} valid listings after anti-bait & seller dedupe",
                                             est.n_used, est.n_raw
                                         ))
                                         .size(theme::FONT_SM)
@@ -877,7 +1012,7 @@ impl OverlayApp {
                                             n
                                         ))
                                         .size(theme::FONT_SM)
-                                        .color(theme::SKY),
+                                        .color(theme::TEXT_SECONDARY),
                                     );
                                 }
                                 for note in &est.notes {
@@ -892,7 +1027,7 @@ impl OverlayApp {
 
                         ui.add_space(8.0);
 
-                        // Mode switcher + action buttons.
+                        // Uniform mode switcher + action row.
                         ui.horizontal_wrapped(|ui| {
                             let current_mode = self.current_mode;
                             theme::pill_track_frame().show(ui, |ui| {
@@ -949,15 +1084,7 @@ impl OverlayApp {
                                 });
                             });
 
-                            if ui
-                                .add(theme::action_btn(
-                                    "Live",
-                                    theme::EMERALD,
-                                    theme::EMERALD_BG,
-                                    theme::EMERALD.gamma_multiply(0.6),
-                                ))
-                                .clicked()
-                            {
+                            if ui.add(theme::secondary_btn("Live")).clicked() {
                                 self.start_price_check(
                                     item.clone(),
                                     self.current_mode,
@@ -967,15 +1094,7 @@ impl OverlayApp {
                                     true,
                                 );
                             }
-                            if ui
-                                .add(theme::action_btn(
-                                    "Apply Filters",
-                                    theme::GOLD,
-                                    theme::GOLD_BG,
-                                    theme::GOLD.gamma_multiply(0.6),
-                                ))
-                                .clicked()
-                            {
+                            if ui.add(theme::primary_btn("Apply Filters")).clicked() {
                                 let ov = self.editable_filters.clone();
                                 self.start_price_check(
                                     item.clone(),
@@ -987,27 +1106,11 @@ impl OverlayApp {
                                 );
                             }
                             if let Some(url) = &res.trade_url {
-                                if ui
-                                    .add(theme::action_btn(
-                                        "Trade ↗",
-                                        theme::SKY,
-                                        theme::SKY_BG,
-                                        theme::SKY.gamma_multiply(0.55),
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.add(theme::secondary_btn("Trade ↗")).clicked() {
                                     win::open_url_browser(url);
                                 }
                             }
-                            if ui
-                                .add(theme::action_btn(
-                                    "+ Session",
-                                    theme::TEXT_PRIMARY,
-                                    theme::BG_CARD_ALT,
-                                    theme::BORDER_SUBTLE,
-                                ))
-                                .clicked()
-                            {
+                            if ui.add(theme::secondary_btn("+ Session")).clicked() {
                                 let raw = item.raw_text.clone();
                                 self.enqueue_session_item(item.clone(), raw.clone(), false);
                                 self.apply_result_to_session(&raw, &res);
@@ -1021,7 +1124,7 @@ impl OverlayApp {
                         if !self.editable_filters.is_empty() {
                             theme::card_frame().show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(RichText::new("Filters").strong().color(theme::TEXT_PRIMARY));
+                                ui.label(RichText::new("Filters").strong().color(theme::GOLD));
                                 ui.add_space(3.0);
                                 egui::Grid::new("filters_grid")
                                     .striped(true)
@@ -1029,22 +1132,42 @@ impl OverlayApp {
                                     .spacing([6.0, 4.0])
                                     .show(ui, |ui| {
                                         ui.label("");
-                                        ui.label(RichText::new("Mod").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Val").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Min").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Max").size(theme::FONT_SM).color(theme::TEXT_MUTED));
+                                        ui.label(
+                                            RichText::new("Mod")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Val")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Min")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Max")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
                                         ui.end_row();
 
                                         for row in &mut self.editable_filters {
                                             ui.checkbox(&mut row.enabled, "");
                                             let label_short = truncate_str(&row.label, 34);
                                             ui.horizontal(|ui| {
-                                                let kind_col = match row.kind.as_str() {
-                                                    "pseudo" => theme::GOLD,
-                                                    "implicit" => theme::SKY,
-                                                    _ => theme::TEXT_MUTED,
+                                                let kind_col = if row.kind == "pseudo" {
+                                                    theme::GOLD
+                                                } else {
+                                                    theme::TEXT_MUTED
                                                 };
-                                                theme::pill_badge(ui, &row.kind[..row.kind.len().min(3)], kind_col, theme::BG_INPUT);
+                                                theme::meta_pill(
+                                                    ui,
+                                                    &row.kind[..row.kind.len().min(3)],
+                                                    kind_col,
+                                                );
                                                 ui.label(label_short).on_hover_text(format!(
                                                     "{} [{}]",
                                                     row.label, row.kind
@@ -1087,12 +1210,11 @@ impl OverlayApp {
                             theme::card_frame().show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Listings").strong());
-                                    theme::pill_badge(
+                                    ui.label(RichText::new("Listings").strong().color(theme::GOLD));
+                                    theme::meta_pill(
                                         ui,
                                         &format!("{} total", res.search_total),
-                                        theme::TEXT_MUTED,
-                                        theme::BG_INPUT,
+                                        theme::TEXT_SECONDARY,
                                     );
                                 });
                                 ui.add_space(3.0);
@@ -1101,10 +1223,26 @@ impl OverlayApp {
                                     .num_columns(4)
                                     .spacing([12.0, 4.0])
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new("Listed").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Ex Eq.").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Age").size(theme::FONT_SM).color(theme::TEXT_MUTED));
-                                        ui.label(RichText::new("Account").size(theme::FONT_SM).color(theme::TEXT_MUTED));
+                                        ui.label(
+                                            RichText::new("Listed")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Ex Eq.")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Age")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Account")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
                                         ui.end_row();
 
                                         for l in &res.listings {
@@ -1112,7 +1250,9 @@ impl OverlayApp {
                                             ui.label(
                                                 RichText::new(
                                                     l.price_ex
-                                                        .map(|ex| format_price_short(ex, res.divine_in_ex))
+                                                        .map(|ex| {
+                                                            format_price_short(ex, res.divine_in_ex)
+                                                        })
                                                         .unwrap_or_else(|| "—".to_string()),
                                                 )
                                                 .color(theme::GOLD),
@@ -1131,75 +1271,87 @@ impl OverlayApp {
                 } else {
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Ready to price-check")
-                                .size(16.0)
-                                .strong()
-                                .color(theme::GOLD),
-                        );
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Hover any item in Path of Exile 2 and press {} for an instant price estimate.",
-                                self.config.hotkey
-                            ))
-                            .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Toggle tray window: {}  •  Capture mode: {}  •  Hide: Esc",
-                                self.config.toggle_overlay_hotkey,
-                                self.config.capture_toggle_hotkey
-                            ))
-                            .size(theme::FONT_SM)
-                            .color(theme::TEXT_MUTED),
-                        );
+                        ui.horizontal(|ui| {
+                            icons::draw_item_icon(
+                                ui,
+                                exalt_icon,
+                                44.0,
+                                theme::GOLD_DIM,
+                                "E",
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Ready to price-check")
+                                        .size(15.5)
+                                        .strong()
+                                        .color(theme::GOLD),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Hover an item in PoE2 and press {} for an instant estimate.",
+                                        self.config.hotkey
+                                    ))
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::meta_pill(ui, &self.config.hotkey, theme::GOLD);
+                            theme::meta_pill(
+                                ui,
+                                &format!("Tray: {}", self.config.toggle_overlay_hotkey),
+                                theme::TEXT_SECONDARY,
+                            );
+                            theme::meta_pill(
+                                ui,
+                                &format!("Capture: {}", self.config.capture_toggle_hotkey),
+                                theme::TEXT_SECONDARY,
+                            );
+                        });
                     });
                 }
 
                 ui.add_space(8.0);
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::CollapsingHeader::new(RichText::new("Paste item text").strong())
-                        .default_open(self.current_item.is_none())
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.paste_buffer)
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Item Class: ...\nRarity: ..."),
-                            );
-                            if let Some(err) = &self.paste_error {
-                                ui.colored_label(theme::CRIMSON, err);
-                            }
-                            ui.add_space(4.0);
-                            if ui
-                                .add(theme::action_btn(
-                                    "Check pasted item",
-                                    theme::GOLD,
-                                    theme::GOLD_BG,
-                                    theme::GOLD.gamma_multiply(0.7),
-                                ))
-                                .clicked()
-                            {
-                                let bases = self.current_engine().base_types();
-                                match parse_item_text_with_bases(&self.paste_buffer, &bases) {
-                                    Ok(item) => {
-                                        self.start_price_check(
-                                            item,
-                                            SearchMode::Standard,
-                                            None,
-                                            ctx,
-                                            true,
-                                            false,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        self.paste_error = Some(err.to_string());
-                                    }
+                    egui::CollapsingHeader::new(
+                        RichText::new("Paste item text")
+                            .strong()
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .default_open(self.current_item.is_none())
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.paste_buffer)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Item Class: ...\nRarity: ..."),
+                        );
+                        if let Some(err) = &self.paste_error {
+                            ui.label(RichText::new(err).color(theme::STATUS_BAD));
+                        }
+                        ui.add_space(4.0);
+                        if ui.add(theme::primary_btn("Check Item")).clicked() {
+                            let bases = self.current_engine().base_types();
+                            match parse_item_text_with_bases(&self.paste_buffer, &bases) {
+                                Ok(item) => {
+                                    self.start_price_check(
+                                        item,
+                                        SearchMode::Standard,
+                                        None,
+                                        ctx,
+                                        true,
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    self.paste_error = Some(err.to_string());
                                 }
                             }
-                        });
+                        }
+                    });
                 });
             });
     }
@@ -1227,15 +1379,12 @@ impl OverlayApp {
             ui.set_width(ui.available_width());
             let mut cap_on = self.capture_enabled.load(Ordering::Relaxed);
             ui.horizontal(|ui| {
-                if ui
-                    .add(theme::action_btn(
-                        if cap_on { "● Capture ON" } else { "○ Capture OFF" },
-                        if cap_on { theme::EMERALD } else { theme::TEXT_MUTED },
-                        if cap_on { theme::EMERALD_BG } else { theme::BG_INPUT },
-                        if cap_on { theme::EMERALD } else { theme::BORDER_SUBTLE },
-                    ))
-                    .clicked()
-                {
+                let cap_btn = if cap_on {
+                    theme::primary_btn("● Capture ON")
+                } else {
+                    theme::secondary_btn("○ Capture OFF")
+                };
+                if ui.add(cap_btn).clicked() {
                     cap_on = !cap_on;
                     self.capture_enabled.store(cap_on, Ordering::Relaxed);
                 }
@@ -1257,54 +1406,38 @@ impl OverlayApp {
                     &format_price(total_list, self.divine_in_ex),
                     theme::GOLD,
                     theme::GOLD_BG,
-                    theme::GOLD.gamma_multiply(0.5),
+                    theme::GOLD_DIM,
                 );
                 kpi_mini_tile(
                     &mut cols[1],
                     "QUICK SELL TOTAL",
                     &format_price_short(total_quick, self.divine_in_ex),
-                    theme::EMERALD,
-                    theme::EMERALD_BG,
-                    theme::EMERALD.gamma_multiply(0.45),
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BORDER,
                 );
             });
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                theme::pill_badge(ui, &format!("Narrow {}", n_narrow), theme::EMERALD, theme::EMERALD_BG);
-                theme::pill_badge(ui, &format!("List {}", n_list), theme::GOLD, theme::GOLD_BG);
-                theme::pill_badge(ui, &format!("Vendor {}", n_vendor), theme::CRIMSON, theme::CRIMSON_BG);
-                theme::pill_badge(ui, &format!("? {}", n_uncertain), theme::AMBER, theme::AMBER_BG);
+                theme::meta_pill(ui, &format!("Narrow {}", n_narrow), theme::STATUS_GOOD);
+                theme::meta_pill(ui, &format!("List {}", n_list), theme::GOLD);
+                theme::meta_pill(ui, &format!("Vendor {}", n_vendor), theme::STATUS_BAD);
+                theme::meta_pill(ui, &format!("? {}", n_uncertain), theme::STATUS_WARN);
             });
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(theme::action_btn(
-                        "Export CSV",
-                        theme::SKY,
-                        theme::SKY_BG,
-                        theme::SKY.gamma_multiply(0.55),
-                    ))
-                    .clicked()
-                {
+                if ui.add(theme::secondary_btn("Export CSV")).clicked() {
                     self.export_session_csv();
                 }
-                if ui
-                    .add(theme::action_btn(
-                        "Clear",
-                        theme::CRIMSON,
-                        theme::CRIMSON_BG,
-                        theme::CRIMSON.gamma_multiply(0.5),
-                    ))
-                    .clicked()
-                {
+                if ui.add(theme::danger_btn("Clear")).clicked() {
                     self.session_items.clear();
                     self.last_export_msg = None;
                 }
             });
             if let Some(msg) = &self.last_export_msg {
-                ui.label(RichText::new(msg).size(theme::FONT_SM).color(theme::EMERALD));
+                ui.label(RichText::new(msg).size(theme::FONT_SM).color(theme::STATUS_GOOD));
             }
         });
 
@@ -1317,6 +1450,19 @@ impl OverlayApp {
             pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // Pre-resolve icons for visible session rows cleanly before borrowing immutably.
+        let mut row_icons: Vec<Option<egui::TextureId>> = Vec::with_capacity(order.len());
+        let snapshots: Vec<(ParsedItem, Option<String>)> = order
+            .iter()
+            .map(|&idx| {
+                let e = &self.session_items[idx];
+                (e.item.clone(), e.icon_url.clone())
+            })
+            .collect();
+        for (it, url) in &snapshots {
+            row_icons.push(self.resolve_item_icon(it, url.as_deref(), ctx));
+        }
+
         let mut run_narrow_for: Option<ParsedItem> = None;
         let mut remove_idx: Option<usize> = None;
 
@@ -1327,39 +1473,54 @@ impl OverlayApp {
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("No items in session yet. Turn Capture Mode ON or press Alt+L on an item.")
+                            RichText::new("No items yet. Turn Capture ON or press Alt+L on an item.")
                                 .color(theme::TEXT_MUTED),
                         );
                     });
                     return;
                 }
-                for idx in order {
+                for (pos, idx) in order.into_iter().enumerate() {
                     let e = &self.session_items[idx];
-                    let (fg, _bg) = theme::rarity_accent(e.item.rarity);
+                    let r_col = theme::rarity_color(e.item.rarity);
+                    let tex = row_icons[pos];
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            icons::draw_item_icon(
+                                ui,
+                                tex,
+                                36.0,
+                                r_col.gamma_multiply(0.45),
+                                &e.item.base_type,
+                            );
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(e.item.display_name()).strong().color(fg));
+                                ui.label(RichText::new(e.item.display_name()).strong().color(r_col));
                                 let price_str = e
                                     .list_price_ex
                                     .map(|v| format_price_short(v, self.divine_in_ex))
                                     .unwrap_or_else(|| "—".to_string());
                                 ui.horizontal_wrapped(|ui| {
-                                    theme::pill_badge(ui, &price_str, theme::GOLD, theme::GOLD_BG);
-                                    let (cf, cb) = theme::confidence_colors(e.confidence);
+                                    theme::meta_pill(ui, &price_str, theme::GOLD);
                                     match &e.status {
                                         SessionItemStatus::Pending => {
-                                            theme::pill_badge(ui, "Pending", theme::TEXT_MUTED, theme::BG_INPUT);
+                                            theme::meta_pill(ui, "Pending", theme::TEXT_MUTED);
                                         }
                                         SessionItemStatus::Pricing => {
-                                            theme::pill_badge(ui, "Refining...", theme::SKY, theme::SKY_BG);
+                                            theme::meta_pill(ui, "Refining...", theme::TEXT_SECONDARY);
                                         }
                                         SessionItemStatus::Error(err) => {
-                                            theme::pill_badge(ui, &truncate_str(err, 22), theme::CRIMSON, theme::CRIMSON_BG);
+                                            theme::meta_pill(
+                                                ui,
+                                                &truncate_str(err, 22),
+                                                theme::STATUS_BAD,
+                                            );
                                         }
                                         SessionItemStatus::Done => {
-                                            theme::pill_badge(ui, e.confidence.label(), cf, cb);
+                                            theme::meta_pill(
+                                                ui,
+                                                e.confidence.label(),
+                                                theme::confidence_color(e.confidence),
+                                            );
                                             ui.label(
                                                 RichText::new(&e.recommendation)
                                                     .size(theme::FONT_SM)
@@ -1370,18 +1531,10 @@ impl OverlayApp {
                                 });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("✕").clicked() {
+                                if ui.add(theme::danger_btn("✕")).clicked() {
                                     remove_idx = Some(idx);
                                 }
-                                if ui
-                                    .add(theme::action_btn(
-                                        "Narrow",
-                                        theme::GOLD,
-                                        theme::GOLD_BG,
-                                        theme::GOLD.gamma_multiply(0.55),
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.add(theme::secondary_btn("Narrow")).clicked() {
                                     run_narrow_for = Some(e.item.clone());
                                 }
                             });
@@ -1434,26 +1587,13 @@ impl OverlayApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(theme::action_btn(
-                                "Refresh Prices",
-                                theme::SKY,
-                                theme::SKY_BG,
-                                theme::SKY.gamma_multiply(0.55),
-                            ))
-                            .clicked()
-                        {
+                        if ui.add(theme::secondary_btn("Refresh Prices")).clicked() {
                             self.trigger_market_refresh(true, ctx.clone());
                         }
                         if ui
                             .add_enabled(
                                 !self.trends_syncing,
-                                theme::action_btn(
-                                    "Sync Market Trends",
-                                    theme::EMERALD,
-                                    theme::EMERALD_BG,
-                                    theme::EMERALD.gamma_multiply(0.55),
-                                ),
+                                theme::secondary_btn("Sync Market Trends"),
                             )
                             .clicked()
                         {
@@ -1500,7 +1640,11 @@ impl OverlayApp {
                 // Card 3: Search & Automation
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Search & Automation").strong().color(theme::GOLD));
+                    ui.label(
+                        RichText::new("Search & Automation")
+                            .strong()
+                            .color(theme::GOLD),
+                    );
                     ui.add_space(4.0);
                     ui.add(
                         egui::Slider::new(&mut self.config.broad_pct, 40.0..=95.0)
@@ -1548,15 +1692,7 @@ impl OverlayApp {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(theme::action_btn(
-                                "Save Settings",
-                                theme::GOLD,
-                                theme::GOLD_BG,
-                                theme::GOLD.gamma_multiply(0.75),
-                            ))
-                            .clicked()
-                        {
+                        if ui.add(theme::primary_btn("Save Settings")).clicked() {
                             match self.config.save() {
                                 Ok(()) => {
                                     self.rebuild_engine_with_config();
@@ -1571,7 +1707,7 @@ impl OverlayApp {
                             ui.label(
                                 RichText::new(msg)
                                     .size(theme::FONT_SM)
-                                    .color(theme::EMERALD),
+                                    .color(theme::STATUS_GOOD),
                             );
                         }
                     });
@@ -1579,19 +1715,19 @@ impl OverlayApp {
 
                 ui.add_space(8.0);
 
-                // Card 4: System Status
+                // Card 4: Status
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("Status").strong().color(theme::GOLD));
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new("Renderer: Software GDI (G-Sync safe, 0 GPU flicker)")
+                        RichText::new("Renderer: Software GDI (G-Sync safe)")
                             .size(theme::FONT_SM)
-                            .color(theme::EMERALD),
+                            .color(theme::STATUS_GOOD),
                     );
                     ui.label(
                         RichText::new(format!(
-                            "Stats index: {} (O(1) zero-regex)  •  Trend DB: {} listings",
+                            "Stats index: {} (O(1))  •  Trend DB: {} listings",
                             self.stats_count, self.obs_count
                         ))
                         .size(theme::FONT_SM)
@@ -1612,20 +1748,12 @@ impl OverlayApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Tip: Set PoE2 to Windowed Fullscreen.")
+                            RichText::new("Set PoE2 to Windowed Fullscreen.")
                                 .size(theme::FONT_SM)
                                 .color(theme::TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(theme::action_btn(
-                                    "Quit",
-                                    theme::CRIMSON,
-                                    theme::CRIMSON_BG,
-                                    theme::CRIMSON.gamma_multiply(0.6),
-                                ))
-                                .clicked()
-                            {
+                            if ui.add(theme::danger_btn("Quit")).clicked() {
                                 tray::remove_tray_icon();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -1643,6 +1771,7 @@ impl egui_software_backend::App for OverlayApp {
         _backend: &mut egui_software_backend::SoftwareBackend,
     ) {
         let _ = win::ensure_hwnd(&self.hwnd);
+        self.icon_cache.poll(ctx);
         self.drain_events(ctx);
 
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
@@ -1663,7 +1792,10 @@ impl egui_software_backend::App for OverlayApp {
         }
         self.was_focused = is_focused;
 
-        self.render_top_bar(ctx);
+        let exalt_icon = self.resolve_named_icon("Exalted Orb", None, false, ctx);
+        let divine_icon = self.resolve_named_icon("Divine Orb", None, false, ctx);
+
+        self.render_top_bar(ctx, exalt_icon);
 
         let central_frame = egui::Frame::new()
             .fill(theme::BG_DARK)
@@ -1675,13 +1807,19 @@ impl egui_software_backend::App for OverlayApp {
             .show(ctx, |ui| {
                 if let Some((msg, until)) = &self.toast {
                     if Instant::now() < *until {
-                        theme::tinted_frame(theme::SKY_BG, theme::SKY.gamma_multiply(0.6)).show(
-                            ui,
-                            |ui| {
+                        egui::Frame::new()
+                            .fill(theme::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, theme::GOLD_DIM))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(9, 5))
+                            .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(RichText::new(msg).size(theme::FONT_SM).color(theme::TEXT_PRIMARY));
-                            },
-                        );
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(theme::FONT_SM)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                            });
                         ui.add_space(6.0);
                     } else {
                         self.toast = None;
@@ -1689,7 +1827,7 @@ impl egui_software_backend::App for OverlayApp {
                 }
 
                 match self.active_tab {
-                    Tab::Item => self.render_item_tab(ui, ctx),
+                    Tab::Item => self.render_item_tab(ui, ctx, exalt_icon, divine_icon),
                     Tab::Session => self.render_session_tab(ui, ctx),
                     Tab::Settings => self.render_settings_tab(ui, ctx),
                 }
@@ -1712,7 +1850,7 @@ fn kpi_mini_tile(
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

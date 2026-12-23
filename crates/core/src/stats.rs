@@ -123,6 +123,7 @@ pub struct StatDb {
     options_by_type: HashMap<String, Vec<OptionStatEntry>>,
     pub pseudo: PseudoIds,
     pub base_types: Vec<String>,
+    pub static_images: HashMap<String, String>,
     pub total_stats: usize,
     pub last_loaded: Option<DateTime<Utc>>,
 }
@@ -222,9 +223,50 @@ impl StatDb {
             options_by_type,
             pseudo,
             base_types: Vec::new(),
+            static_images: HashMap::new(),
             total_stats,
             last_loaded: Some(Utc::now()),
         })
+    }
+
+    pub fn load_static_images_from_json(&mut self, static_json: &str) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(static_json) {
+            if let Some(groups) = val.get("result").and_then(|v| v.as_array()) {
+                for group in groups {
+                    if let Some(entries) = group.get("entries").and_then(|v| v.as_array()) {
+                        for entry in entries {
+                            let Some(img) = entry
+                                .get("image")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let full_url = if img.starts_with("http") {
+                                img.to_string()
+                            } else {
+                                format!("https://web.poecdn.com{}", img)
+                            };
+                            if let Some(text) = entry.get("text").and_then(|v| v.as_str()) {
+                                self.static_images
+                                    .entry(text.trim().to_ascii_lowercase())
+                                    .or_insert_with(|| full_url.clone());
+                            }
+                            if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                                self.static_images
+                                    .entry(id.trim().to_ascii_lowercase())
+                                    .or_insert_with(|| full_url.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn lookup_static_image(&self, key: &str) -> Option<&str> {
+        let low = key.trim().to_ascii_lowercase();
+        self.static_images.get(&low).map(|s| s.as_str())
     }
 
     pub fn load_base_types_from_items_json(&mut self, items_json: &str) {
@@ -286,7 +328,12 @@ impl StatDb {
         if force_refresh || is_stale(&static_path, Duration::hours(24)) {
             if let Ok(body) = fetch_text(client, STATIC_URL).await {
                 let _ = fs::write(&static_path, &body);
+                db.load_static_images_from_json(&body);
+            } else if let Ok(cached) = fs::read_to_string(&static_path) {
+                db.load_static_images_from_json(&cached);
             }
+        } else if let Ok(cached) = fs::read_to_string(&static_path) {
+            db.load_static_images_from_json(&cached);
         }
 
         Ok(db)

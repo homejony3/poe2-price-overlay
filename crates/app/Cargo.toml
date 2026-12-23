@@ -11,7 +11,9 @@ egui = "0.33"
 egui-winit = { version = "0.33", features = ["clipboard"] }
 egui_software_backend = { version = "0.0.2", features = ["winit"] }
 global-hotkey = "0.11.0"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 poe2-price-core = { path = "../core" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

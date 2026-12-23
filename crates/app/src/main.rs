@@ -4,6 +4,7 @@ mod app;
 mod capture;
 mod config;
 mod hotkey;
+mod icons;
 mod theme;
 mod tray;
 mod win;
@@ -81,6 +82,9 @@ fn main() {
             let mut db = StatDb::from_json_str(&raw).ok()?;
             if let Ok(items_raw) = std::fs::read_to_string(cache_dir.join("items.json")) {
                 db.load_base_types_from_items_json(&items_raw);
+            }
+            if let Ok(static_raw) = std::fs::read_to_string(cache_dir.join("static.json")) {
+                db.load_static_images_from_json(&static_raw);
             }
             Some(db)
         })
