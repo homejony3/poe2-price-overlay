@@ -1,6 +1,6 @@
 use crate::app::AppEvent;
+use crate::hud::HudController;
 use crate::win;
-use eframe::egui;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::str::FromStr;
@@ -19,7 +19,11 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
 }
 
 fn normalize_hotkey_str(spec: &str) -> String {
-    let parts: Vec<&str> = spec.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = spec
+        .split('+')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut out = Vec::with_capacity(parts.len());
     for (idx, p) in parts.iter().enumerate() {
         let is_last = idx + 1 == parts.len();
@@ -44,12 +48,16 @@ fn normalize_hotkey_str(spec: &str) -> String {
     out.join("+")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_hotkey_thread(
     price_hk_id: u32,
+    toggle_overlay_hk_id: u32,
     capture_hk_id: u32,
+    hud_hk_id: u32,
     hwnd: Arc<AtomicIsize>,
     capture_enabled: Arc<AtomicBool>,
     restore_clipboard: Arc<AtomicBool>,
+    hud: HudController,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
 ) {
@@ -59,10 +67,21 @@ pub fn spawn_hotkey_thread(
             if event.state != HotKeyState::Pressed {
                 continue;
             }
+            if event.id == toggle_overlay_hk_id {
+                let oh = win::ensure_hwnd(&hwnd);
+                if win::is_window_visible(oh) {
+                    win::hide_overlay(oh, None);
+                } else {
+                    let _ = tx.send(AppEvent::FocusTab(None));
+                    win::show_overlay_centered(oh, 490, 620);
+                    ctx.request_repaint();
+                }
+                continue;
+            }
             if event.id == capture_hk_id {
-                let prev = capture_enabled.load(Ordering::Relaxed);
-                let next = !prev;
+                let next = !capture_enabled.load(Ordering::Relaxed);
                 capture_enabled.store(next, Ordering::Relaxed);
+                hud.set_capture_mode(next);
                 let msg = if next {
                     "Capture mode ON — press Ctrl+Alt+C on items in-game"
                 } else {
@@ -72,12 +91,26 @@ pub fn spawn_hotkey_thread(
                 ctx.request_repaint();
                 continue;
             }
+            if event.id == hud_hk_id {
+                let next = hud.toggle_enabled();
+                let _ = tx.send(AppEvent::Toast(
+                    if next {
+                        "Inventory badges ON"
+                    } else {
+                        "Inventory badges OFF"
+                    }
+                    .to_string(),
+                ));
+                ctx.request_repaint();
+                continue;
+            }
             if event.id != price_hk_id {
                 continue;
             }
 
             let game_hwnd = win::foreground_window();
             let from_poe2 = win::is_poe2(game_hwnd);
+            let cursor = from_poe2.then(win::cursor_pos);
             let mut old_clip: Option<String> = None;
 
             let item_text = if from_poe2 {
@@ -95,7 +128,6 @@ pub fn spawn_hotkey_thread(
                 }
                 win::read_clipboard_retry()
             } else {
-                // Allow testing outside the game by reading current clipboard contents.
                 win::read_clipboard_retry()
             };
 
@@ -109,6 +141,7 @@ pub fn spawn_hotkey_thread(
                 let _ = tx.send(AppEvent::PriceCheck {
                     raw_text: text,
                     game_hwnd: if from_poe2 { Some(game_hwnd) } else { None },
+                    cursor,
                 });
             } else {
                 let _ = tx.send(AppEvent::Toast(
@@ -121,7 +154,7 @@ pub fn spawn_hotkey_thread(
                 ));
             }
 
-            let overlay_hwnd = hwnd.load(Ordering::Relaxed);
+            let overlay_hwnd = win::ensure_hwnd(&hwnd);
             win::show_overlay_near_cursor(overlay_hwnd, 490, 620);
             ctx.request_repaint();
 

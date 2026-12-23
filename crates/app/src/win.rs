@@ -1,18 +1,22 @@
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_MENU,
+    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL, VK_MENU,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowTextW, IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    HTCAPTION, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
 
 pub fn hwnd_from_isize(val: isize) -> HWND {
@@ -23,16 +27,59 @@ pub fn hwnd_to_isize(hwnd: HWND) -> isize {
     hwnd as isize
 }
 
+pub fn to_wide(s: &str) -> Vec<u16> {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    w.push(0);
+    w
+}
+
 pub fn foreground_window() -> isize {
     // SAFETY: Standard Win32 query returning current foreground HWND (or null).
     unsafe { hwnd_to_isize(GetForegroundWindow()) }
 }
 
 pub fn find_window_by_title(title: &str) -> isize {
-    let mut wide: Vec<u16> = title.encode_utf16().collect();
-    wide.push(0);
+    let wide = to_wide(title);
     // SAFETY: Null-terminated UTF-16 title passed to FindWindowW.
     unsafe { hwnd_to_isize(FindWindowW(std::ptr::null(), wide.as_ptr())) }
+}
+
+pub fn ensure_hwnd(slot: &AtomicIsize) -> isize {
+    let cur = slot.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let found = find_window_by_title("PoE2 Price Overlay");
+    if found != 0 {
+        slot.store(found, Ordering::Relaxed);
+    }
+    found
+}
+
+pub fn is_window_visible(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    // SAFETY: Valid HWND check.
+    unsafe { IsWindowVisible(hwnd_from_isize(hwnd_val)) != 0 }
+}
+
+pub fn cursor_pos() -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: Valid pointer to stack POINT.
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+pub fn primary_screen_size() -> (i32, i32) {
+    // SAFETY: Read-only Win32 metric queries.
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        (w, h)
+    }
 }
 
 pub fn window_title(hwnd_val: isize) -> String {
@@ -71,12 +118,10 @@ pub fn is_poe2(hwnd_val: isize) -> bool {
     if hwnd_val == 0 {
         return false;
     }
-    let title = window_title(hwnd_val);
-    if title == "Path of Exile 2" {
+    if window_title(hwnd_val) == "Path of Exile 2" {
         return true;
     }
-    let cls = window_class(hwnd_val);
-    cls == "POEWindowClass"
+    window_class(hwnd_val) == "POEWindowClass"
 }
 
 pub fn clipboard_seq() -> u32 {
@@ -119,15 +164,9 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-pub fn show_overlay_near_cursor(hwnd_val: isize, w: i32, h: i32) {
-    if hwnd_val == 0 {
-        return;
-    }
-    let hwnd = hwnd_from_isize(hwnd_val);
-    let mut pt = POINT { x: 200, y: 200 };
-    // SAFETY: Valid pointers to stack structs.
+fn monitor_work_area(pt: POINT) -> RECT {
+    // SAFETY: Valid monitor query and stack MONITORINFO struct.
     unsafe {
-        let _ = GetCursorPos(&mut pt);
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -146,17 +185,48 @@ pub fn show_overlay_near_cursor(hwnd_val: isize, w: i32, h: i32) {
             dwFlags: 0,
         };
         let _ = GetMonitorInfoW(mon, &mut mi);
-        let work = mi.rcWork;
+        mi.rcWork
+    }
+}
 
-        let mut x = pt.x + 20;
-        if x + w > work.right {
-            x = pt.x - w - 20;
-        }
-        x = x.clamp(work.left, (work.right - w).max(work.left));
+pub fn show_overlay_near_cursor(hwnd_val: isize, w: i32, h: i32) {
+    if hwnd_val == 0 {
+        return;
+    }
+    let hwnd = hwnd_from_isize(hwnd_val);
+    let (cx, cy) = cursor_pos();
+    let work = monitor_work_area(POINT { x: cx, y: cy });
 
-        let mut y = pt.y - 40;
-        y = y.clamp(work.top, (work.bottom - h).max(work.top));
+    let mut x = cx + 20;
+    if x + w > work.right {
+        x = cx - w - 20;
+    }
+    x = x.clamp(work.left, (work.right - w).max(work.left));
+    let y = (cy - 40).clamp(work.top, (work.bottom - h).max(work.top));
 
+    // SAFETY: Valid HWND handles passed to Win32 window state APIs.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn show_overlay_centered(hwnd_val: isize, w: i32, h: i32) {
+    if hwnd_val == 0 {
+        return;
+    }
+    let hwnd = hwnd_from_isize(hwnd_val);
+    let (cx, cy) = cursor_pos();
+    let work = monitor_work_area(POINT { x: cx, y: cy });
+
+    let x = work.left + ((work.right - work.left - w) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+
+    // SAFETY: Valid HWND handles passed to Win32 window state APIs.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -175,6 +245,38 @@ pub fn hide_overlay(hwnd_val: isize, restore_focus_to: Option<isize>) {
                 let _ = SetForegroundWindow(hwnd_from_isize(target));
             }
         }
+    }
+}
+
+pub fn start_window_drag(hwnd_val: isize) {
+    if hwnd_val == 0 {
+        return;
+    }
+    // SAFETY: Initiates standard native Win32 caption drag on the borderless window.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(
+            hwnd_from_isize(hwnd_val),
+            WM_NCLBUTTONDOWN,
+            HTCAPTION as usize,
+            0,
+        );
+    }
+}
+
+pub fn open_url_browser(url: &str) {
+    let op = to_wide("open");
+    let target = to_wide(url);
+    // SAFETY: Opens URL with default browser without flashing a console window.
+    unsafe {
+        let _ = ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
