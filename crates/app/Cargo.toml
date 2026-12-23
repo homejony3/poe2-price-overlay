@@ -9,7 +9,7 @@ arboard = "3.7.0"
 chrono.workspace = true
 egui = "0.33"
 egui-winit = { version = "0.33", features = ["clipboard"] }
-egui_software_backend = { version = "0.0.2", features = ["winit", "rayon"] }
+egui_software_backend = { version = "0.0.2", features = ["winit"] }
 global-hotkey = "0.11.0"
 poe2-price-core = { path = "../core" }
 serde.workspace = true
@@ -23,4 +23,5 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
 ] }

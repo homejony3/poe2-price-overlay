@@ -7,6 +7,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_MENU,
@@ -235,6 +236,15 @@ pub fn hide_overlay(hwnd_val: isize, restore_focus_to: Option<isize>) {
                 let _ = SetForegroundWindow(hwnd_from_isize(target));
             }
         }
+    }
+    trim_working_set();
+}
+
+/// Hints Windows to reclaim unused pages (especially right after startup or when hidden to tray).
+pub fn trim_working_set() {
+    // SAFETY: Standard Win32 working-set trim call on the current process handle.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

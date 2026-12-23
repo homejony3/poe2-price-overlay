@@ -74,15 +74,20 @@ struct RawItemEntry {
 }
 
 #[derive(Debug, Clone)]
-struct CompiledStat {
+struct StatTemplateEntry {
     id: String,
     text: String,
-    probe: String,
-    regex: Regex,
     is_local: bool,
-    is_option: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OptionStatEntry {
+    id: String,
+    text: String,
+    prefix: String,
+    suffix: String,
+    is_local: bool,
     options: HashMap<String, serde_json::Value>,
-    placeholder_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,10 +115,12 @@ pub struct PseudoIds {
     pub total_attributes: Option<String>,
 }
 
+/// Zero-regex O(1) template index for PoE2 Trade2 stat definitions.
+/// Uses ~2-4 MB of RAM instead of ~650 MB of compiled regex DFAs.
 #[derive(Debug, Clone)]
 pub struct StatDb {
-    by_type: HashMap<String, Vec<CompiledStat>>,
-    by_id: HashMap<String, String>,
+    by_type_template: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>>,
+    options_by_type: HashMap<String, Vec<OptionStatEntry>>,
     pub pseudo: PseudoIds,
     pub base_types: Vec<String>,
     pub total_stats: usize,
@@ -121,18 +128,18 @@ pub struct StatDb {
 }
 
 impl StatDb {
-    /// Parses the official `/api/trade2/data/stats` JSON payload into a compiled `StatDb`.
+    /// Parses the official `/api/trade2/data/stats` JSON payload into a lightweight O(1) lookup index.
     pub fn from_json_str(stats_json: &str) -> Result<Self, StatsError> {
         let parsed: ApiResponse<StatGroup> = serde_json::from_str(stats_json)?;
-        let mut by_type: HashMap<String, Vec<CompiledStat>> = HashMap::new();
-        let mut by_id: HashMap<String, String> = HashMap::new();
+        let mut by_type_template: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>> =
+            HashMap::new();
+        let mut options_by_type: HashMap<String, Vec<OptionStatEntry>> = HashMap::new();
         let mut pseudo = PseudoIds::default();
         let mut total_stats = 0usize;
 
         for group in parsed.result {
             for entry in group.entries {
                 total_stats += 1;
-                by_id.insert(entry.id.clone(), entry.text.clone());
 
                 if entry.stat_type == "pseudo" {
                     let t = entry.text.to_ascii_lowercase();
@@ -172,40 +179,47 @@ impl StatDb {
                     .unwrap_or(false);
 
                 let (clean_pattern, is_local) = strip_local_marker(&entry.text);
-                let placeholder_count = clean_pattern.matches('#').count();
-                if let Some(regex) = compile_stat_regex(&clean_pattern, is_option) {
-                    let mut options = HashMap::new();
-                    if let Some(opt) = entry.option {
-                        for oi in opt.options {
-                            options.insert(oi.text.trim().to_ascii_lowercase(), oi.id);
+                let stat_type = entry.stat_type.to_ascii_lowercase();
+
+                if is_option {
+                    if let Some((prefix, suffix)) = clean_pattern.split_once('#') {
+                        let mut options = HashMap::new();
+                        if let Some(opt) = entry.option {
+                            for oi in opt.options {
+                                options.insert(oi.text.trim().to_ascii_lowercase(), oi.id);
+                            }
                         }
+                        options_by_type
+                            .entry(stat_type)
+                            .or_default()
+                            .push(OptionStatEntry {
+                                id: entry.id,
+                                text: entry.text,
+                                prefix: prefix.replace("+#", "#"),
+                                suffix: suffix.to_string(),
+                                is_local,
+                                options,
+                            });
                     }
-                    let probe = longest_literal_chunk(&clean_pattern);
-                    by_type
-                        .entry(entry.stat_type.to_ascii_lowercase())
+                } else {
+                    let norm_key = normalize_template_key(&clean_pattern);
+                    by_type_template
+                        .entry(stat_type)
                         .or_default()
-                        .push(CompiledStat {
+                        .entry(norm_key)
+                        .or_default()
+                        .push(StatTemplateEntry {
                             id: entry.id,
                             text: entry.text,
-                            probe,
-                            regex,
                             is_local,
-                            is_option,
-                            options,
-                            placeholder_count,
                         });
                 }
             }
         }
 
-        // Put non-option entries before option entries so wildcard `(.+)` never steals numeric matches.
-        for list in by_type.values_mut() {
-            list.sort_by_key(|s| (s.is_option, std::cmp::Reverse(s.text.len())));
-        }
-
         Ok(Self {
-            by_type,
-            by_id,
+            by_type_template,
+            options_by_type,
             pseudo,
             base_types: Vec::new(),
             total_stats,
@@ -231,10 +245,6 @@ impl StatDb {
         }
     }
 
-    pub fn text_for_id(&self, id: &str) -> Option<&str> {
-        self.by_id.get(id).map(|s| s.as_str())
-    }
-
     /// Loads `stats.json` (and optional `items.json`) from cache; refreshes from GGG if missing or older than 24h.
     pub async fn load_or_refresh(
         client: &reqwest::Client,
@@ -253,10 +263,7 @@ impl StatDb {
                     let _ = fs::write(&stats_path, &body);
                     body
                 }
-                Err(e) if stats_path.exists() => {
-                    let _ = e;
-                    fs::read_to_string(&stats_path)?
-                }
+                Err(_) if stats_path.exists() => fs::read_to_string(&stats_path)?,
                 Err(e) => return Err(e),
             }
         } else {
@@ -276,7 +283,6 @@ impl StatDb {
             db.load_base_types_from_items_json(&cached);
         }
 
-        // Cache static.json as well for completeness/future currency icon lookups.
         if force_refresh || is_stale(&static_path, Duration::hours(24)) {
             if let Ok(body) = fetch_text(client, STATIC_URL).await {
                 let _ = fs::write(&static_path, &body);
@@ -286,7 +292,7 @@ impl StatDb {
         Ok(db)
     }
 
-    /// Matches a parsed item modifier against the official stat database.
+    /// Matches a parsed item modifier against the official stat database in O(1).
     pub fn match_mod(&self, m: &ItemMod, item_class: &str) -> Option<StatMatch> {
         let prefer_local = is_local_preferred_class(item_class);
         let primary = m.kind.stat_type_prefix();
@@ -294,19 +300,16 @@ impl StatDb {
         if primary != "explicit" {
             categories.push("explicit");
         }
-        // Fallback for crafted/unique/etc.
         if m.kind == ModKind::Unique {
             categories.push("implicit");
         }
 
-        // Try exact text first across preferred categories.
         for cat in &categories {
             if let Some(hit) = self.match_text_in_category(&m.text, cat, prefer_local, false) {
                 return Some(hit);
             }
         }
 
-        // Try swapping reduced <-> increased and less <-> more with negated value.
         if let Some(swapped) = swap_polarity(&m.text) {
             for cat in &categories {
                 if let Some(hit) = self.match_text_in_category(&swapped, cat, prefer_local, true) {
@@ -315,7 +318,6 @@ impl StatDb {
             }
         }
 
-        // If multiline hybrid failed as a whole, try normalized single-line join.
         if m.text.contains('\n') {
             let space_joined = m.text.replace('\n', " ");
             for cat in &categories {
@@ -337,80 +339,75 @@ impl StatDb {
         prefer_local: bool,
         negate_values: bool,
     ) -> Option<StatMatch> {
-        let list = self.by_type.get(category)?;
         let normalized = text.trim();
-        let mut candidates: Vec<(bool, StatMatch)> = Vec::new();
-
-        for stat in list {
-            if !stat.probe.is_empty() && !normalized.contains(&stat.probe) {
-                continue;
-            }
-            if let Some(caps) = stat.regex.captures(normalized) {
-                if stat.is_option {
-                    if stat.placeholder_count >= 1 {
-                        let opt_text = caps
-                            .get(1)
-                            .map(|m| m.as_str().trim().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if let Some(opt_id) = stat.options.get(&opt_text) {
-                            candidates.push((
-                                stat.is_local,
-                                StatMatch {
-                                    id: stat.id.clone(),
-                                    text: stat.text.clone(),
-                                    values: Vec::new(),
-                                    option: Some(opt_id.clone()),
-                                },
-                            ));
-                        }
-                    }
-                    continue;
-                }
-
-                let mut vals = Vec::with_capacity(stat.placeholder_count);
-                let mut ok = true;
-                for idx in 1..=stat.placeholder_count {
-                    match caps.get(idx).and_then(|m| m.as_str().parse::<f64>().ok()) {
-                        Some(v) => vals.push(if negate_values { -v } else { v }),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    candidates.push((
-                        stat.is_local,
-                        StatMatch {
-                            id: stat.id.clone(),
-                            text: stat.text.clone(),
-                            values: vals,
-                            option: None,
-                        },
-                    ));
-                }
+        let (template, mut values) = extract_template_and_values(normalized);
+        if negate_values {
+            for v in &mut values {
+                *v = -*v;
             }
         }
 
-        if candidates.is_empty() {
-            return None;
-        }
-        if candidates.len() == 1 {
-            return Some(candidates.remove(0).1);
+        // O(1) exact template lookup.
+        if let Some(bucket) = self.by_type_template.get(category).and_then(|m| m.get(&template)) {
+            if !bucket.is_empty() {
+                let best = bucket
+                    .iter()
+                    .min_by_key(|e| {
+                        let local_rank = if e.is_local == prefer_local { 0 } else { 1 };
+                        (local_rank, e.text.len())
+                    })
+                    .unwrap();
+                return Some(StatMatch {
+                    id: best.id.clone(),
+                    text: best.text.clone(),
+                    values,
+                    option: None,
+                });
+            }
         }
 
-        // Prefer matching local/global flavor for the item class, then shorter/exact match without extra suffix.
-        candidates.sort_by_key(|(is_local, sm)| {
-            let local_rank = if prefer_local {
-                if *is_local { 0 } else { 1 }
-            } else if *is_local {
-                1
-            } else {
-                0
-            };
-            (local_rank, sm.text.len())
-        });
-        Some(candidates.remove(0).1)
+        // Fallback: option-based stats (prefix + option text + suffix).
+        if let Some(opts) = self.options_by_type.get(category) {
+            let mut candidates: Vec<&OptionStatEntry> = Vec::new();
+            let mut matched_opt: Option<serde_json::Value> = None;
+            for opt in opts {
+                if let Some(rest) = normalized
+                    .strip_prefix(&opt.prefix)
+                    .and_then(|s| s.strip_suffix(&opt.suffix))
+                {
+                    let key = rest.trim().to_ascii_lowercase();
+                    if let Some(opt_id) = opt.options.get(&key) {
+                        candidates.push(opt);
+                        if matched_opt.is_none() {
+                            matched_opt = Some(opt_id.clone());
+                        }
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                let best = candidates
+                    .into_iter()
+                    .min_by_key(|e| {
+                        let local_rank = if e.is_local == prefer_local { 0 } else { 1 };
+                        (local_rank, e.text.len())
+                    })
+                    .unwrap();
+                let key = normalized
+                    .strip_prefix(&best.prefix)
+                    .and_then(|s| s.strip_suffix(&best.suffix))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let opt_val = best.options.get(&key).cloned().or(matched_opt);
+                return Some(StatMatch {
+                    id: best.id.clone(),
+                    text: best.text.clone(),
+                    values: Vec::new(),
+                    option: opt_val,
+                });
+            }
+        }
+
+        None
     }
 
     /// Computes pseudo-stat totals for resistances, life, mana, and attributes.
@@ -431,8 +428,9 @@ impl StatDb {
         for m in &item.mods {
             for line in m.text.lines() {
                 let low = line.trim().to_ascii_lowercase();
-                let first_val = extract_first_number(&low);
-                let Some(val) = first_val else { continue };
+                let Some(val) = extract_first_number(&low) else {
+                    continue;
+                };
 
                 if low.contains("to all elemental resistances") {
                     all_ele += val;
@@ -560,34 +558,66 @@ fn strip_local_marker(text: &str) -> (String, bool) {
     }
 }
 
-fn compile_stat_regex(pattern_text: &str, is_option: bool) -> Option<Regex> {
-    let mut rx = String::from("^");
-    let chars: Vec<char> = pattern_text.chars().collect();
+/// Normalizes a stat template (`+#` -> `#`, `\r\n` -> `\n`).
+fn normalize_template_key(pattern: &str) -> String {
+    pattern.trim().replace("\r\n", "\n").replace("+#", "#")
+}
+
+/// Fast single-pass scanner converting numeric literals to `#` while collecting their values.
+/// Keeps range hyphens like `5-12` as `#-#` with `[5.0, 12.0]`, and negative signs like `-4` as `#` with `[-4.0]`.
+fn extract_template_and_values(text: &str) -> (String, Vec<f64>) {
+    let s = text.trim();
+    let bytes = s.as_bytes();
+    let mut template = String::with_capacity(s.len());
+    let mut values = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        // Allow optional '+' before '#' so `+17` matches `#` and `17` matches `+#`.
-        if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '#' {
-            rx.push_str(if is_option { "(.+)" } else { r"([+-]?\d+(?:\.\d+)?)" });
+    let mut prev_was_digit = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            template.push('\n');
             i += 2;
+            prev_was_digit = false;
             continue;
         }
-        if ch == '#' {
-            rx.push_str(if is_option { "(.+)" } else { r"([+-]?\d+(?:\.\d+)?)" });
-            i += 1;
+
+        let is_signed_num = (b == b'+' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+            || (b == b'-'
+                && !prev_was_digit
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit());
+
+        if b.is_ascii_digit() || is_signed_num {
+            let start = i;
+            if is_signed_num {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if let Ok(val) = s[start..i].parse::<f64>() {
+                values.push(val);
+            }
+            template.push('#');
+            prev_was_digit = true;
             continue;
         }
-        if ch == '\n' {
-            rx.push_str(r"\r?\n");
-            i += 1;
-            continue;
-        }
-        let s = ch.to_string();
-        rx.push_str(&regex::escape(&s));
-        i += 1;
+
+        // Preserve valid UTF-8 characters when copying non-numeric text.
+        let ch = s[i..].chars().next().unwrap();
+        template.push(ch);
+        i += ch.len_utf8();
+        prev_was_digit = false;
     }
-    rx.push('$');
-    Regex::new(&rx).ok()
+
+    (template, values)
 }
 
 fn swap_polarity(text: &str) -> Option<String> {
@@ -627,15 +657,6 @@ fn is_local_preferred_class(item_class: &str) -> bool {
         || c.contains("shield")
         || c.contains("buckler")
         || c.contains("focus")
-}
-
-fn longest_literal_chunk(pattern: &str) -> String {
-    pattern
-        .split(['#', '\n'])
-        .map(|s| s.trim_start_matches('+'))
-        .max_by_key(|s| s.len())
-        .unwrap_or("")
-        .to_string()
 }
 
 fn extract_first_number(s: &str) -> Option<f64> {

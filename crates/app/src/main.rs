@@ -4,6 +4,7 @@ mod app;
 mod capture;
 mod config;
 mod hotkey;
+mod theme;
 mod tray;
 mod win;
 
@@ -42,6 +43,8 @@ fn main() {
     let config = AppConfig::load_or_create();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
         .enable_all()
         .build()
         .expect("Failed to start tokio runtime");
@@ -110,8 +113,8 @@ fn main() {
             .with_decorations(false)
             .with_always_on_top()
             .with_taskbar(false)
-            .with_inner_size([490.0_f32, 620.0_f32])
-            .with_min_inner_size([380.0_f32, 400.0_f32])
+            .with_inner_size([500.0_f32, 650.0_f32])
+            .with_min_inner_size([400.0_f32, 440.0_f32])
             .with_resizable(true)
             .with_visible(true),
     );
