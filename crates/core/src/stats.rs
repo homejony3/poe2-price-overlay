@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.2 (contact: matic)";
+pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.3 (contact: matic)";
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 const ITEMS_URL: &str = "https://www.pathofexile.com/api/trade2/data/items";
 const STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";

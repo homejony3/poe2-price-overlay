@@ -323,7 +323,15 @@ impl ParsedItem {
             || c.contains("splinter")
             || c.contains("uncut")
             || c.contains("gem")
-            || c.contains("waystone") && self.rarity == Rarity::Normal
+            || c.contains("socketable")
+            || c.contains("augment")
+            || c.contains("forgemark")
+            || c.contains("bloodmark")
+            || c.contains("verisium")
+            || c.contains("lineage")
+            || c.contains("expedition")
+            || (c.contains("waystone") && self.rarity == Rarity::Normal)
+            || (c.contains("tablet") && self.rarity == Rarity::Normal)
     }
 
     pub fn stack_count(&self) -> u32 {

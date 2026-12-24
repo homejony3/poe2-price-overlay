@@ -1382,3 +1382,140 @@ fn phase_c_unique_variants_catalysts_anoints_and_sanctified() {
     assert_eq!(l.item_summary.enchant_mods, vec!["Allocates Wild Storm".to_string()]);
     assert!(!l.item_summary.explicit_mods.iter().any(|m| m.contains("Wild Storm")));
 }
+
+#[test]
+fn stackable_currency_bloodvial_uses_ninja_and_never_gear_ml() {
+    use poe2_price_core::{
+        KnnPredictor, LocalMlModel, Observation, PriceEngine, PriceSource, PriceThresholds,
+        SlotGroup, TradeClient,
+    };
+    use std::sync::Arc;
+
+    assert_eq!(SlotGroup::from_item_class("Stackable Currency"), SlotGroup::Other);
+    assert_eq!(SlotGroup::from_item_class("Life Flasks"), SlotGroup::Other);
+
+    let raw = "Item Class: Stackable Currency\nRarity: Currency\nBloodvial of Komaki\n--------\nStack Size: 1/10\n--------\nReplaces a random suffix on a rare item.\n";
+    let item = parse_item_text(raw).expect("bloodvial parse");
+    assert!(item.is_ninja_candidate());
+
+    let db = StatDb::from_json_str(r#"{"result":[]}"#).expect("empty stat db");
+    let trade = Arc::new(TradeClient::new().expect("trade client"));
+    let tmp = std::env::temp_dir().join(format!("poe2_bloodvial_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 1. With poe.ninja Forgemarks entry -> instant Ninja price, no ML.
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja.divine_in_ex = Some(290.9);
+    ninja.by_name.insert("bloodvial of komaki".into(), 184.4);
+    let engine = PriceEngine::new(
+        trade.clone(),
+        db.clone(),
+        ninja,
+        KnnPredictor::load(tmp.join("obs1.jsonl")),
+        "Test".into(),
+        SearchConfig::default(),
+        PriceThresholds::default(),
+        10,
+        tmp.clone(),
+    );
+    let res = engine.predict_instant(&item, SearchMode::Standard);
+    assert_eq!(res.source, PriceSource::Ninja);
+    assert!((res.estimate.list_price_ex - 184.4).abs() < 0.01);
+    assert!(res.ml_estimate.is_none());
+
+    // 2. Without poe.ninja entry + trained Armour GBDT -> MUST NOT return Armour ML.
+    let now = Utc::now();
+    let armour_obs: Vec<Observation> = (0..30)
+        .map(|i| Observation {
+            league: "Test".into(),
+            item_class: "Body Armours".into(),
+            base_type: "Silk Robe".into(),
+            rarity: Rarity::Rare,
+            ilvl: Some(80),
+            stats: vec![("__es".into(), 300.0 + i as f64 * 10.0)],
+            price_ex: 6.4,
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        })
+        .collect();
+    let ml = LocalMlModel::train(&armour_obs, &[]);
+    let engine_empty = PriceEngine::new(
+        trade,
+        db,
+        NinjaPrices::empty("Test"),
+        KnnPredictor::load(tmp.join("obs2.jsonl")),
+        "Test".into(),
+        SearchConfig::default(),
+        PriceThresholds::default(),
+        10,
+        tmp.clone(),
+    );
+    *engine_empty.ml.write().unwrap() = ml;
+    let res2 = engine_empty.predict_instant(&item, SearchMode::Standard);
+    assert!(res2.ml_estimate.is_none(), "Currency must never receive Armour ML estimate");
+    assert_eq!(res2.estimate.list_price_ex, 0.0);
+    assert_eq!(res2.estimate.n_used, 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn uncut_gem_matches_level_suffixed_ninja_entry() {
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja.by_name.insert("uncut skill gem (level 19)".into(), 42.5);
+    ninja.sparkline_change.insert("uncut skill gem (level 19)".into(), 12.3);
+
+    let item = parse_item_text(
+        "Item Class: Skill Gems\nRarity: Gem\nUncut Skill Gem\n--------\nLevel: 19\n",
+    )
+    .expect("uncut gem parse");
+    assert!(item.is_ninja_candidate());
+    let (price, chg) = ninja.lookup_item_exchange(&item).expect("uncut match");
+    assert!((price - 42.5).abs() < 0.01);
+    assert_eq!(chg, Some(12.3));
+}
+
+#[test]
+fn stash_unique_and_tablet_lookup_respects_base_and_variant() {
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja
+        .stash_by_key
+        .insert("morior invictus||grand regalia".into(), 1160.0);
+    ninja
+        .stash_by_key
+        .insert("morior invictus||runemastered grand regalia".into(), 3020.0);
+    ninja
+        .stash_change
+        .insert("morior invictus||runemastered grand regalia".into(), 15.0);
+    ninja
+        .stash_by_key
+        .insert("delirium tablet||normal".into(), 158.0);
+    ninja
+        .stash_by_key
+        .insert("delirium tablet||rare".into(), 215.0);
+
+    let base_m = parse_item_text(
+        "Item Class: Body Armours\nRarity: Unique\nMorior Invictus\nGrand Regalia\n--------\nItem Level: 82\n",
+    )
+    .expect("morior base");
+    let rm_m = parse_item_text(
+        "Item Class: Body Armours\nRarity: Unique\nMorior Invictus\nRunemastered Grand Regalia\n--------\nItem Level: 82\n",
+    )
+    .expect("morior runemastered");
+    assert_eq!(ninja.lookup_stash_item(&base_m).map(|v| v.0), Some(1160.0));
+    assert_eq!(ninja.lookup_stash_item(&rm_m), Some((3020.0, Some(15.0))));
+
+    let tab_n = parse_item_text(
+        "Item Class: Tablet\nRarity: Normal\nDelirium Tablet\n--------\nItem Level: 79\n",
+    )
+    .expect("normal tablet");
+    let tab_r = parse_item_text(
+        "Item Class: Tablet\nRarity: Rare\nDelirium Tablet\n--------\nItem Level: 79\n",
+    )
+    .expect("rare tablet");
+    assert!(tab_n.is_ninja_candidate());
+    assert!(!tab_r.is_ninja_candidate());
+    assert_eq!(ninja.lookup_stash_item(&tab_n).map(|v| v.0), Some(158.0));
+    assert_eq!(ninja.lookup_stash_item(&tab_r).map(|v| v.0), Some(215.0));
+}

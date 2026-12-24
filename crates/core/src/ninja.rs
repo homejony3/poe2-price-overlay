@@ -1,3 +1,4 @@
+use crate::item::{ParsedItem, Rarity};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -5,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
+
+pub const NINJA_SCHEMA_VERSION: u32 = 2;
 
 const NINJA_OVERVIEW_URL: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
 const NINJA_CATEGORIES: &[&str] = &[
@@ -21,6 +24,21 @@ const NINJA_CATEGORIES: &[&str] = &[
     "Abyss",
     "UncutGems",
     "LineageSupportGems",
+    "Verisium",
+    "Forgemarks",
+];
+
+const NINJA_STASH_ITEM_URL: &str = "https://poe.ninja/poe2/api/economy/stash/current/item/overview";
+const NINJA_STASH_CATEGORIES: &[&str] = &[
+    "UniqueWeapons",
+    "UniqueArmours",
+    "UniqueAccessories",
+    "UniqueFlasks",
+    "UniqueCharms",
+    "UniqueJewels",
+    "UniqueSanctumRelics",
+    "UniqueTablets",
+    "PrecursorTablets",
 ];
 
 #[derive(Debug, Error)]
@@ -37,6 +55,8 @@ pub enum NinjaError {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NinjaPrices {
+    #[serde(default)]
+    pub schema_version: u32,
     pub league: String,
     pub last_fetched_utc: Option<DateTime<Utc>>,
     pub divine_in_ex: Option<f64>,
@@ -46,6 +66,12 @@ pub struct NinjaPrices {
     pub by_id: HashMap<String, f64>,
     /// Optional 7-day percent change by lowercase name.
     pub sparkline_change: HashMap<String, f64>,
+    /// Lowercase composite key (`name||base`, `base||variant`, or `name`) -> stash overview price in Exalted Orbs.
+    #[serde(default)]
+    pub stash_by_key: HashMap<String, f64>,
+    /// Optional 7-day percent change for stash overview items keyed identically to `stash_by_key`.
+    #[serde(default)]
+    pub stash_change: HashMap<String, f64>,
     /// Lowercase item name -> poe.ninja image URL.
     #[serde(default)]
     pub images_by_name: HashMap<String, String>,
@@ -61,12 +87,15 @@ impl NinjaPrices {
         let mut by_name = HashMap::new();
         by_name.insert("exalted orb".to_string(), 1.0);
         Self {
+            schema_version: NINJA_SCHEMA_VERSION,
             league: league.into(),
             last_fetched_utc: None,
             divine_in_ex: None,
             by_name,
             by_id,
             sparkline_change: HashMap::new(),
+            stash_by_key: HashMap::new(),
+            stash_change: HashMap::new(),
             images_by_name: HashMap::new(),
             images_by_id: HashMap::new(),
         }
@@ -130,6 +159,81 @@ impl NinjaPrices {
             .map(|s| s.as_str())
     }
 
+    pub fn lookup_item_image(&self, item: &ParsedItem) -> Option<&str> {
+        let base_low = item.base_type.trim().to_ascii_lowercase();
+        if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let name_low = name.to_ascii_lowercase();
+            if !base_low.is_empty() {
+                let comp = format!("{}||{}", name_low, base_low);
+                if let Some(url) = self.images_by_name.get(&comp) {
+                    return Some(url.as_str());
+                }
+            }
+            if let Some(url) = self.lookup_image(name) {
+                return Some(url);
+            }
+        }
+        self.lookup_image(&item.base_type)
+    }
+
+    /// Looks up a parsed item across exchange categories, including level-suffixed Uncut Gems.
+    pub fn lookup_item_exchange(&self, item: &ParsedItem) -> Option<(f64, Option<f64>)> {
+        let base_trim = item.base_type.trim();
+        if base_trim.to_ascii_lowercase().starts_with("uncut ") {
+            if let Some(lvl) = item.gem_level.or(item.ilvl) {
+                let leveled = format!("{} (Level {})", base_trim, lvl);
+                if let Some(v) = self.lookup(&leveled) {
+                    return Some((v, self.lookup_change_pct(&leveled)));
+                }
+            }
+        }
+        if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = self.lookup(name) {
+                return Some((v, self.lookup_change_pct(name)));
+            }
+        }
+        self.lookup(base_trim)
+            .map(|v| (v, self.lookup_change_pct(base_trim)))
+    }
+
+    /// Looks up a Unique or Tablet floor price from poe.ninja stash overviews.
+    pub fn lookup_stash_item(&self, item: &ParsedItem) -> Option<(f64, Option<f64>)> {
+        let base_low = item.base_type.trim().to_ascii_lowercase();
+        if item.rarity == Rarity::Unique {
+            if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let name_low = name.to_ascii_lowercase();
+                if !base_low.is_empty() {
+                    let comp = format!("{}||{}", name_low, base_low);
+                    if let Some(&v) = self.stash_by_key.get(&comp) {
+                        return Some((v, self.stash_change.get(&comp).copied()));
+                    }
+                }
+                if let Some(&v) = self.stash_by_key.get(&name_low) {
+                    return Some((v, self.stash_change.get(&name_low).copied()));
+                }
+            }
+            return None;
+        }
+        if item.item_class.to_ascii_lowercase().contains("tablet") && !base_low.is_empty() {
+            let variant = match item.rarity {
+                Rarity::Normal => Some("normal"),
+                Rarity::Magic => Some("magic"),
+                Rarity::Rare => Some("rare"),
+                _ => None,
+            };
+            if let Some(var) = variant {
+                let comp = format!("{}||{}", base_low, var);
+                if let Some(&v) = self.stash_by_key.get(&comp) {
+                    return Some((v, self.stash_change.get(&comp).copied()));
+                }
+            }
+            if let Some(&v) = self.stash_by_key.get(&base_low) {
+                return Some((v, self.stash_change.get(&base_low).copied()));
+            }
+        }
+        None
+    }
+
     pub fn cache_path(cache_dir: &Path, league: &str) -> std::path::PathBuf {
         let safe: String = league
             .chars()
@@ -152,7 +256,7 @@ impl NinjaPrices {
         Ok(())
     }
 
-    /// Loads cached prices or refreshes concurrently from poe.ninja when stale (>30m).
+    /// Loads cached prices or refreshes concurrently from poe.ninja when stale (>30m) or schema outdated.
     pub async fn load_or_refresh(
         client: &reqwest::Client,
         cache_dir: &Path,
@@ -161,7 +265,11 @@ impl NinjaPrices {
     ) -> Self {
         if !force_refresh {
             if let Some(cached) = Self::load_cache(cache_dir, league) {
-                if !cached.is_stale() && cached.by_name.len() > 5 && !cached.images_by_name.is_empty() {
+                if cached.schema_version >= NINJA_SCHEMA_VERSION
+                    && !cached.is_stale()
+                    && cached.by_name.len() > 5
+                    && !cached.images_by_name.is_empty()
+                {
                     return cached;
                 }
             }
@@ -178,19 +286,28 @@ impl NinjaPrices {
 
     pub async fn fetch_live(client: &reqwest::Client, league: &str) -> Result<Self, NinjaError> {
         let mut out = Self::empty(league);
-        let mut handles = Vec::with_capacity(NINJA_CATEGORIES.len());
+        let mut ex_handles = Vec::with_capacity(NINJA_CATEGORIES.len());
         for &cat in NINJA_CATEGORIES {
             let client_owned = client.clone();
             let league_owned = league.to_string();
-            handles.push(tokio::spawn(async move {
+            ex_handles.push(tokio::spawn(async move {
                 fetch_ninja_category(&client_owned, &league_owned, cat).await
+            }));
+        }
+
+        let mut stash_handles = Vec::with_capacity(NINJA_STASH_CATEGORIES.len());
+        for &cat in NINJA_STASH_CATEGORIES {
+            let client_owned = client.clone();
+            let league_owned = league.to_string();
+            stash_handles.push(tokio::spawn(async move {
+                fetch_ninja_stash_category(&client_owned, &league_owned, cat).await
             }));
         }
 
         let mut ok_count = 0usize;
         let mut divine_in_ex: Option<f64> = None;
         let mut raw_categories: Vec<Value> = Vec::new();
-        for h in handles {
+        for h in ex_handles {
             if let Ok(Ok(json)) = h.await {
                 ok_count += 1;
                 if divine_in_ex.is_none() {
@@ -203,6 +320,23 @@ impl NinjaPrices {
                     }
                 }
                 raw_categories.push(json);
+            }
+        }
+
+        let mut raw_stash: Vec<Value> = Vec::new();
+        for h in stash_handles {
+            if let Ok(Ok(json)) = h.await {
+                ok_count += 1;
+                if divine_in_ex.is_none() {
+                    if let Some(rate) = json
+                        .pointer("/core/rates/exalted")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        divine_in_ex = Some(rate);
+                    }
+                }
+                raw_stash.push(json);
             }
         }
 
@@ -330,7 +464,152 @@ impl NinjaPrices {
             }
         }
 
+        // Ingest stash item overviews (Uniques & Precursor Tablets).
+        let mut best_stash: HashMap<String, (f64, bool, u64, Option<f64>)> = HashMap::new();
+        let insert_best = |map: &mut HashMap<String, (f64, bool, u64, Option<f64>)>,
+                           key: String,
+                           price_ex: f64,
+                           corrupted: bool,
+                           listing_count: u64,
+                           chg: Option<f64>| {
+            let replace = match map.get(&key) {
+                None => true,
+                Some(&(_, old_corr, old_cnt, _)) => {
+                    (old_corr && !corrupted) || (old_corr == corrupted && listing_count > old_cnt)
+                }
+            };
+            if replace {
+                map.insert(key, (price_ex, corrupted, listing_count, chg));
+            }
+        };
+
+        for json in raw_stash {
+            let stash_div_ex = json
+                .pointer("/core/rates/exalted")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(div_ex);
+            let core_primary = json
+                .pointer("/core/primary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("divine");
+            let is_exalted_primary = core_primary.eq_ignore_ascii_case("exalted");
+
+            if let Some(lines) = json.get("lines").and_then(|v| v.as_array()) {
+                for line in lines {
+                    let Some(primary_val) = line
+                        .get("primaryValue")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    else {
+                        continue;
+                    };
+                    let price_ex = if is_exalted_primary {
+                        primary_val
+                    } else {
+                        primary_val * stash_div_ex
+                    };
+                    let name_low = line
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let base_low = line
+                        .get("baseType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let variant_low = line
+                        .get("variant")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let corrupted = line
+                        .get("corrupted")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let listing_count = line
+                        .get("listingCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let chg = line
+                        .pointer("/sparkLine/totalChange")
+                        .and_then(|v| v.as_f64());
+
+                    if let Some(img) = line
+                        .get("icon")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !name_low.is_empty() && !base_low.is_empty() {
+                            out.images_by_name
+                                .entry(format!("{}||{}", name_low, base_low))
+                                .or_insert_with(|| img.to_string());
+                        }
+                        if !name_low.is_empty() {
+                            out.images_by_name
+                                .entry(name_low.clone())
+                                .or_insert_with(|| img.to_string());
+                        }
+                    }
+
+                    if !variant_low.is_empty() {
+                        if !base_low.is_empty() {
+                            insert_best(
+                                &mut best_stash,
+                                format!("{}||{}", base_low, variant_low),
+                                price_ex,
+                                corrupted,
+                                listing_count,
+                                chg,
+                            );
+                        }
+                        if !name_low.is_empty() && name_low != base_low {
+                            insert_best(
+                                &mut best_stash,
+                                format!("{}||{}", name_low, variant_low),
+                                price_ex,
+                                corrupted,
+                                listing_count,
+                                chg,
+                            );
+                        }
+                    } else if !name_low.is_empty() && !base_low.is_empty() {
+                        insert_best(
+                            &mut best_stash,
+                            format!("{}||{}", name_low, base_low),
+                            price_ex,
+                            corrupted,
+                            listing_count,
+                            chg,
+                        );
+                    }
+                    if !name_low.is_empty() {
+                        insert_best(
+                            &mut best_stash,
+                            name_low,
+                            price_ex,
+                            corrupted,
+                            listing_count,
+                            chg,
+                        );
+                    }
+                }
+            }
+        }
+
+        for (key, (price_ex, _, _, chg)) in best_stash {
+            out.stash_by_key.insert(key.clone(), price_ex);
+            if let Some(c) = chg {
+                out.stash_change.insert(key, c);
+            }
+        }
+
         if ok_count > 0 {
+            out.schema_version = NINJA_SCHEMA_VERSION;
             out.last_fetched_utc = Some(Utc::now());
         }
         Ok(out)
@@ -344,6 +623,20 @@ async fn fetch_ninja_category(
 ) -> Result<Value, NinjaError> {
     let resp = client
         .get(NINJA_OVERVIEW_URL)
+        .query(&[("league", league), ("type", category)])
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json::<Value>().await?)
+}
+
+async fn fetch_ninja_stash_category(
+    client: &reqwest::Client,
+    league: &str,
+    category: &'static str,
+) -> Result<Value, NinjaError> {
+    let resp = client
+        .get(NINJA_STASH_ITEM_URL)
         .query(&[("league", league), ("type", category)])
         .send()
         .await?

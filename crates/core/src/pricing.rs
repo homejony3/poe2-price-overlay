@@ -210,17 +210,70 @@ impl PriceEngine {
             let (sl, ft) = extract_slot_features(item, &user_norm, &ps, &db);
             (f, sv, ps, sl, ft)
         };
-
-        let ml_estimate = self
-            .ml
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .predict(&self.league, slot, &feat);
         let velocity = self
             .velocity
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .velocity_for_item(item, &self.league, &ninja_snap, Utc::now());
+
+        // Instant poe.ninja floor preview for Uniques & rolled Precursor Tablets;
+        // intentionally uses PriceSource::LocalModel so live Trade2 still runs.
+        if let Some((floor_ex, chg)) = ninja_snap.lookup_stash_item(item) {
+            let mut note = "poe.ninja base floor — checking live Trade2...".to_string();
+            if let Some(c) = chg {
+                note.push_str(&format!(" ({:+.1}% 7d)", c));
+            }
+            let mut est = PriceEstimate {
+                quick_sell_ex: (floor_ex * 0.90).max(0.1),
+                fair_low_ex: floor_ex * 0.85,
+                list_price_ex: floor_ex,
+                high_ex: floor_ex * 1.25,
+                n_raw: 1,
+                n_used: 1,
+                confidence: Confidence::Medium,
+                confidence_pct: 60,
+                stale_count: 0,
+                notes: vec![note],
+            };
+            apply_velocity_adjustment(&mut est, &velocity);
+            if user_norm.socketable_value_ex > 0.0 {
+                est.quick_sell_ex += user_norm.socketable_value_ex;
+                est.fair_low_ex += user_norm.socketable_value_ex;
+                est.list_price_ex += user_norm.socketable_value_ex;
+                est.high_ex += user_norm.socketable_value_ex;
+            }
+            let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
+            return PriceResult {
+                item: item.clone(),
+                mode,
+                source: PriceSource::LocalModel,
+                estimate: est,
+                knn_estimate: None,
+                divine_in_ex,
+                listings: Vec::new(),
+                filters,
+                query_json: None,
+                trade_url: None,
+                search_total: 0,
+                recommendation: rec,
+                triage,
+                socketable_value_ex: user_norm.socketable_value_ex,
+                velocity,
+                ml_estimate: None,
+                used_thin_market_ml: false,
+                error: None,
+            };
+        }
+
+        let is_gear_ml = item.rarity.is_gear() && slot != crate::ml::SlotGroup::Other;
+        let ml_estimate = if is_gear_ml {
+            self.ml
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .predict(&self.league, slot, &feat)
+        } else {
+            None
+        };
 
         let mut est = if let Some((q25, q50, q75, n)) = ml_estimate.filter(|m| m.3 >= 15) {
             PriceEstimate {
@@ -235,12 +288,14 @@ impl PriceEngine {
                 stale_count: 0,
                 notes: vec![format!("Instant GBDT ML estimate ({} slot samples)", n)],
             }
-        } else {
+        } else if is_gear_ml {
             self.knn
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .predict_instant_gear(item, &item_stat_vec, &pseudos, &self.league, divine_in_ex)
                 .0
+        } else {
+            PriceEstimate::empty(0, "Checking live PoE2 Trade...".to_string())
         };
 
         apply_velocity_adjustment(&mut est, &velocity);
@@ -284,10 +339,17 @@ impl PriceEngine {
             return None;
         }
         let divine_in_ex = ninja_snap.divine_in_ex;
-        let lookup_name = item.name.as_deref().unwrap_or(&item.base_type);
-        let each_ex = ninja_snap
-            .lookup(lookup_name)
-            .or_else(|| ninja_snap.lookup(&item.base_type))?;
+        let (each_ex, chg_opt, label) =
+            if let Some((ex, chg)) = ninja_snap.lookup_item_exchange(item) {
+                (ex, chg, "poe.ninja exchange rate")
+            } else if item.rarity == Rarity::Normal
+                && item.item_class.to_ascii_lowercase().contains("tablet")
+            {
+                let (ex, chg) = ninja_snap.lookup_stash_item(item)?;
+                (ex, chg, "poe.ninja tablet floor")
+            } else {
+                return None;
+            };
         let stack = item.stack_count() as f64;
         let total_ex = each_ex * stack;
         let mut note = if stack > 1.0 {
@@ -297,9 +359,9 @@ impl PriceEngine {
                 format_price(each_ex, divine_in_ex)
             )
         } else {
-            "poe.ninja exchange rate".to_string()
+            label.to_string()
         };
-        if let Some(chg) = ninja_snap.lookup_change_pct(lookup_name) {
+        if let Some(chg) = chg_opt {
             note.push_str(&format!(" ({:+.1}% 7d)", chg));
         }
         let est = PriceEstimate::from_single(total_ex, note);
@@ -759,22 +821,29 @@ impl PriceEngine {
             (q, f, sv, sl, ft)
         };
 
-        let ml_estimate = self
-            .ml
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .predict(&self.league, slot, &feat);
+        let is_gear_ml = item.rarity.is_gear() && slot != crate::ml::SlotGroup::Other;
+        let ml_estimate = if is_gear_ml {
+            self.ml
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .predict(&self.league, slot, &feat)
+        } else {
+            None
+        };
         let velocity = self
             .velocity
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .velocity_for_item(&item, &self.league, ninja_snap, Utc::now());
 
-        let knn_estimate = self
-            .knn
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .predict(&item_stat_vec, &item.item_class, &self.league);
+        let knn_estimate = if item.rarity.is_gear() || item.rarity == Rarity::Unique {
+            self.knn
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .predict(&item_stat_vec, &item.item_class, &self.league)
+        } else {
+            None
+        };
 
         // Single-fetch fast path (10 listings) for Standard/Broad; full depth for Narrow.
         let fetch_limit = match mode {
@@ -865,6 +934,7 @@ impl PriceEngine {
                     }
                 }
                 let mut used_thin_market_ml = false;
+                let mut used_ninja_floor = false;
                 if est.n_used < 3 {
                     if let Some((q25, q50, q75, n)) = ml_estimate.filter(|m| m.3 >= 15) {
                         est = PriceEstimate {
@@ -883,6 +953,16 @@ impl PriceEngine {
                             )],
                         };
                         used_thin_market_ml = true;
+                    } else if est.n_used == 0 {
+                        if let Some((floor_ex, chg)) = ninja_snap.lookup_stash_item(&item) {
+                            let mut note =
+                                "0 live Trade2 listings — showing poe.ninja floor".to_string();
+                            if let Some(c) = chg {
+                                note.push_str(&format!(" ({:+.1}% 7d)", c));
+                            }
+                            est = PriceEstimate::from_single(floor_ex, note);
+                            used_ninja_floor = true;
+                        }
                     }
                 }
                 apply_velocity_adjustment(&mut est, &velocity);
@@ -972,6 +1052,8 @@ impl PriceEngine {
                     mode,
                     source: if used_thin_market_ml {
                         PriceSource::LocalModel
+                    } else if used_ninja_floor {
+                        PriceSource::Ninja
                     } else {
                         PriceSource::Trade
                     },
@@ -993,6 +1075,51 @@ impl PriceEngine {
                 }
             }
             Err(err) => {
+                if let Some((floor_ex, chg)) = ninja_snap
+                    .lookup_stash_item(&item)
+                    .or_else(|| ninja_snap.lookup_item_exchange(&item))
+                {
+                    let mut note =
+                        "Trade2 unavailable — showing poe.ninja floor".to_string();
+                    if let Some(c) = chg {
+                        note.push_str(&format!(" ({:+.1}% 7d)", c));
+                    }
+                    let stack = item.stack_count() as f64;
+                    let total_ex = if item.is_ninja_candidate() {
+                        floor_ex * stack
+                    } else {
+                        floor_ex
+                    };
+                    let mut e = PriceEstimate::from_single(total_ex, note);
+                    if user_norm.socketable_value_ex > 0.0 && !item.is_ninja_candidate() {
+                        e.quick_sell_ex += user_norm.socketable_value_ex;
+                        e.fair_low_ex += user_norm.socketable_value_ex;
+                        e.list_price_ex += user_norm.socketable_value_ex;
+                        e.high_ex += user_norm.socketable_value_ex;
+                    }
+                    let r = compute_recommendation(&e, mode, &self.thresholds, divine_in_ex);
+                    return PriceResult {
+                        item,
+                        mode,
+                        source: PriceSource::Ninja,
+                        estimate: e,
+                        knn_estimate,
+                        divine_in_ex,
+                        listings: Vec::new(),
+                        filters,
+                        query_json: Some(query_json),
+                        trade_url: None,
+                        search_total: 0,
+                        recommendation: r,
+                        triage,
+                        socketable_value_ex: user_norm.socketable_value_ex,
+                        velocity,
+                        ml_estimate,
+                        used_thin_market_ml: false,
+                        error: None,
+                    };
+                }
+
                 let (source, est, rec) = if let Some((knn_ex, n)) = knn_estimate {
                     let e = PriceEstimate {
                         quick_sell_ex: knn_ex * 0.85,

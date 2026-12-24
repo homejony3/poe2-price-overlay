@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "PoE2 Price Overlay"
-!define APP_VERSION "0.1.2"
+!define APP_VERSION "0.1.3"
 !define APP_PUBLISHER "homejony3"
 !define APP_EXE "poe2-price-overlay.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"

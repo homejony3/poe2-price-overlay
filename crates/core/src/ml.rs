@@ -33,6 +33,8 @@ pub enum SlotGroup {
     // Coarse parent fallbacks used only when a fine slot has < 15 samples.
     Armour,
     Jewellery,
+    /// Non-gear items (Currency, Gems, Flasks, Charms, etc.) — never scored by gear ML.
+    Other,
 }
 
 impl SlotGroup {
@@ -78,7 +80,7 @@ impl SlotGroup {
         {
             SlotGroup::Weapon
         } else {
-            SlotGroup::Armour
+            SlotGroup::Other
         }
     }
 
@@ -211,6 +213,9 @@ impl LocalMlModel {
                 obs.corrupted,
                 &obs.stats,
             );
+            if slot == SlotGroup::Other {
+                continue;
+            }
             push_row(
                 &mut buckets,
                 &obs.league,
@@ -231,6 +236,9 @@ impl LocalMlModel {
                 sale.corrupted,
                 &sale.stats,
             );
+            if slot == SlotGroup::Other {
+                continue;
+            }
             let w = 2.0 * sale.sale_confidence.max(0.5);
             push_row(
                 &mut buckets,
@@ -252,6 +260,9 @@ impl LocalMlModel {
     }
 
     fn resolve(&self, league: &str, slot: SlotGroup) -> Option<&SlotGbdtModel> {
+        if slot == SlotGroup::Other {
+            return None;
+        }
         let lg = league.trim().to_ascii_lowercase();
         self.models.get(&(lg.clone(), slot)).or_else(|| {
             slot.parent_fallback()

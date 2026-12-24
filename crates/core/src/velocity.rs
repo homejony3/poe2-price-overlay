@@ -294,11 +294,20 @@ impl VelocityTracker {
         ninja: &NinjaPrices,
         now: DateTime<Utc>,
     ) -> VelocitySignal {
-        if item.is_ninja_candidate() {
-            let key = item.name.as_deref().unwrap_or(&item.base_type);
-            if let Some(chg) = ninja.lookup_change_pct(key) {
-                return format_signal(Some(chg), 1, "7d");
+        if let Some((_, chg)) = ninja.lookup_item_exchange(item) {
+            if let Some(c) = chg {
+                return format_signal(Some(c), 1, "7d");
             }
+            if item.is_ninja_candidate() {
+                return VelocitySignal {
+                    velocity_48h_pct: None,
+                    sample_count: 0,
+                    label: "— Stable".to_string(),
+                };
+            }
+        } else if let Some((_, Some(c))) = ninja.lookup_stash_item(item) {
+            return format_signal(Some(c), 1, "7d");
+        } else if item.is_ninja_candidate() {
             return VelocitySignal {
                 velocity_48h_pct: None,
                 sample_count: 0,
