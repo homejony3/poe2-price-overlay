@@ -122,6 +122,8 @@ pub struct OverlayApp {
     use_pseudo: bool,
     instant_buyout_only: bool,
     selected_listing_idx: Option<usize>,
+    expanded_for_compare: bool,
+    pre_compare_width: i32,
     editable_filters: Vec<FilterRow>,
     paste_buffer: String,
     paste_error: Option<String>,
@@ -225,6 +227,8 @@ impl OverlayApp {
             use_pseudo: true,
             instant_buyout_only,
             selected_listing_idx: None,
+            expanded_for_compare: false,
+            pre_compare_width: win::OVERLAY_WIDTH,
             editable_filters: Vec::new(),
             paste_buffer: String::new(),
             paste_error: None,
@@ -691,8 +695,114 @@ impl OverlayApp {
         } else {
             None
         };
+        self.selected_listing_idx = None;
+        self.expanded_for_compare = false;
         win::hide_overlay(hwnd_val, target);
         self.was_focused = false;
+    }
+
+    fn sync_compare_window_width(&mut self, ctx: &egui::Context, want_compare: bool) {
+        let hwnd = win::ensure_hwnd(&self.hwnd);
+        if hwnd == 0 || !win::is_window_visible(hwnd) {
+            return;
+        }
+        let Some((l, t, r, b)) = win::window_rect(hwnd) else {
+            return;
+        };
+        let cur_w = r - l;
+        let cur_h = (b - t).max(win::OVERLAY_HEIGHT);
+        let extra_px = (win::COMPARE_PANEL_WIDTH as f32 * ctx.pixels_per_point()).round() as i32;
+        if want_compare {
+            if !self.expanded_for_compare {
+                self.pre_compare_width = cur_w.max(win::OVERLAY_WIDTH);
+                self.expanded_for_compare = true;
+            }
+            let target_w = self.pre_compare_width + extra_px;
+            if (cur_w - target_w).abs() > 4 {
+                win::resize_overlay_keep_pos(hwnd, target_w, cur_h);
+                ctx.request_repaint();
+            }
+        } else if self.expanded_for_compare {
+            self.expanded_for_compare = false;
+            let target_w = self.pre_compare_width.max(win::OVERLAY_WIDTH);
+            if (cur_w - target_w).abs() > 4 {
+                win::resize_overlay_keep_pos(hwnd, target_w, cur_h);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn render_compare_sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        user: &ParsedItem,
+        listing: &poe2_price_core::Listing,
+        divine_in_ex: Option<f64>,
+    ) {
+        let live_icon_url = self
+            .current_result
+            .as_ref()
+            .and_then(|r| r.listings.first())
+            .and_then(|l| l.item_summary.icon.clone());
+        let user_tex = self.resolve_item_icon(user, live_icon_url.as_deref(), ctx);
+        let listing_tex = self.resolve_named_icon(
+            &listing.item_summary.type_line,
+            listing.item_summary.icon.as_deref(),
+            false,
+            ctx,
+        );
+        let mut close_clicked = false;
+
+        egui::SidePanel::right("compare_sidebar")
+            .exact_width(win::COMPARE_PANEL_WIDTH as f32)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_OUTER))
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("COMPARE")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::GOLD),
+                    );
+                    ui.label(
+                        RichText::new(truncate_str(&listing.account, 18))
+                            .size(theme::FONT_XS)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if draw_close_button(ui)
+                            .on_hover_text("Close compare panel")
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("compare_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_compare_columns(
+                            ui,
+                            user,
+                            user_tex,
+                            listing,
+                            listing_tex,
+                            divine_in_ex,
+                        );
+                    });
+            });
+
+        if close_clicked {
+            self.selected_listing_idx = None;
+        }
     }
 
     fn export_session_csv(&mut self) {
@@ -817,14 +927,7 @@ impl OverlayApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("✕").size(12.0).color(theme::TEXT_MUTED),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                            )
+                        if draw_close_button(ui)
                             .on_hover_text("Hide to tray (Esc)")
                             .clicked()
                         {
@@ -1160,12 +1263,31 @@ impl OverlayApp {
                             );
                             ui.add_space(4.0);
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(item.display_name())
-                                        .size(16.5)
-                                        .strong()
-                                        .color(r_col),
-                                );
+                                let has_listings = res_opt
+                                    .as_ref()
+                                    .is_some_and(|r| !r.listings.is_empty());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if has_listings {
+                                        let is_open = self.selected_listing_idx.is_some();
+                                        if draw_eye_button(ui, is_open)
+                                            .on_hover_text("Toggle side-by-side market compare")
+                                            .clicked()
+                                        {
+                                            self.selected_listing_idx = if is_open {
+                                                None
+                                            } else {
+                                                Some(0)
+                                            };
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(item.display_name())
+                                            .size(16.5)
+                                            .strong()
+                                            .color(r_col),
+                                    );
+                                });
                                 ui.label(
                                     RichText::new(&item.item_class)
                                         .size(theme::FONT_SM)
@@ -1236,14 +1358,26 @@ impl OverlayApp {
                                 ui.add_space(4.0);
                             }
 
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 icons::draw_inline_icon(ui, hero_orb, 22.0);
                                 ui.label(
                                     RichText::new(format_price(est.list_price_ex, res.divine_in_ex))
-                                        .size(24.0)
+                                        .size(23.0)
                                         .strong()
                                         .color(theme::GOLD),
                                 );
+                                if self.loading {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Refining...")
+                                            .size(theme::FONT_SM)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                                 theme::meta_pill(
                                     ui,
                                     &format!(
@@ -1271,14 +1405,6 @@ impl OverlayApp {
                                     if !self.loading {
                                         theme::meta_pill(ui, &format!("{} ms", ms), theme::TEXT_MUTED);
                                     }
-                                }
-                                if self.loading {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Refining...")
-                                            .size(theme::FONT_SM)
-                                            .color(theme::TEXT_MUTED),
-                                    );
                                 }
                             });
 
@@ -1640,24 +1766,42 @@ impl OverlayApp {
                                             if ui
                                                 .add(
                                                     egui::DragValue::new(&mut min_v)
+                                                        .range(0.0..=99999.0)
                                                         .speed(1.0)
-                                                        .max_decimals(1),
+                                                        .custom_formatter(|v, _| {
+                                                            if v <= 0.0 {
+                                                                "—".to_string()
+                                                            } else if (v - v.round()).abs() < 1e-6 {
+                                                                format!("{:.0}", v)
+                                                            } else {
+                                                                format!("{:.1}", v)
+                                                            }
+                                                        }),
                                                 )
                                                 .changed()
                                             {
-                                                row.min = (min_v != 0.0).then_some(min_v);
+                                                row.min = (min_v > 0.0).then_some(min_v);
                                             }
 
                                             let mut max_v = row.max.unwrap_or(0.0);
                                             if ui
                                                 .add(
                                                     egui::DragValue::new(&mut max_v)
+                                                        .range(0.0..=99999.0)
                                                         .speed(1.0)
-                                                        .max_decimals(1),
+                                                        .custom_formatter(|v, _| {
+                                                            if v <= 0.0 {
+                                                                "—".to_string()
+                                                            } else if (v - v.round()).abs() < 1e-6 {
+                                                                format!("{:.0}", v)
+                                                            } else {
+                                                                format!("{:.1}", v)
+                                                            }
+                                                        }),
                                                 )
                                                 .changed()
                                             {
-                                                row.max = (max_v != 0.0).then_some(max_v);
+                                                row.max = (max_v > 0.0).then_some(max_v);
                                             }
                                             ui.end_row();
                                         }
@@ -1682,15 +1826,20 @@ impl OverlayApp {
                                 egui::Grid::new("listings_grid")
                                     .striped(true)
                                     .num_columns(5)
-                                    .spacing([10.0, 4.0])
+                                    .spacing([8.0, 4.0])
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new("Listed")
+                                            RichText::new("Item")
                                                 .size(theme::FONT_SM)
                                                 .color(theme::TEXT_MUTED),
                                         );
                                         ui.label(
-                                            RichText::new("Ex Eq.")
+                                            RichText::new("Price")
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new("Eq.")
                                                 .size(theme::FONT_SM)
                                                 .color(theme::TEXT_MUTED),
                                         );
@@ -1704,42 +1853,83 @@ impl OverlayApp {
                                                 .size(theme::FONT_SM)
                                                 .color(theme::TEXT_MUTED),
                                         );
-                                        ui.label(
-                                            RichText::new("Account")
-                                                .size(theme::FONT_SM)
-                                                .color(theme::TEXT_MUTED),
-                                        );
                                         ui.end_row();
 
                                         for (idx, l) in res.listings.iter().enumerate() {
                                             let is_sel = self.selected_listing_idx == Some(idx);
-                                            let mods_tip = if l.item_summary.mods.is_empty() {
-                                                l.item_summary.type_line.clone()
+                                            let s = &l.item_summary;
+                                            let full_title = if !s.name.is_empty() && s.name != s.type_line {
+                                                format!("{} — {}", s.name, s.type_line)
                                             } else {
-                                                l.item_summary.mods.join("\n")
+                                                s.type_line.clone()
                                             };
-                                            let price_lbl = if is_sel {
-                                                RichText::new(format!("▶ {} {}", l.price_amount, l.currency))
-                                                    .strong()
-                                                    .color(theme::GOLD)
+                                            let short_title = if !s.name.is_empty() {
+                                                truncate_str(&s.name, 20)
                                             } else {
-                                                RichText::new(format!("{} {}", l.price_amount, l.currency))
+                                                truncate_str(&s.type_line, 20)
                                             };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(price_lbl)
+                                            let mkt_col = theme::rarity_color(s.rarity);
+                                            let match_pct = (l.similarity_score * 100.0).round() as u32;
+                                            let diff_line = l
+                                                .diff_summary
+                                                .as_deref()
+                                                .map(|d| format!("\nMatch {}% (Diff: {})", match_pct, d))
+                                                .unwrap_or_else(|| format!("\nMatch {}%", match_pct));
+                                            let mods_tip = if s.mods.is_empty() {
+                                                format!("{}\nSeller: {}{}", full_title, l.account, diff_line)
+                                            } else {
+                                                format!(
+                                                    "{}\nSeller: {}{}\n\n{}",
+                                                    full_title,
+                                                    l.account,
+                                                    diff_line,
+                                                    s.mods.join("\n")
+                                                )
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                let eye_clicked = draw_eye_button(ui, is_sel)
+                                                    .on_hover_text(format!(
+                                                        "{}\n\nClick to compare side-by-side",
+                                                        mods_tip
+                                                    ))
+                                                    .clicked();
+                                                let name_clicked = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(short_title)
+                                                                .size(theme::FONT_SM)
+                                                                .strong()
+                                                                .color(if is_sel {
+                                                                    theme::GOLD
+                                                                } else {
+                                                                    mkt_col
+                                                                }),
+                                                        )
                                                         .fill(if is_sel {
                                                             theme::GOLD_BG
                                                         } else {
                                                             Color32::TRANSPARENT
                                                         })
                                                         .stroke(Stroke::NONE),
-                                                )
-                                                .on_hover_text(format!("{}\n\nClick to inspect side-by-side", mods_tip))
-                                                .clicked()
-                                            {
-                                                self.selected_listing_idx = if is_sel { None } else { Some(idx) };
-                                            }
+                                                    )
+                                                    .on_hover_text(&mods_tip)
+                                                    .clicked();
+                                                if eye_clicked || name_clicked {
+                                                    self.selected_listing_idx =
+                                                        if is_sel { None } else { Some(idx) };
+                                                }
+                                            });
+                                            let price_txt = format!(
+                                                "{} {}",
+                                                l.price_amount,
+                                                short_currency(&l.currency)
+                                            );
+                                            ui.label(if is_sel {
+                                                RichText::new(price_txt).strong().color(theme::GOLD)
+                                            } else {
+                                                RichText::new(price_txt).color(theme::TEXT_PRIMARY)
+                                            });
                                             let eq_txt = l
                                                 .adjusted_price_ex
                                                 .or(l.price_ex)
@@ -1777,39 +1967,16 @@ impl OverlayApp {
                                             } else {
                                                 theme::TEXT_MUTED
                                             }));
-                                            ui.label(truncate_str(&l.account, 16));
                                             ui.end_row();
                                         }
                                     });
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("Tip: click any listing price to inspect & compare side-by-side.")
+                                    RichText::new("Tip: click the eye icon next to any item to compare side-by-side.")
                                         .size(theme::FONT_XS)
                                         .color(theme::TEXT_MUTED),
                                 );
                             });
-
-                            // Side-by-side Market Listing Inspector.
-                            if let Some(sel_idx) = self.selected_listing_idx {
-                                if let Some(l) = res.listings.get(sel_idx).cloned() {
-                                    ui.add_space(8.0);
-                                    let l_icon = self.resolve_named_icon(
-                                        &l.item_summary.type_line,
-                                        l.item_summary.icon.as_deref(),
-                                        false,
-                                        ctx,
-                                    );
-                                    render_listing_inspector(
-                                        ui,
-                                        &item,
-                                        item_tex,
-                                        &l,
-                                        l_icon,
-                                        res.divine_in_ex,
-                                        &mut self.selected_listing_idx,
-                                    );
-                                }
-                            }
                         }
                     }
                 } else {
@@ -2075,7 +2242,7 @@ impl OverlayApp {
                                 });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(theme::danger_btn("✕")).clicked() {
+                                if ui.add(theme::danger_btn("x")).clicked() {
                                     remove_idx = Some(idx);
                                 }
                                 if ui.add(theme::secondary_btn("Narrow")).clicked() {
@@ -2357,7 +2524,29 @@ impl egui_software_backend::App for OverlayApp {
         let exalt_icon = self.resolve_named_icon("Exalted Orb", None, false, ctx);
         let divine_icon = self.resolve_named_icon("Divine Orb", None, false, ctx);
 
+        let active_compare: Option<(ParsedItem, poe2_price_core::Listing, Option<f64>)> =
+            if self.active_tab == Tab::Item {
+                match (
+                    self.selected_listing_idx,
+                    self.current_item.as_ref(),
+                    self.current_result.as_ref(),
+                ) {
+                    (Some(idx), Some(item), Some(res)) => res
+                        .listings
+                        .get(idx)
+                        .cloned()
+                        .map(|l| (item.clone(), l, res.divine_in_ex)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        self.sync_compare_window_width(ctx, active_compare.is_some());
+
         self.render_top_bar(ctx, divine_icon);
+        if let Some((user_item, listing, div_ex)) = active_compare {
+            self.render_compare_sidebar(ctx, &user_item, &listing, div_ex);
+        }
         if self.active_tab == Tab::Item {
             self.render_history_sidebar(ctx);
         }
@@ -2404,14 +2593,86 @@ impl egui_software_backend::App for OverlayApp {
     }
 }
 
-fn render_listing_inspector(
+fn short_currency(c: &str) -> &str {
+    match c {
+        "exalted" => "ex",
+        "divine" => "div",
+        "chaos" => "c",
+        "alch" => "alch",
+        "regal" => "reg",
+        "vaal" => "vaal",
+        "mirror" => "mir",
+        other => other,
+    }
+}
+
+fn draw_close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(3), theme::BG_ELEVATED);
+        }
+        let col = if resp.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_MUTED
+        };
+        let c = rect.center();
+        let d = 3.8_f32;
+        let st = Stroke::new(1.4_f32, col);
+        p.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], st);
+        p.line_segment([egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)], st);
+    }
+    resp
+}
+
+fn draw_eye_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 16.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if active {
+            theme::GOLD_BG
+        } else if resp.hovered() {
+            theme::BG_ELEVATED
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(3), bg);
+        }
+        let col = if active || resp.hovered() {
+            theme::GOLD
+        } else {
+            theme::TEXT_MUTED
+        };
+        let c = rect.center();
+        let steps = 8;
+        let mut top = Vec::with_capacity(steps + 1);
+        let mut bot = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let u = -1.0 + 2.0 * (i as f32 / steps as f32);
+            let x = c.x + u * 7.0;
+            let dy = (1.0 - u * u) * 4.2;
+            top.push(egui::pos2(x, c.y - dy));
+            bot.push(egui::pos2(x, c.y + dy));
+        }
+        let lid_stroke = Stroke::new(1.4_f32, col);
+        p.add(egui::Shape::line(top, lid_stroke));
+        p.add(egui::Shape::line(bot, lid_stroke));
+        p.circle_stroke(c, 2.7, Stroke::new(1.2_f32, col));
+        p.circle_filled(c, 1.2, col);
+    }
+    resp
+}
+
+fn render_compare_columns(
     ui: &mut egui::Ui,
     user: &ParsedItem,
     user_tex: Option<egui::TextureId>,
     listing: &poe2_price_core::Listing,
     listing_tex: Option<egui::TextureId>,
     divine_in_ex: Option<f64>,
-    selected_idx: &mut Option<usize>,
 ) {
     let s = &listing.item_summary;
     let user_col = theme::rarity_color(user.rarity);
@@ -2422,241 +2683,232 @@ fn render_listing_inspector(
         s.type_line.clone()
     };
 
-    theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("INSPECT: YOUR ITEM vs MARKET LISTING")
-                    .size(11.0)
-                    .strong()
-                    .color(theme::GOLD),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("✕").size(11.5).color(theme::TEXT_MUTED))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                    )
-                    .clicked()
-                {
-                    *selected_idx = None;
-                }
-            });
-        });
-        ui.add_space(6.0);
-
-        ui.columns(2, |cols| {
-            // Left: User item.
-            egui::Frame::new()
-                .fill(theme::BG_DARK)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::same(8))
-                .show(&mut cols[0], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("YOUR ITEM")
-                            .size(9.5)
-                            .strong()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.horizontal(|ui| {
-                        icons::draw_item_icon(ui, user_tex, 32.0, user_col.gamma_multiply(0.5), &user.base_type);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(truncate_str(&user.display_name(), 24)).strong().color(user_col));
-                            ui.label(
-                                RichText::new(format!(
-                                    "iLvl {} · Q+{}% · {} sock",
-                                    user.ilvl.unwrap_or(0),
-                                    user.quality.unwrap_or(0),
-                                    user.sockets
-                                ))
-                                .size(theme::FONT_XS)
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                        });
-                    });
-                    if let Some(ref wp) = user.weapon_props {
-                        if let Some(dps) = wp.dps() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "DPS {:.0} (p {:.0} / e {:.0})",
-                                    dps,
-                                    wp.pdps().unwrap_or(0.0),
-                                    wp.edps().unwrap_or(0.0)
-                                ))
-                                .size(theme::FONT_SM)
-                                .color(theme::GOLD),
-                            );
-                        }
-                    }
-                    if let Some(ref ap) = user.armour_props {
-                        let mut parts = Vec::new();
-                        if let Some(v) = ap.armour {
-                            parts.push(format!("AR {:.0}", v));
-                        }
-                        if let Some(v) = ap.evasion {
-                            parts.push(format!("EV {:.0}", v));
-                        }
-                        if let Some(v) = ap.energy_shield {
-                            parts.push(format!("ES {:.0}", v));
-                        }
-                        if !parts.is_empty() {
-                            ui.label(
-                                RichText::new(parts.join(" · "))
-                                    .size(theme::FONT_SM)
-                                    .color(theme::GOLD),
-                            );
-                        }
-                    }
-                    ui.add_space(4.0);
-                    for m in &user.mods {
-                        let c = match m.kind {
-                            poe2_price_core::ModKind::Rune => Color32::from_rgb(138, 198, 224),
-                            poe2_price_core::ModKind::Implicit => theme::TEXT_SECONDARY,
-                            _ => theme::TEXT_PRIMARY,
-                        };
-                        ui.label(RichText::new(m.text.replace('\n', " / ")).size(theme::FONT_XS).color(c));
-                    }
-                });
-
-            // Right: Market listing.
-            egui::Frame::new()
-                .fill(theme::BG_DARK)
-                .stroke(Stroke::new(1.0_f32, theme::GOLD_DIM))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::same(8))
-                .show(&mut cols[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("MARKET LISTING")
-                                .size(9.5)
-                                .strong()
-                                .color(theme::GOLD),
-                        );
-                        theme::meta_pill(ui, listing.buyout_kind.label(), theme::STATUS_GOOD);
-                    });
-                    ui.horizontal(|ui| {
-                        icons::draw_item_icon(ui, listing_tex, 32.0, mkt_col.gamma_multiply(0.5), &s.type_line);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(truncate_str(&mkt_title, 24)).strong().color(mkt_col));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {} ({})",
-                                    listing.price_amount,
-                                    listing.currency,
-                                    format_age(listing.indexed)
-                                ))
-                                .size(theme::FONT_XS)
-                                .color(theme::GOLD),
-                            );
-                        });
-                    });
-                    let ilvl_delta = s.ilvl.unwrap_or(0) as i32 - user.ilvl.unwrap_or(0) as i32;
-                    let delta_str = if ilvl_delta == 0 {
-                        String::new()
-                    } else {
-                        format!(" ({:+})", ilvl_delta)
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "iLvl {}{} · Q+{}% · {} sock",
-                            s.ilvl.unwrap_or(0),
-                            delta_str,
-                            s.quality.unwrap_or(0),
-                            s.sockets
-                        ))
-                        .size(theme::FONT_XS)
-                        .color(theme::TEXT_SECONDARY),
-                    );
-                    if listing.socketable_value_ex >= 0.5 {
+    ui.columns(2, |cols| {
+        // Left: User item.
+        egui::Frame::new()
+            .fill(theme::BG_DARK)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(8))
+            .show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("YOUR ITEM")
+                        .size(9.5)
+                        .strong()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    icons::draw_item_icon(ui, user_tex, 32.0, user_col.gamma_multiply(0.5), &user.base_type);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(truncate_str(&user.display_name(), 20)).strong().color(user_col));
                         ui.label(
                             RichText::new(format!(
-                                "Sockets: {} ({})",
-                                s.socketed_items.join(", "),
-                                format_price_short(listing.socketable_value_ex, divine_in_ex)
+                                "iLvl {} · Q+{}% · {} sock",
+                                user.ilvl.unwrap_or(0),
+                                user.quality.unwrap_or(0),
+                                user.sockets
                             ))
                             .size(theme::FONT_XS)
-                            .color(Color32::from_rgb(138, 198, 224)),
+                            .color(theme::TEXT_SECONDARY),
                         );
-                    }
-                    if let Some(dps) = s.dps {
-                        let u_dps = user.weapon_props.as_ref().and_then(|w| w.dps()).unwrap_or(0.0);
-                        let diff = dps - u_dps;
-                        let dc = if diff > 0.5 { theme::STATUS_GOOD } else if diff < -0.5 { theme::STATUS_BAD } else { theme::GOLD };
+                    });
+                });
+                if let Some(ref wp) = user.weapon_props {
+                    if let Some(dps) = wp.dps() {
                         ui.label(
                             RichText::new(format!(
-                                "DPS {:.0} ({:+.0}) (p {:.0} / e {:.0})",
+                                "DPS {:.0} (p {:.0} / e {:.0})",
                                 dps,
-                                diff,
-                                s.pdps.unwrap_or(0.0),
-                                s.edps.unwrap_or(0.0)
+                                wp.pdps().unwrap_or(0.0),
+                                wp.edps().unwrap_or(0.0)
                             ))
                             .size(theme::FONT_SM)
-                            .color(dc),
+                            .color(theme::GOLD),
                         );
                     }
-                    let mut def_parts = Vec::new();
-                    if let Some(v) = s.ar {
-                        let d = v - user.armour_props.as_ref().and_then(|a| a.armour).unwrap_or(0.0);
-                        def_parts.push(format!("AR {:.0} ({:+.0})", v, d));
+                }
+                if let Some(ref ap) = user.armour_props {
+                    let mut parts = Vec::new();
+                    if let Some(v) = ap.armour {
+                        parts.push(format!("AR {:.0}", v));
                     }
-                    if let Some(v) = s.ev {
-                        let d = v - user.armour_props.as_ref().and_then(|a| a.evasion).unwrap_or(0.0);
-                        def_parts.push(format!("EV {:.0} ({:+.0})", v, d));
+                    if let Some(v) = ap.evasion {
+                        parts.push(format!("EV {:.0}", v));
                     }
-                    if let Some(v) = s.es {
-                        let d = v - user.armour_props.as_ref().and_then(|a| a.energy_shield).unwrap_or(0.0);
-                        def_parts.push(format!("ES {:.0} ({:+.0})", v, d));
+                    if let Some(v) = ap.energy_shield {
+                        parts.push(format!("ES {:.0}", v));
                     }
-                    if !def_parts.is_empty() {
+                    if !parts.is_empty() {
                         ui.label(
-                            RichText::new(def_parts.join(" · "))
+                            RichText::new(parts.join(" · "))
                                 .size(theme::FONT_SM)
                                 .color(theme::GOLD),
                         );
                     }
-                    ui.add_space(4.0);
-                    let user_mod_lower: Vec<String> = user
-                        .mods
-                        .iter()
-                        .map(|m| m.text.to_ascii_lowercase())
-                        .collect();
-                    let render_mod_line = |ui: &mut egui::Ui, txt: &str, base_col: Color32| {
-                        let low = txt.to_ascii_lowercase();
-                        let shared = user_mod_lower.iter().any(|u| {
-                            u.split_whitespace()
-                                .filter(|w| w.len() >= 5 && w.chars().all(|c| c.is_ascii_alphabetic()))
-                                .any(|w| low.contains(w))
-                        });
-                        let col = if shared { theme::TEXT_PRIMARY } else { base_col };
-                        ui.label(RichText::new(txt).size(theme::FONT_XS).color(col));
+                }
+                ui.add_space(4.0);
+                for m in &user.mods {
+                    let c = match m.kind {
+                        poe2_price_core::ModKind::Rune => Color32::from_rgb(138, 198, 224),
+                        poe2_price_core::ModKind::Implicit => theme::TEXT_SECONDARY,
+                        _ => theme::TEXT_PRIMARY,
                     };
-                    for m in &s.implicit_mods {
-                        render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                    }
-                    for m in &s.rune_mods {
-                        render_mod_line(ui, m, Color32::from_rgb(138, 198, 224));
-                    }
-                    for m in &s.fractured_mods {
-                        render_mod_line(ui, m, theme::GOLD);
-                    }
-                    for m in &s.explicit_mods {
-                        render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                    }
-                    if s.implicit_mods.is_empty()
-                        && s.rune_mods.is_empty()
-                        && s.fractured_mods.is_empty()
-                        && s.explicit_mods.is_empty()
-                    {
-                        for m in &s.mods {
-                            render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                        }
-                    }
+                    ui.label(RichText::new(m.text.replace('\n', " / ")).size(theme::FONT_XS).color(c));
+                }
+            });
+
+        // Right: Market listing.
+        egui::Frame::new()
+            .fill(theme::BG_DARK)
+            .stroke(Stroke::new(1.0_f32, theme::GOLD_DIM))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(8))
+            .show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MARKET LISTING")
+                            .size(9.5)
+                            .strong()
+                            .color(theme::GOLD),
+                    );
+                    theme::meta_pill(ui, listing.buyout_kind.label(), theme::STATUS_GOOD);
+                    let mp = (listing.similarity_score * 100.0).round() as u32;
+                    let mc = if mp >= 80 {
+                        theme::STATUS_GOOD
+                    } else if mp >= 55 {
+                        theme::GOLD
+                    } else {
+                        theme::STATUS_WARN
+                    };
+                    theme::meta_pill(ui, &format!("Match {}%", mp), mc);
                 });
-        });
+                ui.horizontal(|ui| {
+                    icons::draw_item_icon(ui, listing_tex, 32.0, mkt_col.gamma_multiply(0.5), &s.type_line);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(truncate_str(&mkt_title, 20)).strong().color(mkt_col));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} ({})",
+                                listing.price_amount,
+                                short_currency(&listing.currency),
+                                format_age(listing.indexed)
+                            ))
+                            .size(theme::FONT_XS)
+                            .color(theme::GOLD),
+                        );
+                        if let Some(ref diff) = listing.diff_summary {
+                            ui.label(
+                                RichText::new(format!("Diff: {}", diff))
+                                    .size(theme::FONT_XS)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+                });
+                let ilvl_delta = s.ilvl.unwrap_or(0) as i32 - user.ilvl.unwrap_or(0) as i32;
+                let delta_str = if ilvl_delta == 0 {
+                    String::new()
+                } else {
+                    format!(" ({:+})", ilvl_delta)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "iLvl {}{} · Q+{}% · {} sock",
+                        s.ilvl.unwrap_or(0),
+                        delta_str,
+                        s.quality.unwrap_or(0),
+                        s.sockets
+                    ))
+                    .size(theme::FONT_XS)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                if listing.socketable_value_ex >= 0.5 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Sockets: {} ({})",
+                            s.socketed_items.join(", "),
+                            format_price_short(listing.socketable_value_ex, divine_in_ex)
+                        ))
+                        .size(theme::FONT_XS)
+                        .color(Color32::from_rgb(138, 198, 224)),
+                    );
+                }
+                if let Some(dps) = s.dps {
+                    let u_dps = user.weapon_props.as_ref().and_then(|w| w.dps()).unwrap_or(0.0);
+                    let diff = dps - u_dps;
+                    let dc = if diff > 0.5 { theme::STATUS_GOOD } else if diff < -0.5 { theme::STATUS_BAD } else { theme::GOLD };
+                    ui.label(
+                        RichText::new(format!(
+                            "DPS {:.0} ({:+.0}) (p {:.0} / e {:.0})",
+                            dps,
+                            diff,
+                            s.pdps.unwrap_or(0.0),
+                            s.edps.unwrap_or(0.0)
+                        ))
+                        .size(theme::FONT_SM)
+                        .color(dc),
+                    );
+                }
+                let mut def_parts = Vec::new();
+                if let Some(v) = s.ar {
+                    let d = v - user.armour_props.as_ref().and_then(|a| a.armour).unwrap_or(0.0);
+                    def_parts.push(format!("AR {:.0} ({:+.0})", v, d));
+                }
+                if let Some(v) = s.ev {
+                    let d = v - user.armour_props.as_ref().and_then(|a| a.evasion).unwrap_or(0.0);
+                    def_parts.push(format!("EV {:.0} ({:+.0})", v, d));
+                }
+                if let Some(v) = s.es {
+                    let d = v - user.armour_props.as_ref().and_then(|a| a.energy_shield).unwrap_or(0.0);
+                    def_parts.push(format!("ES {:.0} ({:+.0})", v, d));
+                }
+                if !def_parts.is_empty() {
+                    ui.label(
+                        RichText::new(def_parts.join(" · "))
+                            .size(theme::FONT_SM)
+                            .color(theme::GOLD),
+                    );
+                }
+                ui.add_space(4.0);
+                let user_mod_lower: Vec<String> = user
+                    .mods
+                    .iter()
+                    .map(|m| m.text.to_ascii_lowercase())
+                    .collect();
+                let render_mod_line = |ui: &mut egui::Ui, txt: &str, base_col: Color32| {
+                    let low = txt.to_ascii_lowercase();
+                    let shared = user_mod_lower.iter().any(|u| {
+                        u.split_whitespace()
+                            .filter(|w| w.len() >= 5 && w.chars().all(|c| c.is_ascii_alphabetic()))
+                            .any(|w| low.contains(w))
+                    });
+                    let col = if shared { theme::TEXT_PRIMARY } else { base_col };
+                    ui.label(RichText::new(txt).size(theme::FONT_XS).color(col));
+                };
+                for m in &s.implicit_mods {
+                    render_mod_line(ui, m, theme::TEXT_SECONDARY);
+                }
+                for m in &s.rune_mods {
+                    render_mod_line(ui, m, Color32::from_rgb(138, 198, 224));
+                }
+                for m in &s.fractured_mods {
+                    render_mod_line(ui, m, theme::GOLD);
+                }
+                for m in &s.explicit_mods {
+                    render_mod_line(ui, m, theme::TEXT_SECONDARY);
+                }
+                if s.implicit_mods.is_empty()
+                    && s.rune_mods.is_empty()
+                    && s.fractured_mods.is_empty()
+                    && s.explicit_mods.is_empty()
+                {
+                    for m in &s.mods {
+                        render_mod_line(ui, m, theme::TEXT_SECONDARY);
+                    }
+                }
+            });
     });
 }
 

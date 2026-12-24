@@ -78,6 +78,7 @@ pub struct ListingSample {
     pub indexed: Option<DateTime<Utc>>,
     pub account: String,
     pub buyout_kind: BuyoutKind,
+    pub similarity_weight: f64,
 }
 
 /// Robust price estimation:
@@ -217,7 +218,8 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
             if scarce_high_value {
                 time_w = time_w.max(0.75);
             }
-            let w = (s.buyout_kind.weight() * time_w).max(0.05);
+            let sim_w = s.similarity_weight.clamp(0.15, 1.0);
+            let w = (s.buyout_kind.weight() * time_w * sim_w).max(0.05);
             (price, w)
         })
         .collect();
@@ -234,7 +236,34 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         &pairs[..]
     };
     let cluster_med = weighted_quantile(quick_cluster, 0.50);
-    let quick_sell_ex = (cluster_med * 0.925).min(list_price_ex).max(0.1);
+    let mut quick_sell_ex = (cluster_med * 0.925).min(list_price_ex).max(0.1);
+
+    // 5b. Stale-market ("dreamer") discount when median listing age >= 48h.
+    let mut ages_hours: Vec<f64> = filtered
+        .iter()
+        .filter_map(|s| {
+            s.indexed
+                .map(|ts| now.signed_duration_since(ts).num_minutes().max(0) as f64 / 60.0)
+        })
+        .collect();
+    if ages_hours.len() >= 2 && !scarce_high_value {
+        ages_hours.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_age_h = simple_median(&ages_hours);
+        if med_age_h >= 48.0 {
+            let disc = if med_age_h >= 120.0 {
+                0.78
+            } else if med_age_h >= 72.0 {
+                0.83
+            } else {
+                0.88
+            };
+            quick_sell_ex = (quick_sell_ex * disc).min(fair_low_ex).max(0.1);
+            notes.push(format!(
+                "Stale market (median {:.0}h old) — undercut to sell",
+                med_age_h
+            ));
+        }
+    }
 
     // 6. Confidence level & percentage (sample size + IQR spread + freshness).
     let spread = if list_price_ex > 0.0 {

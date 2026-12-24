@@ -19,12 +19,13 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextW,
     IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
 
 pub const OVERLAY_WIDTH: i32 = 720;
 pub const OVERLAY_HEIGHT: i32 = 620;
+pub const COMPARE_PANEL_WIDTH: i32 = 440;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
@@ -332,6 +333,45 @@ pub fn top_left_overlay_pos(work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32,
     (x, y)
 }
 
+pub fn clamp_overlay_pos(
+    cur: (i32, i32),
+    work: (i32, i32, i32, i32),
+    w: i32,
+    h: i32,
+) -> (i32, i32) {
+    let x = cur.0.clamp(work.0, (work.2 - w).max(work.0));
+    let y = cur.1.clamp(work.1, (work.3 - h).max(work.1));
+    (x, y)
+}
+
+pub fn resize_overlay_keep_pos(hwnd_val: isize, w: i32, h: i32) {
+    let Some((cur_l, cur_t, _, _)) = window_rect(hwnd_val) else {
+        return;
+    };
+    let work = monitor_work_area(POINT {
+        x: cur_l + 8,
+        y: cur_t + 8,
+    });
+    let (x, y) = clamp_overlay_pos(
+        (cur_l, cur_t),
+        (work.left, work.top, work.right, work.bottom),
+        w,
+        h,
+    );
+    // SAFETY: Valid HWND resized without stealing focus or altering Z-order.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd_from_isize(hwnd_val),
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
 pub fn show_overlay_top_left(hwnd_val: isize, w: i32, h: i32) {
     if hwnd_val == 0 {
         return;
@@ -464,7 +504,7 @@ pub fn write_clipboard_retry(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_point_outside_rect, top_left_overlay_pos};
+    use super::{clamp_overlay_pos, is_point_outside_rect, top_left_overlay_pos};
 
     #[test]
     fn point_outside_rect_edges() {
@@ -487,5 +527,12 @@ mod tests {
         );
         assert_eq!(top_left_overlay_pos((0, 0, 500, 630), 490, 620), (10, 10));
         assert_eq!(top_left_overlay_pos((0, 0, 400, 500), 490, 620), (0, 0));
+    }
+
+    #[test]
+    fn clamp_overlay_pos_keeps_on_screen() {
+        assert_eq!(clamp_overlay_pos((48, 64), (0, 0, 1920, 1040), 1160, 620), (48, 64));
+        assert_eq!(clamp_overlay_pos((1000, 64), (0, 0, 1920, 1040), 1160, 620), (760, 64));
+        assert_eq!(clamp_overlay_pos((-10, 700), (0, 0, 1920, 1040), 1160, 620), (0, 420));
     }
 }

@@ -83,6 +83,10 @@ fn default_rare() -> Rarity {
     Rarity::Rare
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BuyoutKind {
     #[default]
@@ -128,6 +132,10 @@ pub struct Listing {
     pub stat_values: Vec<(String, f64)>,
     #[serde(default)]
     pub buyout_kind: BuyoutKind,
+    #[serde(default = "default_one_f32")]
+    pub similarity_score: f32,
+    #[serde(default)]
+    pub diff_summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -722,5 +730,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         stat_ids,
         stat_values,
         buyout_kind,
+        similarity_score: 1.0,
+        diff_summary: None,
     })
 }

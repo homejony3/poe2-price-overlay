@@ -1,5 +1,8 @@
 use crate::categories::trade_category_for_item_class;
-use crate::classifier::{classify_item, slot_mod_weight, ItemRoute};
+use crate::classifier::{
+    classify_item, detect_item_archetype, has_exceptional_sockets, is_off_archetype_mod,
+    slot_mod_weight, ItemRoute,
+};
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::stats::{PseudoGroup, StatDb};
 use serde::{Deserialize, Serialize};
@@ -103,7 +106,7 @@ pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
     match item.rarity {
         Rarity::Normal => true,
         Rarity::Magic => {
-            if c.contains("jewel") {
+            if c.contains("jewel") || has_exceptional_sockets(item) {
                 return true;
             }
             let max_ilvl = max_useful_ilvl(&item.item_class);
@@ -125,42 +128,57 @@ pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
     }
 }
 
-fn is_exact_min_stat(label: &str, _stat_id: &str, value: f64) -> bool {
+/// Returns true for discrete step-jump stats where crossing into the next value
+/// (e.g. +1 -> +2 Melee Skills, 1 -> 2 Charm Slots) puts the item in a different price bracket.
+pub fn is_discrete_tier_stat(label: &str) -> bool {
     let l = label.to_ascii_lowercase();
-    if l.contains("charm slot")
-        || l.contains("use remaining")
-        || l.contains("uses remaining")
-        || l.contains("to level of ")
+    l.contains("to level of ")
+        || l.contains("charm slot")
         || l.contains("additional arrow")
         || l.contains("additional projectile")
+        || l.contains("use remaining")
+        || l.contains("uses remaining")
         || l.contains("sockets")
-    {
+}
+
+fn is_exact_min_stat(label: &str, _stat_id: &str, value: f64) -> bool {
+    if is_discrete_tier_stat(label) {
         return true;
     }
     value > 0.0 && value <= 5.0 && (value - value.round()).abs() < f64::EPSILON
 }
 
 fn is_redundant_local_weapon_mod(stat_text: &str) -> bool {
-    let l = stat_text.to_ascii_lowercase();
-    l.contains("(local)")
-        && (l.contains("increased physical damage")
-            || l.contains("increased attack speed")
-            || l.starts_with("adds # to # physical damage")
-            || l.starts_with("adds # to # fire damage")
-            || l.starts_with("adds # to # cold damage")
-            || l.starts_with("adds # to # lightning damage")
-            || l.starts_with("adds # to # chaos damage"))
+    let l = stat_text.trim().trim_start_matches('+').to_ascii_lowercase();
+    let stripped = l.trim_end_matches(" (local)").trim();
+    matches!(
+        stripped,
+        "#% increased physical damage"
+            | "#% increased attack speed"
+            | "adds # to # physical damage"
+            | "adds # to # fire damage"
+            | "adds # to # cold damage"
+            | "adds # to # lightning damage"
+            | "adds # to # chaos damage"
+    )
 }
 
 fn is_redundant_local_armour_mod(stat_text: &str) -> bool {
-    let l = stat_text.to_ascii_lowercase();
-    l.contains("(local)")
-        && (l.contains("to armour")
-            || l.contains("to evasion rating")
-            || l.contains("to maximum energy shield")
-            || l.contains("increased armour")
-            || l.contains("increased evasion")
-            || l.contains("increased energy shield"))
+    let l = stat_text.trim().trim_start_matches('+').to_ascii_lowercase();
+    let stripped = l.trim_end_matches(" (local)").trim();
+    matches!(
+        stripped,
+        "# to armour"
+            | "# to evasion rating"
+            | "# to maximum energy shield"
+            | "#% increased armour"
+            | "#% increased evasion rating"
+            | "#% increased energy shield"
+            | "#% increased armour and evasion"
+            | "#% increased armour and energy shield"
+            | "#% increased evasion and energy shield"
+            | "#% increased armour, evasion and energy shield"
+    )
 }
 
 fn has_standard_weapon_dps_filter(item: &ParsedItem) -> bool {
@@ -205,6 +223,36 @@ pub fn round_human_breakpoint(val: f64, pct: f64, tight: bool) -> f64 {
         ((scaled / 5.0).floor() * 5.0).max(5.0)
     } else {
         scaled.floor().max(if val > 0.0 { 1.0 } else { 0.0 })
+    }
+}
+
+/// PoE 2 Boots Movement Speed tier cliff brackets (`35%`, `30–34%`, `25–29%`, `20–24%`).
+pub fn movement_speed_bracket(val: f64) -> (f64, Option<f64>) {
+    if val >= 35.0 {
+        (35.0, None)
+    } else if val >= 30.0 {
+        (30.0, Some(34.0))
+    } else if val >= 25.0 {
+        (25.0, Some(29.0))
+    } else if val >= 20.0 {
+        (20.0, Some(24.0))
+    } else {
+        (round_human_breakpoint(val, 85.0, false), Some(19.0))
+    }
+}
+
+/// Rounds filter max values up to human buyer breakpoints (multiples of 5 or 10).
+pub fn round_up_breakpoint(val: f64, pct: f64) -> f64 {
+    let scaled = val * (pct / 100.0);
+    if scaled <= 0.0 {
+        return scaled.ceil();
+    }
+    if scaled >= 100.0 {
+        (scaled / 10.0).ceil() * 10.0
+    } else if scaled >= 20.0 {
+        (scaled / 5.0).ceil() * 5.0
+    } else {
+        scaled.ceil()
     }
 }
 
@@ -304,6 +352,9 @@ pub fn build_query(
 
     if let Some(tier) = item.map_tier {
         map_f.insert("map_tier".to_string(), json!({ "min": tier, "max": tier }));
+    }
+    if mode != SearchMode::Broad && has_exceptional_sockets(item) {
+        equip_f.insert("rune_sockets".to_string(), json!({ "min": item.sockets }));
     }
 
     let route = classify_item(item);
@@ -640,6 +691,9 @@ fn build_default_rows(
     let mut has_attr_pseudo = false;
 
     if use_pseudos {
+        let pseudo_max = |v: f64| -> Option<f64> {
+            (mode == SearchMode::Standard).then(|| round_up_breakpoint(v, 135.0))
+        };
         if let Some(id) = &stats.pseudo.total_ele_res {
             if let Some(&v) = pseudos.get(id) {
                 has_ele_res_pseudo = true;
@@ -648,7 +702,7 @@ fn build_default_rows(
                     label: "+#% total Elemental Resistance".to_string(),
                     value: v,
                     min: Some(round_human_breakpoint(v, pct, false)),
-                    max: None,
+                    max: pseudo_max(v),
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
@@ -663,7 +717,7 @@ fn build_default_rows(
                     label: "+#% total to Chaos Resistance".to_string(),
                     value: v,
                     min: Some(round_human_breakpoint(v, pct, false)),
-                    max: None,
+                    max: pseudo_max(v),
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
@@ -678,7 +732,7 @@ fn build_default_rows(
                     label: "+# total to Attributes".to_string(),
                     value: v,
                     min: Some(round_human_breakpoint(v, pct, false)),
-                    max: None,
+                    max: pseudo_max(v),
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
@@ -687,10 +741,17 @@ fn build_default_rows(
         }
     }
 
+    let archetype = detect_item_archetype(item);
+    let is_boots = item.item_class.to_ascii_lowercase().contains("boot");
+
     for m in &item.mods {
         if !matches!(
             m.kind,
-            ModKind::Explicit | ModKind::Implicit | ModKind::Fractured | ModKind::Desecrated
+            ModKind::Explicit
+                | ModKind::Implicit
+                | ModKind::Fractured
+                | ModKind::Desecrated
+                | ModKind::Crafted
         ) {
             continue;
         }
@@ -711,7 +772,8 @@ fn build_default_rows(
             }
         }
 
-        if let Some(sm) = stats.match_mod(m, &item.item_class) {
+        let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
+        if let Some(sm) = stats.match_mod_prefer_explicit(m, &item.item_class, prefer_explicit) {
             let val = primary_value(&sm.values);
             let junk = is_junk_stat(&m.text, val) || is_junk_stat(&sm.text, val);
             let is_charm_slot = m.text.to_ascii_lowercase().contains("charm slot");
@@ -728,12 +790,16 @@ fn build_default_rows(
                 && m.kind != ModKind::Implicit
                 && has_standard_armour_def_filter(item)
                 && is_redundant_local_armour_mod(&sm.text);
+            let off_archetype = is_off_archetype_mod(archetype, &m.text);
             let enabled = if crafting_base {
                 match mode {
                     SearchMode::Narrow => true,
                     SearchMode::Standard => match m.kind {
                         ModKind::Implicit => !junk && (has_range || is_charm_slot),
-                        ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated => {
+                        ModKind::Explicit
+                        | ModKind::Fractured
+                        | ModKind::Desecrated
+                        | ModKind::Crafted => {
                             if has_any_tier {
                                 m.tier.is_some_and(|t| t <= 2)
                             } else {
@@ -748,11 +814,19 @@ fn build_default_rows(
                 match mode {
                     SearchMode::Narrow => true,
                     SearchMode::Standard => {
-                        !junk && !fixed_implicit && !skip_local_weapon && !skip_local_armour
+                        !junk
+                            && !off_archetype
+                            && !fixed_implicit
+                            && !skip_local_weapon
+                            && !skip_local_armour
                     }
-                    SearchMode::Broad => !junk && m.kind != ModKind::Implicit,
+                    SearchMode::Broad => !junk && !off_archetype && m.kind != ModKind::Implicit,
                 }
             };
+            let discrete = is_discrete_tier_stat(&m.text) || is_discrete_tier_stat(&sm.text);
+            let is_boots_ms = is_boots
+                && m.text.to_ascii_lowercase().contains("movement speed")
+                && val > 0.0;
             let is_exact = is_exact_min_stat(&m.text, &sm.id, val);
             let is_t1 = m.tier == Some(1);
             let (eff_pct, tight) = if is_exact {
@@ -764,19 +838,41 @@ fn build_default_rows(
             } else {
                 (pct, false)
             };
-            let min = if sm.option.is_some() {
-                None
-            } else if !sm.values.is_empty() && val > 0.0 {
-                Some(round_human_breakpoint(val, eff_pct, tight))
+            let (min, max) = if sm.option.is_some() || sm.values.is_empty() || val <= 0.0 {
+                (None, None)
+            } else if is_boots_ms {
+                let (lo, hi) = movement_speed_bracket(val);
+                (Some(lo), if mode == SearchMode::Broad { None } else { hi })
+            } else if discrete {
+                (Some(val.floor()), Some(val.ceil()))
             } else {
-                None
+                let mut min_v = round_human_breakpoint(val, eff_pct, tight);
+                if !crafting_base && mode == SearchMode::Standard && m.ranges.len() == 1 {
+                    let lo = m.ranges[0].0;
+                    let lo_bp = round_human_breakpoint(lo, 100.0, false);
+                    if lo_bp > min_v && lo_bp <= val {
+                        min_v = lo_bp;
+                    }
+                }
+                let max_v = if mode == SearchMode::Broad || crafting_base || m.tier == Some(1) {
+                    None
+                } else if m.ranges.len() == 1 && m.ranges[0].1 > m.ranges[0].0 {
+                    Some(m.ranges[0].1.ceil())
+                } else if m.ranges.len() == 2 {
+                    Some(((m.ranges[0].1 + m.ranges[1].1) / 2.0).ceil())
+                } else if mode == SearchMode::Standard {
+                    Some(round_up_breakpoint(val, 125.0))
+                } else {
+                    Some(round_up_breakpoint(val, 115.0))
+                };
+                (Some(min_v), max_v)
             };
             rows.push(FilterRow {
                 stat_id: sm.id,
                 label: m.text.replace('\n', " / "),
                 value: val,
                 min,
-                max: None,
+                max,
                 option: sm.option,
                 enabled,
                 kind: m.kind.label().to_string(),

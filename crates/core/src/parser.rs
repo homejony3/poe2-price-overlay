@@ -133,8 +133,8 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
             continue;
         }
 
-        // Skip requirements section.
-        if sec[0].starts_with("Requirements:") {
+        // Skip requirements section (PoE1 "Requirements:" or PoE2 "Requires:").
+        if sec[0].starts_with("Requirements:") || sec[0].starts_with("Requires:") {
             parse_requirements(sec, &mut requirements);
             seen_ilvl_or_props = true;
             continue;
@@ -347,7 +347,7 @@ fn compute_open_affixes(rarity: Rarity, item_class: &str, mods: &[ItemMod]) -> (
         .filter(|m| {
             matches!(
                 m.kind,
-                ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+                ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Crafted
             )
         })
         .collect();
@@ -572,7 +572,21 @@ fn build_mod(
 
 fn parse_requirements(sec: &[String], req: &mut Requirements) {
     for line in sec {
-        if let Some(rest) = line.strip_prefix("Level:") {
+        if let Some(rest) = line.strip_prefix("Requires:") {
+            for part in rest.split(',') {
+                let p = part.trim();
+                let low = p.to_ascii_lowercase();
+                if low.starts_with("level") {
+                    req.level = parse_first_u32(p).or(req.level);
+                } else if low.ends_with("str") {
+                    req.str_req = parse_first_u32(p).or(req.str_req);
+                } else if low.ends_with("dex") {
+                    req.dex_req = parse_first_u32(p).or(req.dex_req);
+                } else if low.ends_with("int") {
+                    req.int_req = parse_first_u32(p).or(req.int_req);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Level:") {
             req.level = parse_first_u32(rest);
         } else if let Some(rest) = line.strip_prefix("Str:") {
             req.str_req = parse_first_u32(rest);
@@ -614,6 +628,9 @@ fn try_parse_property(
     armour: &mut ArmourProps,
     rarity: &Rarity,
 ) -> bool {
+    if line.starts_with("Requires:") {
+        return true;
+    }
     if let Some(cap) = RE_ILVL.captures(line) {
         *ilvl = cap.get(1).and_then(|m| m.as_str().parse().ok());
         return true;
@@ -661,6 +678,21 @@ fn try_parse_property(
     }
     if let Some(rest) = line.strip_prefix("Elemental Damage:") {
         weapon.ele_ranges.clear();
+        for cap in RE_RANGE_PAIR.captures_iter(rest) {
+            if let (Ok(lo), Ok(hi)) = (
+                cap.get(1).unwrap().as_str().parse::<f64>(),
+                cap.get(2).unwrap().as_str().parse::<f64>(),
+            ) {
+                weapon.ele_ranges.push((lo, hi));
+            }
+        }
+        return true;
+    }
+    if let Some(rest) = line
+        .strip_prefix("Fire Damage:")
+        .or_else(|| line.strip_prefix("Cold Damage:"))
+        .or_else(|| line.strip_prefix("Lightning Damage:"))
+    {
         for cap in RE_RANGE_PAIR.captures_iter(rest) {
             if let (Ok(lo), Ok(hi)) = (
                 cap.get(1).unwrap().as_str().parse::<f64>(),

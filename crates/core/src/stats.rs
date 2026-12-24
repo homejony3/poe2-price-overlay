@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.0 (contact: matic)";
+pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.1 (contact: matic)";
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 const ITEMS_URL: &str = "https://www.pathofexile.com/api/trade2/data/items";
 const STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
@@ -359,12 +359,31 @@ impl StatDb {
 
     /// Matches a parsed item modifier against the official stat database in O(1).
     pub fn match_mod(&self, m: &ItemMod, item_class: &str) -> Option<StatMatch> {
+        self.match_mod_prefer_explicit(m, item_class, m.kind == ModKind::Crafted)
+    }
+
+    /// Matches a modifier, optionally checking `explicit` before `crafted`/`fractured`/`desecrated`.
+    pub fn match_mod_prefer_explicit(
+        &self,
+        m: &ItemMod,
+        item_class: &str,
+        prefer_explicit: bool,
+    ) -> Option<StatMatch> {
         let prefer_local = is_local_preferred_class(item_class);
         let primary = m.kind.stat_type_prefix();
-        let mut categories = vec![primary];
-        if primary != "explicit" {
-            categories.push("explicit");
-        }
+        let mut categories = if prefer_explicit
+            && matches!(
+                m.kind,
+                ModKind::Crafted | ModKind::Fractured | ModKind::Desecrated
+            ) {
+            vec!["explicit", primary]
+        } else {
+            let mut c = vec![primary];
+            if primary != "explicit" {
+                c.push("explicit");
+            }
+            c
+        };
         if m.kind == ModKind::Unique {
             categories.push("implicit");
         }

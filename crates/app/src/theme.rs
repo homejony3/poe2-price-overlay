@@ -103,7 +103,10 @@ pub fn meta_pill(ui: &mut egui::Ui, text: &str, fg: Color32) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).size(FONT_XS).strong());
+            ui.add(
+                egui::Label::new(RichText::new(text).color(fg).size(FONT_XS).strong())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
 }
 

@@ -69,7 +69,7 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
             .filter(|m| {
                 matches!(
                     m.kind,
-                    ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+                    ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Crafted
                 )
             })
             .count();
@@ -85,6 +85,122 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
         }
     }
     ItemRoute::WearableRare
+}
+
+/// Standard uncorrupted maximum rune sockets for a PoE 2 item class.
+pub fn normal_max_sockets(item_class: &str) -> u32 {
+    let c = item_class.to_ascii_lowercase();
+    if c.contains("body armour")
+        || c.contains("bow")
+        || c.contains("crossbow")
+        || c.contains("staff")
+        || c.contains("stave")
+        || c.contains("quarterstaff")
+        || c.contains("two hand sword")
+        || c.contains("two hand axe")
+        || c.contains("two hand mace")
+    {
+        2
+    } else if c.contains("helmet")
+        || c.contains("glove")
+        || c.contains("boot")
+        || c.contains("shield")
+        || c.contains("buckler")
+        || c.contains("focus")
+        || c.contains("foci")
+        || c.contains("wand")
+        || c.contains("sceptre")
+        || c.contains("one hand sword")
+        || c.contains("one hand axe")
+        || c.contains("one hand mace")
+        || c.contains("spear")
+        || c.contains("dagger")
+        || c.contains("claw")
+        || c.contains("flail")
+        || c.contains("talisman")
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns true when an item has more rune sockets than its normal slot maximum ("Exceptional").
+pub fn has_exceptional_sockets(item: &ParsedItem) -> bool {
+    let m = normal_max_sockets(&item.item_class);
+    m > 0 && item.sockets > m
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemArchetype {
+    Attack,
+    Caster,
+    Generic,
+}
+
+/// Classifies an item's dominant build archetype to prune anti-synergy mods.
+pub fn detect_item_archetype(item: &ParsedItem) -> ItemArchetype {
+    let c = item.item_class.to_ascii_lowercase();
+    let caster_slot = c.contains("wand")
+        || c.contains("staff")
+        || c.contains("foci")
+        || c.contains("focus")
+        || c.contains("sceptre");
+    let martial_slot = c.contains("bow")
+        || c.contains("crossbow")
+        || c.contains("sword")
+        || c.contains("axe")
+        || c.contains("mace")
+        || c.contains("quarterstaff")
+        || c.contains("spear")
+        || c.contains("claw")
+        || c.contains("dagger")
+        || c.contains("flail")
+        || c.contains("quiver");
+    let pdps = item
+        .weapon_props
+        .as_ref()
+        .and_then(|w| w.pdps())
+        .unwrap_or(0.0);
+    let has_spell_mod = item.mods.iter().any(|m| {
+        let l = m.text.to_ascii_lowercase();
+        (l.contains("to level of ") && (l.contains("spell") || l.contains("minion")))
+            || l.contains("increased spell damage")
+            || l.contains("cast speed")
+    });
+    let has_attack_mod = item.mods.iter().any(|m| {
+        let l = m.text.to_ascii_lowercase();
+        l.contains("to level of ")
+            && (l.contains("attack") || l.contains("melee") || l.contains("projectile"))
+    });
+
+    if (caster_slot || has_spell_mod) && pdps < 80.0 && !has_attack_mod {
+        ItemArchetype::Caster
+    } else if (martial_slot || pdps >= 60.0 || has_attack_mod) && !has_spell_mod {
+        ItemArchetype::Attack
+    } else {
+        ItemArchetype::Generic
+    }
+}
+
+/// Returns true for modifiers that do not synergize with the item's detected archetype.
+pub fn is_off_archetype_mod(archetype: ItemArchetype, label: &str) -> bool {
+    let l = label.to_ascii_lowercase();
+    match archetype {
+        ItemArchetype::Caster => {
+            l.contains("damage to attacks")
+                || l.contains("accuracy rating")
+                || l.contains("physical attack damage leeched")
+                || l.contains("increased attack speed")
+        }
+        ItemArchetype::Attack => {
+            l.contains("spell damage")
+                || l.contains("cast speed")
+                || l.contains("for spells")
+                || l.contains("spell critical")
+        }
+        ItemArchetype::Generic => false,
+    }
 }
 
 /// Slot-aware meta mod importance weight (higher = more valuable to buyers in PoE2).
@@ -103,7 +219,7 @@ pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
         return 95.0;
     }
     if l.contains("spirit") {
-        return 88.0;
+        return 92.0;
     }
 
     // Slot-specific weighting.
@@ -159,7 +275,7 @@ pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
             return 84.0;
         }
         if l.contains("rarity of items found") {
-            return 82.0;
+            return 86.0;
         }
         if l.contains("adds ") {
             return 78.0;
@@ -174,6 +290,24 @@ pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
         if l.contains("stun threshold") {
             return 60.0;
         }
+    } else if slot.contains("glove") {
+        if l.contains("attack speed") {
+            return 88.0;
+        }
+        if l.contains("adds ")
+            || l.contains("rarity of items found")
+            || l.contains("maximum life")
+            || l.contains("total elemental resistance")
+            || l.contains("resistance")
+        {
+            return 84.0;
+        }
+        if l.contains("critical") {
+            return 82.0;
+        }
+        if l.contains("energy shield") {
+            return 80.0;
+        }
     } else if slot.contains("jewel") {
         if l.contains("critical") || l.contains("attack speed") || l.contains("cast speed") {
             return 86.0;
@@ -185,15 +319,15 @@ pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
             return 78.0;
         }
     } else {
-        // Helmets, Body Armours, Gloves, Shields, Foci, Quivers.
+        // Helmets, Body Armours, Shields, Foci, Quivers.
         if l.contains("total elemental resistance") || l.contains("resistance") {
+            return 86.0;
+        }
+        if l.contains("rarity of items found") {
             return 86.0;
         }
         if l.contains("maximum life") {
             return 82.0;
-        }
-        if l.contains("rarity of items found") {
-            return 78.0;
         }
         if l.contains("energy shield") || l.contains("evasion") || l.contains("armour") {
             return 76.0;
@@ -323,6 +457,10 @@ pub fn triage_item(item: &ParsedItem) -> TriageReport {
     score += (top_sum / 18.0).min(26.0);
 
     // Signature PoE2 spikes.
+    if has_exceptional_sockets(item) {
+        score += 28.0;
+        reasons.push("exceptional sockets");
+    }
     if item
         .mods
         .iter()

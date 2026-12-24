@@ -15,7 +15,11 @@ pub mod trade;
 pub mod velocity;
 
 pub use categories::trade_category_for_item_class;
-pub use classifier::{classify_item, slot_mod_weight, triage_item, ItemRoute, TriageBadge, TriageReport};
+pub use classifier::{
+    classify_item, detect_item_archetype, has_exceptional_sockets, is_off_archetype_mod,
+    normal_max_sockets, slot_mod_weight, triage_item, ItemArchetype, ItemRoute, TriageBadge,
+    TriageReport,
+};
 pub use estimate::{estimate, format_price, format_price_short, Confidence, ListingSample, PriceEstimate};
 pub use item::{AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps};
 pub use ml::{extract_slot_features, LocalMlModel, SlotGbdtModel, SlotGroup, FEATURE_DIM};
@@ -23,7 +27,7 @@ pub use ninja::NinjaPrices;
 pub use normalizer::{lookup_socketable, normalize_listing_price, normalize_user_item, NormalizedItemSummary, SocketableSpec, SOCKETABLE_TABLE};
 pub use observations::{ClassTrend, KnnPredictor, MarketModel, Observation, StatTrend, UniquePriceEntry};
 pub use parser::{parse_item_text, parse_item_text_with_bases, strip_markup, ParseError};
-pub use pricing::{compute_recommendation, extract_item_features, rarity_label, PriceEngine, PriceResult, PriceSource, PriceThresholds};
+pub use pricing::{compute_recommendation, extract_item_features, rarity_label, score_listing_similarity, PriceEngine, PriceResult, PriceSource, PriceThresholds};
 pub use query::{build_query, is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, SearchConfig, SearchMode};
 pub use ratelimit::{RateLimiter, RateRule};
 pub use stats::{app_data_dir, PseudoIds, StatDb, StatMatch, DEFAULT_USER_AGENT};

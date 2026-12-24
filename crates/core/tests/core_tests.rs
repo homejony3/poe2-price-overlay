@@ -231,26 +231,26 @@ fn estimator_dedup_anti_bait_and_time_decay() {
     let now = Utc::now();
     let samples = vec![
         // Price-fixer account with 3 bait listings
-        ListingSample { price_ex: Some(0.5), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout },
-        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout },
-        ListingSample { price_ex: Some(2.0), indexed: Some(now), account: "Fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout },
+        ListingSample { price_ex: Some(0.5), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(2.0), indexed: Some(now), account: "Fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
         // Another suspiciously low bait listing
-        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "bait2".into(), buyout_kind: BuyoutKind::DumpTab },
+        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "bait2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
         // 10 real recent listings around 10-14 ex
-        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(1)), account: "a1".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(2)), account: "a2".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(3)), account: "a3".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(4)), account: "a4".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(5)), account: "a5".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(6)), account: "a6".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(7)), account: "a7".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(8)), account: "a8".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(9)), account: "a9".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(10)), account: "a10".into(), buyout_kind: BuyoutKind::InstantBuyout },
+        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(1)), account: "a1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(2)), account: "a2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(3)), account: "a3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(4)), account: "a4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(5)), account: "a5".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(6)), account: "a6".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(7)), account: "a7".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(8)), account: "a8".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(9)), account: "a9".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(10)), account: "a10".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
         // Stale overpriced listing (>5 days old)
-        ListingSample { price_ex: Some(50.0), indexed: Some(now - Duration::days(6)), account: "old1".into(), buyout_kind: BuyoutKind::DumpTab },
+        ListingSample { price_ex: Some(50.0), indexed: Some(now - Duration::days(6)), account: "old1".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
         // Unpriced listing
-        ListingSample { price_ex: None, indexed: Some(now), account: "noprice".into(), buyout_kind: BuyoutKind::DumpTab },
+        ListingSample { price_ex: None, indexed: Some(now), account: "noprice".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
     ];
 
     let est = estimate(&samples, now);
@@ -274,7 +274,7 @@ fn estimator_edge_cases_and_format() {
     assert_eq!(empty.n_used, 0);
 
     let one = estimate(
-        &[ListingSample { price_ex: Some(5.0), indexed: Some(now), account: "solo".into(), buyout_kind: BuyoutKind::InstantBuyout }],
+        &[ListingSample { price_ex: Some(5.0), indexed: Some(now), account: "solo".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 }],
         now,
     );
     assert_eq!(one.confidence, Confidence::Low);
@@ -674,11 +674,11 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
 fn valuator_buyout_kind_weighting() {
     let now = Utc::now();
     let samples = vec![
-        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab1".into(), buyout_kind: BuyoutKind::DumpTab },
-        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab2".into(), buyout_kind: BuyoutKind::DumpTab },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo1".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo2".into(), buyout_kind: BuyoutKind::InstantBuyout },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo3".into(), buyout_kind: BuyoutKind::InstantBuyout },
+        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab1".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
     ];
     let est = estimate(&samples, now);
     // InstantBuyout weight (3.0) dominates DumpTab weight (0.8), so median is 20 ex.
@@ -734,6 +734,8 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
         stat_ids: Vec::new(),
         stat_values: Vec::new(),
         buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
     };
     normalize_listing_price(&mut listing, &ninja);
     assert_eq!(listing.socketable_value_ex, 15.0);
@@ -783,6 +785,8 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
         stat_ids: Vec::new(),
         stat_values: Vec::new(),
         buyout_kind: bk,
+        similarity_score: 1.0,
+        diff_summary: None,
     };
 
     let t0 = now - Duration::minutes(10);
@@ -801,7 +805,7 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
     assert_eq!(sales.len(), 1);
     assert_eq!(sales[0].listing_id, "sold1");
 
-    let mut est = estimate(&[ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "a".into(), buyout_kind: BuyoutKind::InstantBuyout }], now);
+    let mut est = estimate(&[ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "a".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 }], now);
     let prev_qs = est.quick_sell_ex;
     apply_velocity_adjustment(&mut est, &VelocitySignal { velocity_48h_pct: Some(-25.0), sample_count: 6, label: "▼ -25% (48h)".into() });
     assert!(est.quick_sell_ex < prev_qs);
@@ -847,4 +851,260 @@ fn ml_gbdt_trains_and_predicts_under_2ms() {
     assert!(lq25 <= lq50 && lq50 <= lq75);
     assert!(hq25 <= hq50 && hq50 <= hq75);
     assert!(hq50 > lq50 * 5.0, "expected high-DPS bow ({}) >> low-DPS ({})", hq50, lq50);
+}
+
+#[test]
+fn tier_bounds_pin_discrete_skills_and_skip_local_armour_and_requires() {
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"pseudo","entries":[
+                {"id":"pseudo.pseudo_total_elemental_resistance","text":"+#% total Elemental Resistance","type":"pseudo"}
+            ]},
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_2451402625","text":"#% increased Armour and Evasion","type":"explicit"},
+                {"id":"explicit.stat_3299347043","text":"# to maximum Life","type":"explicit"},
+                {"id":"explicit.stat_3372524247","text":"#% to Fire Resistance","type":"explicit"},
+                {"id":"explicit.stat_9187492","text":"# to Level of all Melee Skills","type":"explicit"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+    let raw = "Item Class: Gloves\nRarity: Rare\nBrimstone Nails\nCultist Gauntlets\n--------\nQuality: +20%\nArmour: 223\nEvasion Rating: 205\n--------\nRequires: Level 75, 52 Str, 52 Dex\n--------\nItem Level: 79\n--------\n{ Prefix Modifier \"Frigid\" (Tier: 6) — Damage, Cold }\nAdds 5(4-6) to 9(8-11) Cold damage to Attacks\n{ Prefix Modifier \"Stout\" (Tier: 2) — Life }\n+150(140-159) to maximum Life\n{ Prefix Modifier \"Reinforced\" (Tier: 3) — Defences }\n90(85-100)% increased Armour and Evasion\n{ Suffix Modifier \"of the Volcano\" (Tier: 2) — Resistance }\n+40(36-40)% to Fire Resistance\n{ Suffix Modifier \"of Bastion\" (Tier: 3) — Defences }\n+29(24-30)% of Armour also applies to Elemental Damage\n{ Suffix Modifier \"of the Pugilist\" (Tier: 2) — Attack }\n+1(1-1) to Level of all Melee Skills\n";
+    let item = parse_item_text(raw).expect("gloves parse");
+    assert_eq!(classify_item(&item), ItemRoute::WearableRare);
+    assert_eq!(item.requirements.level, Some(75));
+    assert_eq!(item.requirements.str_req, Some(52));
+    assert_eq!(item.requirements.dex_req, Some(52));
+    assert!(
+        !item.mods.iter().any(|m| m.text.contains("Requires:")),
+        "Requires line leaked into mods: {:?}",
+        item.mods
+    );
+
+    let cfg = SearchConfig::default();
+    let (_q, rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
+
+    let melee = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_9187492")
+        .expect("melee skills row");
+    assert_eq!(melee.min, Some(1.0));
+    assert_eq!(melee.max, Some(1.0));
+
+    let life = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_3299347043")
+        .expect("life row");
+    assert!(life.min.unwrap() >= 140.0, "life min {:?} below tier floor", life.min);
+    assert_eq!(life.max, Some(159.0));
+
+    let local_def = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_2451402625")
+        .expect("local armour/evasion row");
+    assert!(!local_def.enabled, "local armour/evasion should not double-filter with equipment_filters");
+
+    let ele_res = rows
+        .iter()
+        .find(|r| r.stat_id == "pseudo.pseudo_total_elemental_resistance")
+        .expect("ele res pseudo row");
+    assert!(ele_res.min.is_some());
+    assert!(ele_res.max.is_some());
+}
+
+#[test]
+fn essence_crafted_attack_skills_and_split_ele_weapon_dps() {
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_1509134228","text":"#% increased Physical Damage","type":"explicit"},
+                {"id":"explicit.stat_3336890334","text":"Adds # to # Lightning Damage","type":"explicit"},
+                {"id":"explicit.stat_1940865751","text":"Adds # to # Physical Damage","type":"explicit"},
+                {"id":"explicit.stat_210067635","text":"#% increased Attack Speed (Local)","type":"explicit"},
+                {"id":"explicit.stat_3035140377","text":"# to Level of all Attack Skills","type":"explicit"}
+            ]},
+            {"id":"fractured","entries":[
+                {"id":"fractured.stat_1509134228","text":"#% increased Physical Damage","type":"fractured"}
+            ]},
+            {"id":"crafted","entries":[
+                {"id":"crafted.stat_3035140377","text":"# to Level of all Attack Skills","type":"crafted"}
+            ]},
+            {"id":"implicit","entries":[
+                {"id":"implicit.stat_548198834","text":"#% increased Melee Strike Range with this weapon","type":"implicit"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+    let raw = "Item Class: Two Hand Swords\nRarity: Rare\nPhoenix Thirst\nGreatsword\n--------\nQuality: +20% (augmented)\nPhysical Damage: 316-682 (augmented)\nLightning Damage: 14-256 (lightning)\nCritical Hit Chance: 7.50%\nAttacks per Second: 1.25 (augmented)\n--------\nRequires: Level 73, 171 (augmented) Str, 62 (augmented) Dex\n--------\nSockets: S S \n--------\nItem Level: 79\n--------\n36% increased Physical Damage (rune)\n--------\n{ Implicit Modifier — Attack }\n25% increased Melee Strike Range with this weapon\n--------\n{ Fractured Prefix Modifier \"Bloodthirsty\" (Tier: 4) — Damage, Physical, Attack }\n110(110-134)% increased Physical Damage\n{ Prefix Modifier \"Electrocuting\" (Tier: 2) — Damage, Elemental, Lightning, Attack }\nAdds 14(1-15) to 256(219-275) Lightning Damage\n{ Prefix Modifier \"Annealed\" (Tier: 4) — Damage, Physical, Attack }\nAdds 26(17-27) to 41(30-45) Physical Damage\n{ Suffix Modifier \"of Infamy\" (Tier: 2) — Attack, Speed }\n25(23-25)% increased Attack Speed\n{ Crafted Suffix Modifier \"of the Essence\" (Tier: 1) — Attack }\n+3 to Level of all Attack Skills\n--------\nFractured Item\n";
+    let item = parse_item_text(raw).expect("sword parse");
+    assert_eq!(item.requirements.level, Some(73));
+    assert_eq!(item.requirements.str_req, Some(171));
+    assert_eq!(item.requirements.dex_req, Some(62));
+    assert_eq!(item.open_prefixes, 0);
+    assert_eq!(item.open_suffixes, 1);
+    assert_eq!(classify_item(&item), ItemRoute::WearableRare);
+
+    let wp = item.weapon_props.as_ref().expect("weapon props");
+    let pdps = wp.pdps().expect("pdps");
+    let edps = wp.edps().expect("edps");
+    assert!((pdps - 623.75).abs() < 0.05, "pdps was {}", pdps);
+    assert!((edps - 168.75).abs() < 0.05, "edps was {}", edps);
+
+    let cfg = SearchConfig::default();
+    let (_q, rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
+
+    let atk = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_3035140377")
+        .expect("attack skills row mapped to explicit");
+    assert!(atk.enabled, "expected +3 Attack Skills to be enabled");
+    assert_eq!(atk.min, Some(3.0));
+    assert_eq!(atk.max, Some(3.0));
+
+    let phys = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_1509134228")
+        .expect("fractured phys % mapped to explicit");
+    assert!(!phys.enabled, "local phys % should be skipped when pdps filter is set");
+}
+
+#[test]
+fn boots_ms_cliff_and_exceptional_sockets_and_archetype_pruning() {
+    use poe2_price_core::{
+        detect_item_archetype, has_exceptional_sockets, ItemArchetype,
+    };
+
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_ms","text":"#% increased Movement Speed","type":"explicit"},
+                {"id":"explicit.stat_life","text":"# to maximum Life","type":"explicit"},
+                {"id":"explicit.stat_spell","text":"#% increased Spell Damage","type":"explicit"},
+                {"id":"explicit.stat_atk_cold","text":"Adds # to # Cold Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_cast","text":"#% increased Cast Speed","type":"explicit"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+
+    let boots35 = parse_item_text(
+        "Item Class: Boots\nRarity: Rare\nWind Stride\nLaced Boots\n--------\nSockets: S S \n--------\nItem Level: 80\n--------\n35% increased Movement Speed\n+90 to maximum Life\n",
+    )
+    .unwrap();
+    assert!(has_exceptional_sockets(&boots35));
+    let t = triage_item(&boots35);
+    assert!(t.reason.contains("exceptional sockets"), "reason: {}", t.reason);
+    let (q35, rows35) = build_query(&boots35, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    assert_eq!(q35["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
+    let ms35 = rows35.iter().find(|r| r.stat_id == "explicit.stat_ms").unwrap();
+    assert_eq!(ms35.min, Some(35.0));
+    assert_eq!(ms35.max, None);
+
+    let boots30 = parse_item_text(
+        "Item Class: Boots\nRarity: Rare\nPace Step\nLaced Boots\n--------\nSockets: S \n--------\nItem Level: 75\n--------\n30% increased Movement Speed\n+70 to maximum Life\n",
+    )
+    .unwrap();
+    assert!(!has_exceptional_sockets(&boots30));
+    let (_, rows30) = build_query(&boots30, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let ms30 = rows30.iter().find(|r| r.stat_id == "explicit.stat_ms").unwrap();
+    assert_eq!(ms30.min, Some(30.0));
+    assert_eq!(ms30.max, Some(34.0));
+
+    let wand = parse_item_text(
+        "Item Class: Wands\nRarity: Rare\nStorm Wand\nAttuned Wand\n--------\nItem Level: 78\n--------\n+75% increased Spell Damage\n+20% increased Cast Speed\nAdds 5 to 9 Cold Damage to Attacks\n",
+    )
+    .unwrap();
+    assert_eq!(detect_item_archetype(&wand), ItemArchetype::Caster);
+    let (_, w_rows) = build_query(&wand, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let atk_cold = w_rows.iter().find(|r| r.stat_id == "explicit.stat_atk_cold").unwrap();
+    assert!(!atk_cold.enabled, "flat attack damage should be pruned on a Caster wand");
+}
+
+#[test]
+fn post_fetch_similarity_and_stale_market_discount() {
+    use poe2_price_core::{score_listing_similarity, ItemSummary, Listing};
+    let user = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nIron Band\nIron Ring\n--------\nItem Level: 75\n--------\n+60 to maximum Life\n+30% to Fire Resistance\n",
+    )
+    .unwrap();
+    let inflated = Listing {
+        listing_id: "L1".into(),
+        price_amount: 100.0,
+        currency: "exalted".into(),
+        price_ex: Some(100.0),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(100.0),
+        indexed: Some(Utc::now()),
+        account: "seller1".into(),
+        item_summary: ItemSummary {
+            name: "God Ring".into(),
+            type_line: "Iron Ring".into(),
+            ilvl: Some(82),
+            mods: vec![
+                "+65 to maximum Life".into(),
+                "+15% increased Attack Speed".into(),
+                "+25% increased Rarity of Items found".into(),
+                "+45% to Fire Resistance".into(),
+                "+40% to Cold Resistance".into(),
+            ],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: None,
+            pdps: None,
+            edps: None,
+            ar: None,
+            ev: None,
+            es: None,
+            icon: None,
+            quality: None,
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            explicit_mods: vec![
+                "+65 to maximum Life".into(),
+                "+15% increased Attack Speed".into(),
+                "+25% increased Rarity of Items found".into(),
+                "+45% to Fire Resistance".into(),
+                "+40% to Cold Resistance".into(),
+            ],
+        },
+        stat_ids: vec![],
+        stat_values: vec![],
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+    let (sim, diff) = score_listing_similarity(&user, &inflated);
+    assert!(sim < 0.55, "expected low similarity for inflated ring, got {}", sim);
+    assert!(diff.is_some());
+
+    // Similarity weighting pulls estimate toward exact comps over inflated comps.
+    let now = Utc::now();
+    let est_sim = estimate(
+        &[
+            ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "e1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "e2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "e3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(100.0), indexed: Some(now), account: "hi1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: sim },
+            ListingSample { price_ex: Some(100.0), indexed: Some(now), account: "hi2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: sim },
+        ],
+        now,
+    );
+    assert!(est_sim.list_price_ex <= 15.0, "expected exact comps to dominate, got {}", est_sim.list_price_ex);
+
+    // Stale market (>= 120h median age) applies unsold-inventory Quick-Sell discount.
+    let old_ts = now - Duration::days(6);
+    let est_stale = estimate(
+        &[
+            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ],
+        now,
+    );
+    assert!(est_stale.quick_sell_ex < 17.0, "expected stale discount on quick_sell, got {}", est_stale.quick_sell_ex);
+    assert!(est_stale.notes.iter().any(|n| n.contains("Stale market")));
 }

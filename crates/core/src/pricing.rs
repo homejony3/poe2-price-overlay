@@ -1,12 +1,13 @@
 use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, TriageBadge, TriageReport};
 use crate::estimate::{estimate, format_price, Confidence, ListingSample, PriceEstimate};
-use crate::item::{ParsedItem, Rarity};
+use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::ml::{extract_slot_features, LocalMlModel};
 use crate::ninja::NinjaPrices;
 use crate::normalizer::{normalize_listing_price, normalize_user_item};
 use crate::observations::{KnnPredictor, Observation};
 use crate::query::{
-    build_query, round_human_breakpoint, FilterRow, SearchConfig, SearchMode,
+    build_query, is_discrete_tier_stat, max_useful_ilvl, round_human_breakpoint, FilterRow,
+    SearchConfig, SearchMode,
 };
 use crate::stats::StatDb;
 use crate::trade::{Listing, TradeClient};
@@ -401,13 +402,45 @@ impl PriceEngine {
             }
         }
 
-        // Iterative relaxation loop (max 2 steps + high-value status expansion, respecting rate limiter).
+        // Iterative relaxation loop (Step 0 uncap continuous maxes, then relax min/drop/status).
         if mode == SearchMode::Standard
             && overrides.is_none()
             && item.rarity.is_gear()
             && best.error.is_none()
             && best.estimate.n_used < 5
         {
+            // Step 0: Clear upper caps on non-discrete stats while keeping discrete tiers pinned.
+            if self.trade.current_rate_limit_wait().is_none() {
+                let uncapped: Vec<FilterRow> = best
+                    .filters
+                    .iter()
+                    .map(|f| {
+                        let mut c = f.clone();
+                        if c.enabled && !crate::query::is_discrete_tier_stat(&c.label) {
+                            c.max = None;
+                        }
+                        c
+                    })
+                    .collect();
+                if uncapped != best.filters {
+                    let mut r0 = self
+                        .check_trade(
+                            item.clone(),
+                            SearchMode::Standard,
+                            Some(uncapped),
+                            &ninja_snap,
+                            &cfg,
+                        )
+                        .await;
+                    if r0.error.is_none() && r0.estimate.n_used > best.estimate.n_used {
+                        r0.estimate
+                            .notes
+                            .insert(0, "Widened upper roll caps for more comps".to_string());
+                        best = r0;
+                    }
+                }
+            }
+
             // Step 1: CraftingBase implicits-only OR widen roll mins by -12% snapped to breakpoints.
             if self.trade.current_rate_limit_wait().is_none() {
                 if triage.route == ItemRoute::CraftingBase
@@ -453,6 +486,7 @@ impl PriceEngine {
                                     let exact = low.contains("charm slot")
                                         || low.contains("empty ")
                                         || low.contains("to level of ")
+                                        || low.contains("movement speed")
                                         || min_v <= 5.0;
                                     if !exact && min_v > 0.0 {
                                         c.min = Some(round_human_breakpoint(min_v, 88.0, false));
@@ -568,7 +602,141 @@ impl PriceEngine {
             }
         }
 
+        // Fractured-base floor valuation: protect high-tier fractured mods on weak rares.
+        if mode == SearchMode::Standard
+            && overrides.is_none()
+            && item.is_fractured
+            && !item.corrupted
+            && triage.route == ItemRoute::WearableRare
+            && best.error.is_none()
+            && self.trade.current_rate_limit_wait().is_none()
+        {
+            if let Some(frac_floor) = self.check_fractured_base_floor(&item, &ninja_snap, &cfg).await {
+                if frac_floor.list_price_ex > best.estimate.list_price_ex * 1.15 {
+                    let old_p = format_price(best.estimate.list_price_ex, ninja_snap.divine_in_ex);
+                    let new_p = format_price(frac_floor.list_price_ex, ninja_snap.divine_in_ex);
+                    best.estimate.quick_sell_ex = frac_floor.quick_sell_ex;
+                    best.estimate.fair_low_ex = frac_floor.fair_low_ex;
+                    best.estimate.list_price_ex = frac_floor.list_price_ex;
+                    best.estimate.high_ex = frac_floor.high_ex;
+                    best.estimate.notes.insert(
+                        0,
+                        format!(
+                            "Fractured base value ({}) exceeds wearable comps ({})",
+                            new_p, old_p
+                        ),
+                    );
+                    best.recommendation = compute_recommendation(
+                        &best.estimate,
+                        mode,
+                        &self.thresholds,
+                        ninja_snap.divine_in_ex,
+                    );
+                } else if frac_floor.list_price_ex >= 20.0 {
+                    best.estimate.notes.push(format!(
+                        "Fractured base floor: ~{}",
+                        format_price(frac_floor.list_price_ex, ninja_snap.divine_in_ex)
+                    ));
+                }
+            }
+        }
+
         best
+    }
+
+    async fn check_fractured_base_floor(
+        &self,
+        item: &ParsedItem,
+        ninja_snap: &NinjaPrices,
+        cfg: &SearchConfig,
+    ) -> Option<PriceEstimate> {
+        let best_frac = item
+            .mods
+            .iter()
+            .filter(|m| {
+                m.kind == ModKind::Fractured
+                    && (m.tier.is_some_and(|t| t <= 2)
+                        || is_discrete_tier_stat(&m.text)
+                        || slot_mod_weight(&item.item_class, &m.text, "") >= 85.0)
+            })
+            .max_by(|a, b| {
+                let wa = slot_mod_weight(&item.item_class, &a.text, "");
+                let wb = slot_mod_weight(&item.item_class, &b.text, "");
+                wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
+            })?;
+
+        let (frac_id, min_val) = {
+            let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
+            let sm = db.match_mod_prefer_explicit(best_frac, &item.item_class, false)?;
+            let v = sm.values.first().copied().unwrap_or(0.0);
+            let mv = (v > 0.0).then(|| {
+                if is_discrete_tier_stat(&best_frac.text) {
+                    v.floor()
+                } else {
+                    round_human_breakpoint(v, 92.0, true)
+                }
+            });
+            (sm.id, mv)
+        };
+        if !frac_id.starts_with("fractured.") {
+            return None;
+        }
+        let max_ilvl = max_useful_ilvl(&item.item_class);
+        let mut type_f = serde_json::Map::new();
+        if let Some(ilvl) = item.ilvl {
+            if max_ilvl > 1 && ilvl >= max_ilvl.saturating_sub(15) {
+                type_f.insert("ilvl".to_string(), json!({ "min": ilvl.min(max_ilvl) }));
+            }
+        }
+        let mut val_obj = serde_json::Map::new();
+        if let Some(mv) = min_val {
+            val_obj.insert("min".to_string(), json!(mv));
+        }
+        let status = if cfg.listing_status.trim().is_empty() {
+            "securable"
+        } else {
+            cfg.listing_status.trim()
+        };
+        let q = json!({
+            "query": {
+                "status": { "option": status },
+                "type": item.base_type,
+                "filters": {
+                    "type_filters": { "filters": type_f },
+                    "misc_filters": { "filters": {
+                        "corrupted": { "option": "false" },
+                        "fractured_item": { "option": "true" }
+                    }},
+                    "trade_filters": { "filters": { "collapse": { "option": "true" } } }
+                },
+                "stats": [{
+                    "type": "and",
+                    "filters": [{ "id": frac_id, "value": Value::Object(val_obj), "disabled": false }]
+                }]
+            },
+            "sort": { "price": "asc" }
+        });
+        let (_search, mut listings) = self
+            .trade
+            .search_and_fetch(&self.league, &q, 6, ninja_snap)
+            .await
+            .ok()?;
+        let now = Utc::now();
+        for l in &mut listings {
+            normalize_listing_price(l, ninja_snap);
+        }
+        let samples: Vec<ListingSample> = listings
+            .iter()
+            .map(|l| ListingSample {
+                price_ex: l.adjusted_price_ex.or(l.price_ex),
+                indexed: l.indexed,
+                account: l.account.clone(),
+                buyout_kind: l.buyout_kind,
+                similarity_weight: 1.0,
+            })
+            .collect();
+        let est = estimate(&samples, now);
+        (est.n_used >= 2).then_some(est)
     }
 
     async fn check_trade(
@@ -629,6 +797,9 @@ impl PriceEngine {
                 let now = Utc::now();
                 for l in &mut listings {
                     normalize_listing_price(l, ninja_snap);
+                    let (sim, diff) = score_listing_similarity(&item, l);
+                    l.similarity_score = sim as f32;
+                    l.diff_summary = diff;
                 }
 
                 let samples: Vec<ListingSample> = listings
@@ -638,6 +809,7 @@ impl PriceEngine {
                         indexed: l.indexed,
                         account: l.account.clone(),
                         buyout_kind: l.buyout_kind,
+                        similarity_weight: l.similarity_score as f64,
                     })
                     .collect();
 
@@ -1068,6 +1240,181 @@ pub fn compute_recommendation(
 }
 
 /// Checks whether a parsed item is a rare/unique/etc. worth keeping note of its rarity label.
+fn extract_first_num_str(s: &str) -> Option<f64> {
+    let mut started = false;
+    let mut buf = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || (started && ch == '.') {
+            started = true;
+            buf.push(ch);
+        } else if started {
+            break;
+        }
+    }
+    buf.parse::<f64>().ok()
+}
+
+fn summarize_chase_stats(lines: &[String]) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+    // (skill_lvl, ms, spirit, rarity, speed, crit, chaos_res, ele_res, life, extra_proj)
+    let mut skill_lvl: f64 = 0.0;
+    let mut ms: f64 = 0.0;
+    let mut spirit = 0.0;
+    let mut rarity = 0.0;
+    let mut speed = 0.0;
+    let mut crit = 0.0;
+    let mut chaos_res = 0.0;
+    let mut ele_res = 0.0;
+    let mut life = 0.0;
+    let mut proj = 0.0;
+
+    for raw in lines {
+        for line in raw.lines() {
+            let l = line.trim().to_ascii_lowercase();
+            let Some(v) = extract_first_num_str(&l) else {
+                continue;
+            };
+            if l.contains("to level of ") {
+                skill_lvl = skill_lvl.max(v);
+            } else if l.contains("movement speed") {
+                ms = ms.max(v);
+            } else if l.contains("to spirit") {
+                spirit += v;
+            } else if l.contains("rarity of items found") {
+                rarity += v;
+            } else if l.contains("increased attack speed") || l.contains("increased cast speed") {
+                speed += v;
+            } else if l.contains("critical") && (l.contains("chance") || l.contains("bonus") || l.contains("multiplier")) {
+                crit += v;
+            } else if l.contains("to all resistances") {
+                ele_res += v * 3.0;
+                chaos_res += v;
+            } else if l.contains("to all elemental resistances") {
+                ele_res += v * 3.0;
+            } else if l.contains("to fire and cold") || l.contains("to fire and lightning") || l.contains("to cold and lightning") {
+                ele_res += v * 2.0;
+            } else if l.contains("to fire and chaos") || l.contains("to cold and chaos") || l.contains("to lightning and chaos") {
+                ele_res += v;
+                chaos_res += v;
+            } else if l.contains("to fire resistance") || l.contains("to cold resistance") || l.contains("to lightning resistance") {
+                ele_res += v;
+            } else if l.contains("to chaos resistance") {
+                chaos_res += v;
+            } else if l.contains("to maximum life") && !l.contains('%') {
+                life += v;
+            } else if l.contains("additional arrow") || l.contains("additional projectile") {
+                proj += v;
+            }
+        }
+    }
+    (skill_lvl, ms, spirit, rarity, speed, crit, chaos_res, ele_res, life, proj)
+}
+
+/// Post-fetch comparable similarity scorer (0 extra API calls).
+/// Down-weights listings that carry extra chase mods or far stronger DPS/Def/Res rolls.
+pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, Option<String>) {
+    let user_lines: Vec<String> = user.mods.iter().map(|m| m.text.clone()).collect();
+    let s = &listing.item_summary;
+    let mkt_lines: Vec<String> = if s.explicit_mods.is_empty()
+        && s.implicit_mods.is_empty()
+        && s.fractured_mods.is_empty()
+    {
+        s.mods.clone()
+    } else {
+        s.implicit_mods
+            .iter()
+            .chain(s.fractured_mods.iter())
+            .chain(s.explicit_mods.iter())
+            .cloned()
+            .collect()
+    };
+
+    let (u_sk, u_ms, u_sp, u_iir, u_spd, u_cr, u_ch, u_el, u_li, u_pr) =
+        summarize_chase_stats(&user_lines);
+    let (m_sk, m_ms, m_sp, m_iir, m_spd, m_cr, m_ch, m_el, m_li, m_pr) =
+        summarize_chase_stats(&mkt_lines);
+
+    let mut penalty = 0.0_f64;
+    let mut tags: Vec<String> = Vec::new();
+    let is_boots = user.item_class.to_ascii_lowercase().contains("boot");
+
+    if m_sk > u_sk + 0.5 {
+        penalty += 0.30;
+        tags.push(format!("+{} Skills", (m_sk - u_sk).round() as i32));
+    }
+    if is_boots && m_ms >= u_ms + 5.0 {
+        penalty += 0.35;
+        tags.push(format!("+{}% MS", (m_ms - u_ms).round() as i32));
+    }
+    if m_sp >= u_sp + 20.0 {
+        penalty += 0.25;
+        tags.push(format!("+{} Spirit", (m_sp - u_sp).round() as i32));
+    }
+    if m_iir >= u_iir + 15.0 {
+        penalty += 0.20;
+        tags.push(format!("+{}% Rarity", (m_iir - u_iir).round() as i32));
+    }
+    if m_pr > u_pr + 0.5 {
+        penalty += 0.35;
+        tags.push("+Proj".to_string());
+    }
+    if m_spd >= u_spd + 10.0 {
+        penalty += 0.20;
+        tags.push("+Speed".to_string());
+    }
+    if m_cr >= u_cr + 15.0 {
+        penalty += 0.18;
+        tags.push("+Crit".to_string());
+    }
+    if m_ch >= u_ch + 20.0 {
+        penalty += 0.15;
+        tags.push(format!("+{}% Chaos", (m_ch - u_ch).round() as i32));
+    }
+
+    if let (Some(u_dps), Some(m_dps)) = (
+        user.weapon_props.as_ref().and_then(|w| w.dps()),
+        s.dps,
+    ) {
+        if u_dps >= 40.0 {
+            let ratio = (m_dps - u_dps) / u_dps;
+            if ratio > 0.25 {
+                penalty += (ratio * 0.6).min(0.45);
+                tags.push(format!("+{:.0} DPS", m_dps - u_dps));
+            } else if ratio < -0.25 {
+                penalty += (ratio.abs() * 0.5).min(0.35);
+                tags.push(format!("{:.0} DPS", m_dps - u_dps));
+            }
+        }
+    }
+
+    if let Some(ref ap) = user.armour_props {
+        let u_es = ap.energy_shield.unwrap_or(0.0);
+        let m_es = s.es.unwrap_or(0.0);
+        let u_ar_ev = ap.armour.unwrap_or(0.0) + ap.evasion.unwrap_or(0.0);
+        let m_ar_ev = s.ar.unwrap_or(0.0) + s.ev.unwrap_or(0.0);
+        if (u_es >= 60.0 && m_es > u_es * 1.45) || (u_ar_ev >= 120.0 && m_ar_ev > u_ar_ev * 1.45) {
+            penalty += 0.20;
+            tags.push("+Def".to_string());
+        }
+    }
+
+    if m_el >= u_el + 40.0 {
+        penalty += 0.18;
+        tags.push(format!("+{}% Res", (m_el - u_el).round() as i32));
+    }
+    if m_li >= u_li + 50.0 {
+        penalty += 0.15;
+        tags.push(format!("+{} Life", (m_li - u_li).round() as i32));
+    }
+    if s.sockets > user.sockets {
+        penalty += 0.20;
+        tags.push(format!("+{} sock", s.sockets - user.sockets));
+    }
+
+    let sim = (1.0 - penalty).clamp(0.15, 1.0);
+    let summary = (!tags.is_empty()).then(|| tags.into_iter().take(2).collect::<Vec<_>>().join(", "));
+    (sim, summary)
+}
+
 pub fn rarity_label(r: Rarity) -> &'static str {
     match r {
         Rarity::Normal => "Normal",
