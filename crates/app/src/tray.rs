@@ -158,7 +158,8 @@ unsafe extern "system" fn tray_wnd_proc(
                         win::hide_overlay(oh, None);
                     } else if win::ms_since_auto_hidden() >= 400 {
                         let _ = tc.tx.send(AppEvent::FocusTab(None));
-                        win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+                        let (w, h) = win::overlay_size_logical();
+                        win::show_overlay_centered(oh, w, h);
                         tc.egui_ctx.request_repaint();
                     }
                 }
@@ -215,12 +216,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     match cmd {
         CMD_OPEN => {
             let _ = tc.tx.send(AppEvent::FocusTab(None));
-            win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+            let (w, h) = win::overlay_size_logical();
+            win::show_overlay_centered(oh, w, h);
             tc.egui_ctx.request_repaint();
         }
         CMD_SETTINGS => {
             let _ = tc.tx.send(AppEvent::FocusTab(Some(Tab::Settings)));
-            win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+            let (w, h) = win::overlay_size_logical();
+            win::show_overlay_centered(oh, w, h);
             tc.egui_ctx.request_repaint();
         }
         CMD_TOGGLE_CAPTURE => {

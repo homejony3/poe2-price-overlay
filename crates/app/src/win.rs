@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -10,6 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LMENU, VK_MBUTTON, VK_MENU,
@@ -18,14 +19,73 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
+    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
 
-pub const OVERLAY_WIDTH: i32 = 720;
-pub const OVERLAY_HEIGHT: i32 = 620;
+pub const OVERLAY_WIDTH: i32 = 780;
+pub const OVERLAY_HEIGHT: i32 = 660;
 pub const COMPARE_PANEL_WIDTH: i32 = 480;
+
+static OVERLAY_LOGICAL_W: AtomicI32 = AtomicI32::new(OVERLAY_WIDTH);
+static OVERLAY_LOGICAL_H: AtomicI32 = AtomicI32::new(OVERLAY_HEIGHT);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+pub fn set_overlay_size_logical(w: i32, h: i32) {
+    OVERLAY_LOGICAL_W.store(w.clamp(480, 2000), Ordering::Relaxed);
+    OVERLAY_LOGICAL_H.store(h.clamp(380, 1400), Ordering::Relaxed);
+}
+
+pub fn overlay_size_logical() -> (i32, i32) {
+    (
+        OVERLAY_LOGICAL_W.load(Ordering::Relaxed),
+        OVERLAY_LOGICAL_H.load(Ordering::Relaxed),
+    )
+}
+
+pub fn window_dpi_scale(hwnd_val: isize) -> f32 {
+    if hwnd_val == 0 {
+        return 1.0;
+    }
+    // SAFETY: Standard Win32 DPI query on a valid HWND.
+    let dpi = unsafe { GetDpiForWindow(hwnd_from_isize(hwnd_val)) };
+    if dpi >= 72 {
+        dpi as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+pub fn scale_logical_to_physical(
+    logical_w: i32,
+    logical_h: i32,
+    dpi_scale: f32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let max_w = (work.2 - work.0 - 16).max(320);
+    let max_h = (work.3 - work.1 - 16).max(280);
+    let pw = ((logical_w as f32 * s).round() as i32).clamp(320, max_w);
+    let ph = ((logical_h as f32 * s).round() as i32).clamp(280, max_h);
+    (pw, ph)
+}
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
@@ -372,14 +432,16 @@ pub fn resize_overlay_keep_pos(hwnd_val: isize, w: i32, h: i32) {
     }
 }
 
-pub fn show_overlay_top_left(hwnd_val: isize, w: i32, h: i32) {
+pub fn show_overlay_top_left(hwnd_val: isize, logical_w: i32, logical_h: i32) {
     if hwnd_val == 0 {
         return;
     }
     let hwnd = hwnd_from_isize(hwnd_val);
     let (cx, cy) = cursor_pos();
     let work = monitor_work_area(POINT { x: cx, y: cy });
-    let (x, y) = top_left_overlay_pos((work.left, work.top, work.right, work.bottom), w, h);
+    let wt = (work.left, work.top, work.right, work.bottom);
+    let (w, h) = scale_logical_to_physical(logical_w, logical_h, window_dpi_scale(hwnd_val), wt);
+    let (x, y) = top_left_overlay_pos(wt, w, h);
 
     mark_shown();
     // SAFETY: Valid HWND handles passed to Win32 window state APIs without stealing game focus.
@@ -397,13 +459,15 @@ pub fn show_overlay_top_left(hwnd_val: isize, w: i32, h: i32) {
     }
 }
 
-pub fn show_overlay_centered(hwnd_val: isize, w: i32, h: i32) {
+pub fn show_overlay_centered(hwnd_val: isize, logical_w: i32, logical_h: i32) {
     if hwnd_val == 0 {
         return;
     }
     let hwnd = hwnd_from_isize(hwnd_val);
     let (cx, cy) = cursor_pos();
     let work = monitor_work_area(POINT { x: cx, y: cy });
+    let wt = (work.left, work.top, work.right, work.bottom);
+    let (w, h) = scale_logical_to_physical(logical_w, logical_h, window_dpi_scale(hwnd_val), wt);
 
     let x = work.left + ((work.right - work.left - w) / 2).max(0);
     let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
@@ -458,6 +522,27 @@ pub fn start_window_drag(hwnd_val: isize) {
     }
 }
 
+pub fn start_window_resize(hwnd_val: isize, edge: ResizeEdge) {
+    if hwnd_val == 0 {
+        return;
+    }
+    let ht = match edge {
+        ResizeEdge::Left => HTLEFT,
+        ResizeEdge::Right => HTRIGHT,
+        ResizeEdge::Top => HTTOP,
+        ResizeEdge::Bottom => HTBOTTOM,
+        ResizeEdge::TopLeft => HTTOPLEFT,
+        ResizeEdge::TopRight => HTTOPRIGHT,
+        ResizeEdge::BottomLeft => HTBOTTOMLEFT,
+        ResizeEdge::BottomRight => HTBOTTOMRIGHT,
+    };
+    // SAFETY: Initiates native Win32 border resize on the borderless window.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(hwnd_from_isize(hwnd_val), WM_NCLBUTTONDOWN, ht as usize, 0);
+    }
+}
+
 pub fn open_url_browser(url: &str) {
     let op = to_wide("open");
     let target = to_wide(url);
@@ -504,7 +589,20 @@ pub fn write_clipboard_retry(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_overlay_pos, is_point_outside_rect, top_left_overlay_pos};
+    use super::{
+        clamp_overlay_pos, is_point_outside_rect, scale_logical_to_physical, top_left_overlay_pos,
+    };
+
+    #[test]
+    fn scale_logical_to_physical_respects_dpi_and_work_area() {
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(scale_logical_to_physical(780, 660, 1.0, work), (780, 660));
+        assert_eq!(scale_logical_to_physical(780, 660, 1.25, work), (975, 825));
+        assert_eq!(scale_logical_to_physical(780, 660, 1.5, work), (1170, 990));
+        // Clamps to fit within a smaller work area with 16px margin.
+        let small = (0, 0, 1000, 700);
+        assert_eq!(scale_logical_to_physical(780, 660, 1.5, small), (984, 684));
+    }
 
     #[test]
     fn point_outside_rect_edges() {

@@ -125,6 +125,8 @@ pub struct OverlayApp {
     selected_listing_idx: Option<usize>,
     expanded_for_compare: bool,
     pre_compare_width: i32,
+    layout_gen: u64,
+    last_saved_win_px: (i32, i32),
     editable_filters: Vec<FilterRow>,
     paste_buffer: String,
     paste_error: Option<String>,
@@ -166,6 +168,7 @@ impl OverlayApp {
         startup_warning: Option<String>,
     ) -> Self {
         theme::apply_poe2_theme(&ctx);
+        ctx.set_zoom_factor(config.ui_scale.clamp(0.75, 1.35));
 
         let engine = engine_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
         let stats_count = engine
@@ -200,6 +203,7 @@ impl OverlayApp {
         let icon_cache = IconCache::new(app_data_dir().join("cache").join("icons"));
 
         let instant_buyout_only = config.listing_status == "securable";
+        let pre_compare_width = config.overlay_width.round() as i32;
         let mut app = Self {
             _hotkey_manager: hotkey_manager,
             config,
@@ -229,7 +233,9 @@ impl OverlayApp {
             instant_buyout_only,
             selected_listing_idx: None,
             expanded_for_compare: false,
-            pre_compare_width: win::OVERLAY_WIDTH,
+            pre_compare_width,
+            layout_gen: 0,
+            last_saved_win_px: (0, 0),
             editable_filters: Vec::new(),
             paste_buffer: String::new(),
             paste_error: None,
@@ -711,26 +717,128 @@ impl OverlayApp {
             return;
         };
         let cur_w = r - l;
-        let cur_h = (b - t).max(win::OVERLAY_HEIGHT);
-        let extra_px = (win::COMPARE_PANEL_WIDTH as f32 * ctx.pixels_per_point()).round() as i32;
+        let cur_h = (b - t).max(380);
+        let dpi = win::window_dpi_scale(hwnd);
+        let base_min_px = (self.config.overlay_width * dpi).round() as i32;
+        let extra_px = (self.config.compare_width * ctx.pixels_per_point()).round() as i32;
         if want_compare {
             if !self.expanded_for_compare {
-                self.pre_compare_width = cur_w.max(win::OVERLAY_WIDTH);
+                self.pre_compare_width = cur_w.max(base_min_px);
                 self.expanded_for_compare = true;
             }
             let target_w = self.pre_compare_width + extra_px;
             if (cur_w - target_w).abs() > 4 {
                 win::resize_overlay_keep_pos(hwnd, target_w, cur_h);
+                self.last_saved_win_px = (target_w, cur_h);
                 ctx.request_repaint();
             }
         } else if self.expanded_for_compare {
             self.expanded_for_compare = false;
-            let target_w = self.pre_compare_width.max(win::OVERLAY_WIDTH);
+            let target_w = self.pre_compare_width.max(base_min_px);
             if (cur_w - target_w).abs() > 4 {
                 win::resize_overlay_keep_pos(hwnd, target_w, cur_h);
-                ctx.request_repaint();
+            }
+            self.last_saved_win_px = (target_w, cur_h);
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_borderless_window_resize(&mut self, ctx: &egui::Context) {
+        let hwnd = win::ensure_hwnd(&self.hwnd);
+        if hwnd == 0 || !win::is_window_visible(hwnd) {
+            return;
+        }
+        let rect = ctx.content_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let edge = 6.0_f32;
+        let corner = 14.0_f32;
+        let on_left = pos.x <= rect.left() + edge;
+        let on_right = pos.x >= rect.right() - edge;
+        let on_top_zone = pos.y <= rect.top() + edge
+            && !(pos.x >= rect.right() - 62.0 && pos.x <= rect.right() - 10.0);
+        let on_bottom = pos.y >= rect.bottom() - edge;
+
+        let near_left = pos.x <= rect.left() + corner;
+        let near_right = pos.x >= rect.right() - corner;
+        let near_top = pos.y <= rect.top() + corner
+            && !(pos.x >= rect.right() - 62.0 && pos.x <= rect.right() - 10.0);
+        let near_bottom = pos.y >= rect.bottom() - corner;
+
+        let resize_edge = if (on_left && near_top) || (on_top_zone && near_left) {
+            Some(win::ResizeEdge::TopLeft)
+        } else if (on_right && near_top) || (on_top_zone && near_right) {
+            Some(win::ResizeEdge::TopRight)
+        } else if (on_left && near_bottom) || (on_bottom && near_left) {
+            Some(win::ResizeEdge::BottomLeft)
+        } else if (on_right && near_bottom) || (on_bottom && near_right) {
+            Some(win::ResizeEdge::BottomRight)
+        } else if on_left {
+            Some(win::ResizeEdge::Left)
+        } else if on_right {
+            Some(win::ResizeEdge::Right)
+        } else if on_top_zone {
+            Some(win::ResizeEdge::Top)
+        } else if on_bottom {
+            Some(win::ResizeEdge::Bottom)
+        } else {
+            None
+        };
+
+        if let Some(re) = resize_edge {
+            if !ctx.is_using_pointer() {
+                let icon = match re {
+                    win::ResizeEdge::Left | win::ResizeEdge::Right => {
+                        egui::CursorIcon::ResizeHorizontal
+                    }
+                    win::ResizeEdge::Top | win::ResizeEdge::Bottom => {
+                        egui::CursorIcon::ResizeVertical
+                    }
+                    win::ResizeEdge::TopLeft | win::ResizeEdge::BottomRight => {
+                        egui::CursorIcon::ResizeNwSe
+                    }
+                    win::ResizeEdge::TopRight | win::ResizeEdge::BottomLeft => {
+                        egui::CursorIcon::ResizeNeSw
+                    }
+                };
+                ctx.set_cursor_icon(icon);
+                if ctx.input(|i| i.pointer.primary_pressed()) {
+                    win::start_window_resize(hwnd, re);
+                }
             }
         }
+    }
+
+    fn sync_user_window_resize(&mut self, ctx: &egui::Context) {
+        let hwnd = win::ensure_hwnd(&self.hwnd);
+        if hwnd == 0 || !win::is_window_visible(hwnd) || self.expanded_for_compare {
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let Some((l, t, r, b)) = win::window_rect(hwnd) else {
+            return;
+        };
+        let (cur_w, cur_h) = (r - l, b - t);
+        if cur_w <= 0 || cur_h <= 0 {
+            return;
+        }
+        if self.last_saved_win_px != (0, 0) && (cur_w, cur_h) != self.last_saved_win_px {
+            let dpi = win::window_dpi_scale(hwnd);
+            let lw = (cur_w as f32 / dpi).round().clamp(480.0, 2000.0);
+            let lh = (cur_h as f32 / dpi).round().clamp(380.0, 1400.0);
+            if (lw - self.config.overlay_width).abs() >= 4.0
+                || (lh - self.config.overlay_height).abs() >= 4.0
+            {
+                self.config.overlay_width = lw;
+                self.config.overlay_height = lh;
+                win::set_overlay_size_logical(lw as i32, lh as i32);
+                let _ = self.config.save();
+            }
+        }
+        self.last_saved_win_px = (cur_w, cur_h);
     }
 
     fn render_compare_sidebar(
@@ -754,9 +862,10 @@ impl OverlayApp {
         );
         let mut close_clicked = false;
 
-        egui::SidePanel::right("compare_sidebar")
-            .exact_width(win::COMPARE_PANEL_WIDTH as f32)
-            .resizable(false)
+        let cmp_resp = egui::SidePanel::right(format!("compare_sidebar_{}", self.layout_gen))
+            .default_width(self.config.compare_width.clamp(340.0, 720.0))
+            .width_range(340.0..=720.0)
+            .resizable(true)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SURFACE)
@@ -804,6 +913,12 @@ impl OverlayApp {
                     });
             });
 
+        let new_cmp_w = cmp_resp.response.rect.width().round().clamp(340.0, 720.0);
+        if !ctx.input(|i| i.pointer.any_down()) && (new_cmp_w - self.config.compare_width).abs() >= 2.0
+        {
+            self.config.compare_width = new_cmp_w;
+            let _ = self.config.save();
+        }
         if close_clicked {
             self.selected_listing_idx = None;
         }
@@ -950,6 +1065,20 @@ impl OverlayApp {
                         {
                             self.hide_window(true);
                         }
+                        if self.active_tab == Tab::Item {
+                            ui.add_space(4.0);
+                            if theme::segmented_btn(
+                                ui,
+                                "History",
+                                self.config.show_history_panel,
+                            )
+                            .on_hover_text("Show/hide History sidebar")
+                            .clicked()
+                            {
+                                self.config.show_history_panel = !self.config.show_history_panel;
+                                let _ = self.config.save();
+                            }
+                        }
                     });
                 });
             });
@@ -975,9 +1104,10 @@ impl OverlayApp {
         let mut remove_idx: Option<usize> = None;
         let mut clear_all = false;
 
-        egui::SidePanel::right("history_sidebar")
-            .exact_width(225.0)
-            .resizable(false)
+        let hist_resp = egui::SidePanel::right(format!("history_sidebar_{}", self.layout_gen))
+            .default_width(self.config.history_width.clamp(140.0, 400.0))
+            .width_range(140.0..=400.0)
+            .resizable(true)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SURFACE)
@@ -1193,6 +1323,14 @@ impl OverlayApp {
                         }
                     });
             });
+
+        let new_hist_w = hist_resp.response.rect.width().round().clamp(140.0, 400.0);
+        if !ctx.input(|i| i.pointer.any_down())
+            && (new_hist_w - self.config.history_width).abs() >= 2.0
+        {
+            self.config.history_width = new_hist_w;
+            let _ = self.config.save();
+        }
 
         if clear_all {
             self.session_items.clear();
@@ -1728,98 +1866,108 @@ impl OverlayApp {
                                 ui.set_width(ui.available_width());
                                 ui.label(RichText::new("Filters").strong().color(theme::GOLD));
                                 ui.add_space(3.0);
-                                egui::Grid::new("filters_grid")
-                                    .striped(true)
-                                    .num_columns(5)
-                                    .spacing([6.0, 4.0])
+                                let mod_chars = ((content_w - 230.0).max(70.0) / 6.8).clamp(10.0, 38.0) as usize;
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("filters_hscroll")
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        ui.label("");
-                                        ui.label(
-                                            RichText::new("Mod")
-                                                .size(theme::FONT_SM)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new("Val")
-                                                .size(theme::FONT_SM)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new("Min")
-                                                .size(theme::FONT_SM)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new("Max")
-                                                .size(theme::FONT_SM)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.end_row();
-
-                                        for row in &mut self.editable_filters {
-                                            ui.checkbox(&mut row.enabled, "");
-                                            let label_short = truncate_str(&row.label, 25);
-                                            ui.horizontal(|ui| {
-                                                let kind_col = if row.kind == "pseudo" {
-                                                    theme::GOLD
-                                                } else {
-                                                    theme::TEXT_MUTED
-                                                };
-                                                theme::meta_pill(
-                                                    ui,
-                                                    &row.kind[..row.kind.len().min(3)],
-                                                    kind_col,
+                                        egui::Grid::new("filters_grid")
+                                            .striped(true)
+                                            .num_columns(5)
+                                            .spacing([6.0, 4.0])
+                                            .show(ui, |ui| {
+                                                ui.label("");
+                                                ui.label(
+                                                    RichText::new("Mod")
+                                                        .size(theme::FONT_SM)
+                                                        .color(theme::TEXT_MUTED),
                                                 );
-                                                ui.label(label_short).on_hover_text(format!(
-                                                    "{} [{}]",
-                                                    row.label, row.kind
-                                                ));
+                                                ui.label(
+                                                    RichText::new("Val")
+                                                        .size(theme::FONT_SM)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Min")
+                                                        .size(theme::FONT_SM)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Max")
+                                                        .size(theme::FONT_SM)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                                ui.end_row();
+
+                                                for row in &mut self.editable_filters {
+                                                    ui.checkbox(&mut row.enabled, "");
+                                                    let label_short =
+                                                        truncate_str(&row.label, mod_chars);
+                                                    ui.horizontal(|ui| {
+                                                        let kind_col = if row.kind == "pseudo" {
+                                                            theme::GOLD
+                                                        } else {
+                                                            theme::TEXT_MUTED
+                                                        };
+                                                        theme::meta_pill(
+                                                            ui,
+                                                            &row.kind[..row.kind.len().min(3)],
+                                                            kind_col,
+                                                        );
+                                                        ui.label(label_short).on_hover_text(
+                                                            format!("{} [{}]", row.label, row.kind),
+                                                        );
+                                                    });
+                                                    ui.label(format!("{:.0}", row.value));
+
+                                                    let mut min_v = row.min.unwrap_or(0.0);
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut min_v)
+                                                                .range(0.0..=99999.0)
+                                                                .speed(1.0)
+                                                                .custom_formatter(|v, _| {
+                                                                    if v <= 0.0 {
+                                                                        "—".to_string()
+                                                                    } else if (v - v.round()).abs()
+                                                                        < 1e-6
+                                                                    {
+                                                                        format!("{:.0}", v)
+                                                                    } else {
+                                                                        format!("{:.1}", v)
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        row.min = (min_v > 0.0).then_some(min_v);
+                                                    }
+
+                                                    let mut max_v = row.max.unwrap_or(0.0);
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut max_v)
+                                                                .range(0.0..=99999.0)
+                                                                .speed(1.0)
+                                                                .custom_formatter(|v, _| {
+                                                                    if v <= 0.0 {
+                                                                        "—".to_string()
+                                                                    } else if (v - v.round()).abs()
+                                                                        < 1e-6
+                                                                    {
+                                                                        format!("{:.0}", v)
+                                                                    } else {
+                                                                        format!("{:.1}", v)
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        row.max = (max_v > 0.0).then_some(max_v);
+                                                    }
+                                                    ui.end_row();
+                                                }
                                             });
-                                            ui.label(format!("{:.0}", row.value));
-
-                                            let mut min_v = row.min.unwrap_or(0.0);
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(&mut min_v)
-                                                        .range(0.0..=99999.0)
-                                                        .speed(1.0)
-                                                        .custom_formatter(|v, _| {
-                                                            if v <= 0.0 {
-                                                                "—".to_string()
-                                                            } else if (v - v.round()).abs() < 1e-6 {
-                                                                format!("{:.0}", v)
-                                                            } else {
-                                                                format!("{:.1}", v)
-                                                            }
-                                                        }),
-                                                )
-                                                .changed()
-                                            {
-                                                row.min = (min_v > 0.0).then_some(min_v);
-                                            }
-
-                                            let mut max_v = row.max.unwrap_or(0.0);
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(&mut max_v)
-                                                        .range(0.0..=99999.0)
-                                                        .speed(1.0)
-                                                        .custom_formatter(|v, _| {
-                                                            if v <= 0.0 {
-                                                                "—".to_string()
-                                                            } else if (v - v.round()).abs() < 1e-6 {
-                                                                format!("{:.0}", v)
-                                                            } else {
-                                                                format!("{:.1}", v)
-                                                            }
-                                                        }),
-                                                )
-                                                .changed()
-                                            {
-                                                row.max = (max_v > 0.0).then_some(max_v);
-                                            }
-                                            ui.end_row();
-                                        }
                                     });
                             });
                             ui.add_space(8.0);
@@ -1838,6 +1986,11 @@ impl OverlayApp {
                                     );
                                 });
                                 ui.add_space(3.0);
+                                let item_chars = ((content_w - 220.0).max(60.0) / 6.8).clamp(10.0, 26.0) as usize;
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("listings_hscroll")
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
                                 egui::Grid::new("listings_grid")
                                     .striped(true)
                                     .num_columns(5)
@@ -1879,9 +2032,9 @@ impl OverlayApp {
                                                 s.type_line.clone()
                                             };
                                             let short_title = if !s.name.is_empty() {
-                                                truncate_str(&s.name, 17)
+                                                truncate_str(&s.name, item_chars)
                                             } else {
-                                                truncate_str(&s.type_line, 17)
+                                                truncate_str(&s.type_line, item_chars)
                                             };
                                             let mkt_col = theme::rarity_color(s.rarity);
                                             let match_pct = (l.similarity_score * 100.0).round() as u32;
@@ -1984,6 +2137,7 @@ impl OverlayApp {
                                             }));
                                             ui.end_row();
                                         }
+                                    });
                                     });
                                 ui.add_space(3.0);
                                 ui.label(
@@ -2333,6 +2487,129 @@ impl OverlayApp {
 
                 ui.add_space(8.0);
 
+                // Card 1.5: Layout & Display
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Layout & Display").strong().color(theme::GOLD));
+                    ui.add_space(4.0);
+                    let mut size_changed = false;
+                    let mut panel_changed = false;
+
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.35)
+                                .step_by(0.05)
+                                .suffix("x")
+                                .text("UI Scale"),
+                        )
+                        .changed()
+                    {
+                        ctx.set_zoom_factor(self.config.ui_scale.clamp(0.75, 1.35));
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.overlay_width, 480.0..=1400.0)
+                                .step_by(10.0)
+                                .suffix(" pt")
+                                .text("Overlay Width"),
+                        )
+                        .changed()
+                    {
+                        size_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.overlay_height, 380.0..=1050.0)
+                                .step_by(10.0)
+                                .suffix(" pt")
+                                .text("Overlay Height"),
+                        )
+                        .changed()
+                    {
+                        size_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.history_width, 140.0..=400.0)
+                                .step_by(5.0)
+                                .suffix(" pt")
+                                .text("History Panel Width"),
+                        )
+                        .changed()
+                    {
+                        panel_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.compare_width, 340.0..=720.0)
+                                .step_by(10.0)
+                                .suffix(" pt")
+                                .text("Compare Panel Width"),
+                        )
+                        .changed()
+                    {
+                        panel_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.show_history_panel,
+                            "Show History sidebar on Item tab",
+                        )
+                        .changed()
+                    {
+                        let _ = self.config.save();
+                    }
+
+                    if size_changed {
+                        let lw = self.config.overlay_width.round() as i32;
+                        let lh = self.config.overlay_height.round() as i32;
+                        win::set_overlay_size_logical(lw, lh);
+                        let hwnd = win::ensure_hwnd(&self.hwnd);
+                        if hwnd != 0 && win::is_window_visible(hwnd) && !self.expanded_for_compare {
+                            let dpi = win::window_dpi_scale(hwnd);
+                            let pw = (lw as f32 * dpi).round() as i32;
+                            let ph = (lh as f32 * dpi).round() as i32;
+                            win::resize_overlay_keep_pos(hwnd, pw, ph);
+                            self.last_saved_win_px = (pw, ph);
+                        }
+                    }
+                    if panel_changed {
+                        self.layout_gen = self.layout_gen.wrapping_add(1);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::secondary_btn("Reset Layout")).clicked() {
+                            self.config.overlay_width = win::OVERLAY_WIDTH as f32;
+                            self.config.overlay_height = win::OVERLAY_HEIGHT as f32;
+                            self.config.history_width = 220.0;
+                            self.config.compare_width = win::COMPARE_PANEL_WIDTH as f32;
+                            self.config.ui_scale = 1.0;
+                            self.config.show_history_panel = true;
+                            ctx.set_zoom_factor(1.0);
+                            win::set_overlay_size_logical(win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+                            let hwnd = win::ensure_hwnd(&self.hwnd);
+                            if hwnd != 0 && win::is_window_visible(hwnd) {
+                                let dpi = win::window_dpi_scale(hwnd);
+                                let pw = (win::OVERLAY_WIDTH as f32 * dpi).round() as i32;
+                                let ph = (win::OVERLAY_HEIGHT as f32 * dpi).round() as i32;
+                                win::resize_overlay_keep_pos(hwnd, pw, ph);
+                                self.last_saved_win_px = (pw, ph);
+                            }
+                            self.layout_gen = self.layout_gen.wrapping_add(1);
+                            let _ = self.config.save();
+                            self.settings_msg = Some("Layout reset.".to_string());
+                        }
+                        ui.label(
+                            RichText::new("Tip: drag any window edge/corner or panel divider.")
+                                .size(theme::FONT_XS)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+
                 // Card 2: Hotkeys
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -2556,13 +2833,15 @@ impl egui_software_backend::App for OverlayApp {
             } else {
                 None
             };
+        self.handle_borderless_window_resize(ctx);
+        self.sync_user_window_resize(ctx);
         self.sync_compare_window_width(ctx, active_compare.is_some());
 
         self.render_top_bar(ctx, divine_icon);
         if let Some((user_item, listing, div_ex)) = active_compare {
             self.render_compare_sidebar(ctx, &user_item, &listing, div_ex);
         }
-        if self.active_tab == Tab::Item {
+        if self.active_tab == Tab::Item && self.config.show_history_panel {
             self.render_history_sidebar(ctx);
         }
 
@@ -3320,14 +3599,21 @@ fn kpi_mini_tile(
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(label)
-                    .size(9.5)
-                    .color(theme::TEXT_MUTED)
-                    .strong(),
+            let max_w = ui.available_width().max(40.0);
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .size(9.5)
+                        .color(theme::TEXT_MUTED)
+                        .strong(),
+                )
+                .wrap(),
             );
-            ui.label(RichText::new(value).size(14.5).strong().color(fg));
+            ui.add(
+                egui::Label::new(RichText::new(value).size(14.0).strong().color(fg)).wrap(),
+            );
         });
 }
 

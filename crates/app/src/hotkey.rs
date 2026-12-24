@@ -70,7 +70,8 @@ pub fn spawn_hotkey_thread(
                     win::hide_overlay(oh, None);
                 } else {
                     let _ = tx.send(AppEvent::FocusTab(None));
-                    win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+                    let (w, h) = win::overlay_size_logical();
+                    win::show_overlay_centered(oh, w, h);
                     ctx.request_repaint();
                 }
                 continue;
@@ -177,7 +178,8 @@ pub fn spawn_hotkey_thread(
                 ));
             }
 
-            win::show_overlay_top_left(overlay_hwnd, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
+            let (w, h) = win::overlay_size_logical();
+            win::show_overlay_top_left(overlay_hwnd, w, h);
             ctx.request_repaint();
 
             if from_poe2 && restore_clipboard.load(Ordering::Relaxed) {

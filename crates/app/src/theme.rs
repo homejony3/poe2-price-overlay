@@ -208,6 +208,16 @@ pub fn paint_gothic_window_frame(ctx: &egui::Context) {
         painter.line_segment([Pos2::new(cx + 4.0, y), Pos2::new(cx + 22.0, y)], crest_st);
         paint_diamond(&painter, Pos2::new(cx, y), 2.5, GOTHIC_FILIGREE);
     }
+
+    // Subtle bottom-right diagonal resize grip.
+    let rb = rect.right_bottom();
+    let grip_st = Stroke::new(1.0_f32, GOTHIC_FILIGREE.gamma_multiply(0.75));
+    for d in [6.0_f32, 10.0_f32, 14.0_f32] {
+        painter.line_segment(
+            [Pos2::new(rb.x - d, rb.y - 3.0), Pos2::new(rb.x - 3.0, rb.y - d)],
+            grip_st,
+        );
+    }
 }
 
 /// Horizontal bronze divider split around a centered gold diamond.

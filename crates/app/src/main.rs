@@ -53,6 +53,10 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() {
     let config = AppConfig::load_or_create();
+    win::set_overlay_size_logical(
+        config.overlay_width.round() as i32,
+        config.overlay_height.round() as i32,
+    );
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -129,8 +133,8 @@ fn main() {
         .with_decorations(false)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_inner_size([win::OVERLAY_WIDTH as f32, win::OVERLAY_HEIGHT as f32])
-        .with_min_inner_size([560.0_f32, 440.0_f32])
+        .with_inner_size([config.overlay_width, config.overlay_height])
+        .with_min_inner_size([480.0_f32, 380.0_f32])
         .with_resizable(true)
         .with_visible(true);
     if let Some(icon) = load_app_icon() {

@@ -23,6 +23,12 @@ pub struct AppConfig {
     pub auto_live_search: bool,
     pub smart_live_refine: bool,
     pub background_harvest: bool,
+    pub overlay_width: f32,
+    pub overlay_height: f32,
+    pub history_width: f32,
+    pub compare_width: f32,
+    pub ui_scale: f32,
+    pub show_history_panel: bool,
 }
 
 impl Default for AppConfig {
@@ -45,6 +51,12 @@ impl Default for AppConfig {
             auto_live_search: true,
             smart_live_refine: true,
             background_harvest: false,
+            overlay_width: 780.0,
+            overlay_height: 660.0,
+            history_width: 220.0,
+            compare_width: 480.0,
+            ui_scale: 1.0,
+            show_history_panel: true,
         }
     }
 }
