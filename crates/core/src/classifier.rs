@@ -1,5 +1,5 @@
 use crate::item::{ModKind, ParsedItem, Rarity};
-use crate::query::{is_magic_or_normal_crafting_base, max_useful_ilvl};
+use crate::query::{is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl};
 use serde::{Deserialize, Serialize};
 
 /// 4-way item routing pipeline matching the Frontier PoE2 engine spec.
@@ -61,9 +61,19 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
     if is_magic_or_normal_crafting_base(item) {
         return ItemRoute::CraftingBase;
     }
-    // 3-4 mod high-ilvl Rare with T1/T2 mod and open prefix or suffix -> CraftingBase.
+    // PoE 2 endgame Rare CraftingBase rules:
+    // clean 3-4 mod high-ilvl Rare (2-3 mod Jewel) with open affix, no dead/junk/low-tier filler
+    // (unless anchored by a fractured T1/T2 desirable mod), and real desirable T1/T2 affixes.
     if item.rarity == Rarity::Rare && !item.corrupted && !item.mirrored && !item.sanctified {
-        let explicit_count = item
+        let c = item.item_class.to_ascii_lowercase();
+        let non_craftable = ["flask", "charm", "tincture", "map", "waystone", "tablet"]
+            .iter()
+            .any(|k| c.contains(k));
+        if non_craftable {
+            return ItemRoute::WearableRare;
+        }
+        let is_jewel = c.contains("jewel");
+        let explicit_mods: Vec<_> = item
             .mods
             .iter()
             .filter(|m| {
@@ -72,16 +82,76 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
                     ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Crafted
                 )
             })
-            .count();
-        let max_ilvl = max_useful_ilvl(&item.item_class);
-        let high_ilvl = max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl.saturating_sub(15));
-        let has_high_tier = item
-            .mods
-            .iter()
-            .any(|m| m.tier.is_some_and(|t| t <= 2) && m.kind != ModKind::Implicit);
+            .collect();
+        let explicit_count = explicit_mods.len();
+        let count_ok = if is_jewel {
+            (2..=3).contains(&explicit_count)
+        } else {
+            (3..=4).contains(&explicit_count)
+        };
         let has_open_affix = item.open_prefixes > 0 || item.open_suffixes > 0;
-        if (3..=4).contains(&explicit_count) && high_ilvl && has_high_tier && has_open_affix {
-            return ItemRoute::CraftingBase;
+        if count_ok && has_open_affix {
+            let max_ilvl = max_useful_ilvl(&item.item_class);
+            let high_ilvl =
+                max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl.saturating_sub(2));
+            let mut good_high_tier = 0usize;
+            let mut has_chase_t1_t2 = false;
+            let mut has_fractured_good = false;
+            let mut dead_mods = 0usize;
+
+            for m in &explicit_mods {
+                let first_val = m.values.first().copied().unwrap_or(0.0);
+                let non_empty_lines: Vec<&str> = m
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let all_junk = !non_empty_lines.is_empty()
+                    && non_empty_lines
+                        .iter()
+                        .all(|line| is_junk_stat(line, first_val));
+                let best_weight = non_empty_lines
+                    .iter()
+                    .filter(|line| !is_junk_stat(line, first_val))
+                    .map(|line| slot_mod_weight(&item.item_class, line, ""))
+                    .fold(0.0_f64, f64::max);
+                let discrete = {
+                    let l = m.text.to_ascii_lowercase();
+                    l.contains("to level of ") || l.contains("charm slot")
+                };
+                let desirable = !all_junk && (best_weight >= 60.0 || discrete);
+                let is_high_tier = m.tier.is_some_and(|t| t <= 2);
+
+                if is_high_tier && desirable {
+                    good_high_tier += 1;
+                    if best_weight >= 85.0 || discrete {
+                        has_chase_t1_t2 = true;
+                    }
+                    if m.kind == ModKind::Fractured {
+                        has_fractured_good = true;
+                    }
+                } else if m.kind != ModKind::Fractured
+                    && (all_junk || m.tier.is_some_and(|t| t >= 5))
+                {
+                    dead_mods += 1;
+                }
+            }
+
+            let endgame_base = high_ilvl
+                || is_jewel
+                || has_exceptional_sockets(item)
+                || item.quality.unwrap_or(0) > 20
+                || has_fractured_good;
+            let is_upper_count = (!is_jewel && explicit_count == 4) || (is_jewel && explicit_count == 3);
+            let mod_quality_ok = if is_upper_count {
+                good_high_tier >= 2 || has_fractured_good
+            } else {
+                good_high_tier >= 2 || has_chase_t1_t2 || has_fractured_good
+            };
+            if endgame_base && (dead_mods == 0 || has_fractured_good) && mod_quality_ok {
+                return ItemRoute::CraftingBase;
+            }
         }
     }
     ItemRoute::WearableRare

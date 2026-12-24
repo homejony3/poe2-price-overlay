@@ -1332,27 +1332,49 @@ impl OverlayApp {
                             {
                                 self.start_ggg_login(ctx.clone());
                             }
-                        } else if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("PoE ✓")
-                                        .size(theme::FONT_SM)
-                                        .strong()
-                                        .color(Color32::from_rgba_unmultiplied(122, 194, 146, 220)),
-                                )
+                        } else {
+                            let resp = egui::Frame::new()
                                 .fill(Color32::from_rgba_unmultiplied(64, 132, 88, 28))
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    Color32::from_rgba_unmultiplied(122, 194, 146, 90),
+                                    Color32::from_rgba_unmultiplied(122, 194, 146, 95),
                                 ))
-                                .corner_radius(CornerRadius::same(2)),
-                            )
-                            .on_hover_text(
-                                "Signed in to Path of Exile (account rate limits active) — click to manage",
-                            )
-                            .clicked()
-                        {
-                            self.active_tab = Tab::Settings;
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(7.0, 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.0,
+                                            theme::STATUS_GOOD,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("PoE")
+                                                    .size(theme::FONT_SM)
+                                                    .strong()
+                                                    .color(Color32::from_rgba_unmultiplied(
+                                                        142, 208, 162, 235,
+                                                    )),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Signed in to Path of Exile (account rate limits active) — click to manage",
+                                );
+                            if resp.clicked() {
+                                self.active_tab = Tab::Settings;
+                            }
                         }
                         let rem_w = ui.available_width();
                         if rem_w > 8.0 {
@@ -2245,7 +2267,7 @@ impl OverlayApp {
                                     true,
                                 );
                             }
-                            if res.estimate.n_used == 0
+                            if (res.estimate.n_used == 0 || res.listings.is_empty())
                                 && res.error.is_none()
                                 && item.rarity.is_gear()
                             {
@@ -2385,8 +2407,14 @@ impl OverlayApp {
                                                     if ui.checkbox(&mut row.enabled, "").changed() {
                                                         filter_changed = true;
                                                     }
-                                                    let label_short =
-                                                        truncate_str(&row.label, mod_chars);
+                                                    let lines: Vec<&str> = row.label.lines().collect();
+                                                    let header = match (row.mod_name.as_deref(), row.affix_tag.as_deref()) {
+                                                        (Some(n), Some(t)) => format!("\"{}\" [{} · {}]", n, row.kind, t),
+                                                        (Some(n), None) => format!("\"{}\" [{}]", n, row.kind),
+                                                        (None, Some(t)) => format!("[{} · {}]", row.kind, t),
+                                                        (None, None) => format!("[{}]", row.kind),
+                                                    };
+                                                    let hover = format!("{}\n{}", header, row.label);
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
                                                         let kind_col = if row.kind == "pseudo" {
@@ -2402,19 +2430,43 @@ impl OverlayApp {
                                                         if let Some(ref tag) = row.affix_tag {
                                                             theme::affix_tier_mark(ui, tag);
                                                         }
-                                                        let hover = match row.affix_tag {
-                                                            Some(ref tag) => format!(
-                                                                "{} [{} · {}]",
-                                                                row.label, row.kind, tag
-                                                            ),
-                                                            None => format!(
-                                                                "{} [{}]",
-                                                                row.label, row.kind
-                                                            ),
-                                                        };
-                                                        ui.label(label_short).on_hover_text(hover);
+                                                        if lines.len() >= 2 {
+                                                            ui.vertical(|ui| {
+                                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                                ui.label(truncate_str(lines[0], mod_chars))
+                                                                    .on_hover_text(&hover);
+                                                                for sub in &lines[1..] {
+                                                                    ui.label(
+                                                                        RichText::new(truncate_str(sub, mod_chars))
+                                                                            .size(theme::FONT_XS)
+                                                                            .color(theme::TEXT_SECONDARY),
+                                                                    )
+                                                                    .on_hover_text(&hover);
+                                                                }
+                                                            });
+                                                        } else {
+                                                            ui.label(truncate_str(&row.label, mod_chars))
+                                                                .on_hover_text(&hover);
+                                                        }
                                                     });
-                                                    ui.label(format!("{:.0}", row.value));
+                                                    if row.extra_stats.is_empty() {
+                                                        ui.label(format!("{:.0}", row.value));
+                                                    } else {
+                                                        let mut vals = vec![format!("{:.0}", row.value)];
+                                                        let mut mins = vec![format!(
+                                                            "min {}",
+                                                            row.min.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                                                        )];
+                                                        for es in &row.extra_stats {
+                                                            vals.push(format!("{:.0}", es.value));
+                                                            mins.push(format!(
+                                                                "min {}",
+                                                                es.min.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                                                            ));
+                                                        }
+                                                        ui.label(vals.join("/"))
+                                                            .on_hover_text(format!("Hybrid stats: {}", mins.join(" / ")));
+                                                    }
 
                                                     let mut min_v = row.min.unwrap_or(0.0);
                                                     if ui
@@ -3262,10 +3314,16 @@ impl OverlayApp {
                         &mut self.config.smart_live_refine,
                         "Smart skip live query on confident local / vendor hits",
                     );
-                    ui.checkbox(
-                        &mut self.config.background_harvest,
-                        "Background market trend collector (~1 query / 40s)",
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.config.background_harvest,
+                            "Background buyout collector (~1 query / 45s when signed in & idle)",
+                        )
+                        .changed()
+                    {
+                        self.background_harvest
+                            .store(self.config.background_harvest, Ordering::Relaxed);
+                    }
                     ui.checkbox(
                         &mut self.config.restore_clipboard,
                         "Restore clipboard after Alt+E",
@@ -4130,161 +4188,159 @@ fn render_compare_columns(
         let inner_w = ui.available_width();
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
-        let col_w = ((inner_w - 10.0) * 0.5).max(80.0);
 
         let render_rows =
-            |ui: &mut egui::Ui, id: &str, rows: &[(Option<CompareMod>, Option<CompareMod>, bool)]| {
-                egui::Grid::new(id)
-                    .num_columns(2)
-                    .striped(true)
-                    .spacing([10.0, 4.0])
-                    .show(ui, |ui| {
-                        for (lo, ro, exact) in rows {
-                            let l_col = match (lo, ro, *exact) {
-                                (Some(_), Some(_), true) => theme::TEXT_PRIMARY,
-                                (Some(l), Some(_), false) => l.color,
-                                (Some(l), None, _) => l.color.gamma_multiply(0.85),
-                                _ => theme::TEXT_MUTED,
-                            };
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_max_width(col_w);
-                                    if let Some(l) = lo {
-                                        let tag_w = match l.affix_tag.as_deref() {
-                                            Some(t) if t.len() > 3 => 46.0,
-                                            Some(_) => 26.0,
-                                            None => 0.0,
-                                        };
-                                        let txt_w = (col_w - tag_w).max(40.0);
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            if let Some(ref tag) = l.affix_tag {
-                                                theme::affix_tier_mark(ui, tag);
-                                            }
-                                            let mut job = egui::text::LayoutJob::default();
-                                            job.wrap.max_width = txt_w;
-                                            job.append(
-                                                &l.text,
-                                                0.0,
-                                                egui::TextFormat::simple(
-                                                    egui::FontId::proportional(theme::FONT_XS),
-                                                    l_col,
-                                                ),
-                                            );
-                                            ui.label(job);
-                                        });
-                                    } else {
-                                        ui.label(
-                                            RichText::new("—")
-                                                .size(theme::FONT_XS)
-                                                .color(theme::TEXT_MUTED),
+            |ui: &mut egui::Ui, rows: &[(Option<CompareMod>, Option<CompareMod>, bool)]| {
+                for (row_idx, (lo, ro, exact)) in rows.iter().enumerate() {
+                    let row_bg = if row_idx % 2 == 1 {
+                        theme::BG_ELEVATED.gamma_multiply(0.55)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.columns(2, |cols| {
+                                // Left: YOUR MOD
+                                let l_avail = cols[0].available_width();
+                                let l_col = match (lo, ro, *exact) {
+                                    (Some(_), Some(_), true) => theme::TEXT_PRIMARY,
+                                    (Some(l), Some(_), false) => l.color,
+                                    (Some(l), None, _) => l.color.gamma_multiply(0.85),
+                                    _ => theme::TEXT_MUTED,
+                                };
+                                if let Some(l) = lo {
+                                    let tag_w = match l.affix_tag.as_deref() {
+                                        Some(t) if t.len() > 3 => 46.0,
+                                        Some(_) => 26.0,
+                                        None => 0.0,
+                                    };
+                                    let txt_w = (l_avail - tag_w).max(40.0);
+                                    cols[0].horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if let Some(ref tag) = l.affix_tag {
+                                            theme::affix_tier_mark(ui, tag);
+                                        }
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.wrap.max_width = txt_w;
+                                        job.append(
+                                            &l.text,
+                                            0.0,
+                                            egui::TextFormat::simple(
+                                                egui::FontId::proportional(theme::FONT_XS),
+                                                l_col,
+                                            ),
                                         );
-                                    }
-                                },
-                            );
+                                        ui.label(job);
+                                    });
+                                } else {
+                                    cols[0].label(
+                                        RichText::new("—")
+                                            .size(theme::FONT_XS)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
 
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_max_width(col_w);
-                                    if let Some(r) = ro {
-                                        let delta = if *exact {
-                                            lo.as_ref()
-                                                .and_then(|l| l.val.zip(r.val))
-                                                .map(|(lv, rv)| rv - lv)
-                                                .filter(|d| d.abs() >= 0.5)
-                                        } else {
-                                            None
-                                        };
-                                        let r_col = if *exact {
-                                            theme::TEXT_PRIMARY
-                                        } else {
-                                            r.color
-                                        };
-                                        let tag_w = match r.affix_tag.as_deref() {
-                                            Some(t) if t.len() > 3 => 46.0,
-                                            Some(_) => 26.0,
-                                            None => 0.0,
-                                        };
-                                        let txt_w = (col_w - tag_w).max(40.0);
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            if let Some(ref tag) = r.affix_tag {
-                                                theme::affix_tier_mark(ui, tag);
-                                            }
-                                            let mut job = egui::text::LayoutJob::default();
-                                            job.wrap.max_width = txt_w;
+                                // Right: MARKET MOD
+                                let r_avail = cols[1].available_width();
+                                if let Some(r) = ro {
+                                    let delta = if *exact {
+                                        lo.as_ref()
+                                            .and_then(|l| l.val.zip(r.val))
+                                            .map(|(lv, rv)| rv - lv)
+                                            .filter(|d| d.abs() >= 0.5)
+                                    } else {
+                                        None
+                                    };
+                                    let r_col = if *exact {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        r.color
+                                    };
+                                    let tag_w = match r.affix_tag.as_deref() {
+                                        Some(t) if t.len() > 3 => 46.0,
+                                        Some(_) => 26.0,
+                                        None => 0.0,
+                                    };
+                                    let txt_w = (r_avail - tag_w).max(40.0);
+                                    cols[1].horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if let Some(ref tag) = r.affix_tag {
+                                            theme::affix_tier_mark(ui, tag);
+                                        }
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.wrap.max_width = txt_w;
+                                        job.append(
+                                            &r.text,
+                                            0.0,
+                                            egui::TextFormat::simple(
+                                                egui::FontId::proportional(theme::FONT_XS),
+                                                r_col,
+                                            ),
+                                        );
+                                        if let Some(d) = delta {
+                                            let dc = if d > 0.0 {
+                                                theme::STATUS_GOOD
+                                            } else {
+                                                theme::STATUS_BAD
+                                            };
                                             job.append(
-                                                &r.text,
+                                                &format!("  {}", format_mod_delta(d)),
                                                 0.0,
                                                 egui::TextFormat::simple(
                                                     egui::FontId::proportional(theme::FONT_XS),
-                                                    r_col,
+                                                    dc,
                                                 ),
                                             );
-                                            if let Some(d) = delta {
-                                                let dc = if d > 0.0 {
-                                                    theme::STATUS_GOOD
-                                                } else {
-                                                    theme::STATUS_BAD
-                                                };
-                                                job.append(
-                                                    &format!("  {}", format_mod_delta(d)),
-                                                    0.0,
-                                                    egui::TextFormat::simple(
-                                                        egui::FontId::proportional(theme::FONT_XS),
-                                                        dc,
-                                                    ),
-                                                );
-                                            }
-                                            ui.label(job);
-                                        });
-                                    } else {
-                                        ui.label(
-                                            RichText::new("—")
-                                                .size(theme::FONT_XS)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                    }
-                                },
-                            );
-                            ui.end_row();
-                        }
-                    });
+                                        }
+                                        ui.label(job);
+                                    });
+                                } else {
+                                    cols[1].label(
+                                        RichText::new("—")
+                                            .size(theme::FONT_XS)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                }
             };
 
-        // Header row matching the two cards above.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.allocate_ui(egui::vec2(col_w, 12.0), |ui| {
-                ui.label(
-                    RichText::new("YOUR MODS")
-                        .size(9.0)
-                        .strong()
-                        .color(theme::TEXT_MUTED),
-                );
+        // Header row padded identically to data rows for exact column alignment.
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.columns(2, |cols| {
+                    cols[0].label(
+                        RichText::new("YOUR MODS")
+                            .size(9.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    cols[1].label(
+                        RichText::new("MARKET MODS")
+                            .size(9.0)
+                            .strong()
+                            .color(theme::GOLD),
+                    );
+                });
             });
-            ui.allocate_ui(egui::vec2(col_w, 12.0), |ui| {
-                ui.label(
-                    RichText::new("MARKET MODS")
-                        .size(9.0)
-                        .strong()
-                        .color(theme::GOLD),
-                );
-            });
-        });
         ui.add_space(2.0);
         if !top_rows.is_empty() {
-            render_rows(ui, "cmp_top_mods", &top_rows);
+            render_rows(ui, &top_rows);
         }
         if !top_rows.is_empty() && !body_rows.is_empty() {
             theme::gothic_divider(ui);
         }
         if !body_rows.is_empty() {
-            render_rows(ui, "cmp_body_mods", &body_rows);
+            render_rows(ui, &body_rows);
         }
     });
 }

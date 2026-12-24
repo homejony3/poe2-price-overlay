@@ -210,7 +210,7 @@ fn main() {
             });
         }
 
-        // Optional background market trend harvester (1 slice every 40s, yields to Alt+E).
+        // Optional background buyout trend harvester (1 slice every 45s when signed in & idle, yields to Alt+E).
         {
             let h_slot = engine_slot.clone();
             let h_flag = background_harvest.clone();
@@ -218,28 +218,39 @@ fn main() {
             let h_ctx = ctx.clone();
             rt_handle.spawn(async move {
                 let mut slice_idx = 0usize;
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(40));
+                let mut pause_until: Option<std::time::Instant> = None;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(45));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
+                    if pause_until.is_some_and(|u| std::time::Instant::now() < u) {
+                        continue;
+                    }
                     let eng = h_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
                     if !h_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
-                    if eng.fresh_observation_count(24) >= 1_500 {
+                    if !eng.can_background_harvest() {
                         continue;
                     }
-                    if eng.seconds_since_user_activity() < 25
-                        || eng.current_rate_limit_wait().is_some()
-                    {
-                        continue;
-                    }
-                    if let Ok((added, total)) = eng.harvest_one_slice(slice_idx).await {
-                        slice_idx = slice_idx.wrapping_add(1);
-                        if added > 0 {
-                            let _ = h_tx.send(AppEvent::ObsCountUpdated(total));
-                            h_ctx.request_repaint();
+                    match eng.harvest_one_slice(slice_idx).await {
+                        Ok((added, total)) => {
+                            slice_idx = slice_idx.wrapping_add(1);
+                            if added > 0 {
+                                let _ = h_tx.send(AppEvent::ObsCountUpdated(total));
+                                h_ctx.request_repaint();
+                            }
+                        }
+                        Err(err) => {
+                            if err.to_ascii_lowercase().contains("rate")
+                                || eng.current_rate_limit_wait().is_some()
+                            {
+                                pause_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(15 * 60),
+                                );
+                            }
                         }
                     }
                 }

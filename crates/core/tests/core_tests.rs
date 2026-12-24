@@ -511,7 +511,7 @@ fn magic_plate_belt_crafting_base_ee2_query() {
         .find(|r| r.stat_id == "explicit.stat_915769802")
         .expect("stun threshold explicit missing");
     assert!(stun.enabled);
-    assert_eq!(stun.min, Some(204.0));
+    assert_eq!(stun.min, Some(207.0)); // Exact T2 floor of +209(207-253)
 
     let mana_rec = rows
         .iter()
@@ -664,6 +664,8 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
             enabled: true,
             kind: "explicit".to_string(),
             affix_tag: None,
+            extra_stats: vec![],
+            mod_name: None,
         })
         .collect::<Vec<_>>();
     poe2_price_core::query::enforce_complexity_budget(&mut many, "Boots");
@@ -1611,6 +1613,8 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             max: None,
             option: None,
             affix_tag: None,
+            extra_stats: vec![],
+            mod_name: None,
         },
         FilterRow {
             enabled: true,
@@ -1622,6 +1626,8 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             max: None,
             option: None,
             affix_tag: None,
+            extra_stats: vec![],
+            mod_name: None,
         },
     ];
     let buyout_only = filter_listing_pool(&pool, &filters, true);
@@ -1746,6 +1752,8 @@ fn filters_loosened_vs_live_detects_uncheck_and_min_drop() {
         enabled: true,
         kind: "explicit".into(),
         affix_tag: None,
+        extra_stats: vec![],
+        mod_name: None,
     }];
     let mut tighter = live.clone();
     tighter[0].min = Some(125.0);
@@ -2175,6 +2183,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             enabled: true,
             kind: "explicit".into(),
             affix_tag: Some("P2".into()),
+            extra_stats: vec![],
+            mod_name: None,
         },
         FilterRow {
             stat_id: "explicit.stat_fire".into(),
@@ -2186,6 +2196,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             enabled: true,
             kind: "explicit".into(),
             affix_tag: Some("S2".into()),
+            extra_stats: vec![],
+            mod_name: None,
         },
         FilterRow {
             stat_id: "explicit.stat_light".into(),
@@ -2197,6 +2209,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             enabled: true,
             kind: "explicit".into(),
             affix_tag: Some("S4".into()),
+            extra_stats: vec![],
+            mod_name: None,
         },
     ];
     let relaxed = PriceEngine::build_relaxed_filters(&ring, &cur).expect("should relax");
@@ -2352,13 +2366,10 @@ Fractured Item"#;
         .expect("hybrid % increased Physical Damage must appear");
     assert_eq!(phys.value, 61.0);
     assert_eq!(phys.affix_tag.as_deref(), Some("P3"));
-
-    let acc = rows
-        .iter()
-        .find(|r| r.stat_id == "explicit.stat_acc")
-        .expect("hybrid +Accuracy Rating must appear");
-    assert_eq!(acc.value, 126.0);
-    assert_eq!(acc.affix_tag.as_deref(), Some("P3"));
+    assert_eq!(phys.mod_name.as_deref(), Some("Conqueror's"));
+    assert_eq!(phys.extra_stats.len(), 1);
+    assert_eq!(phys.extra_stats[0].stat_id, "explicit.stat_acc");
+    assert_eq!(phys.extra_stats[0].value, 126.0);
 
     for id in [
         "explicit.stat_ele_atk",
@@ -2370,7 +2381,8 @@ Fractured Item"#;
         assert!(rows.iter().any(|r| r.stat_id == id), "missing {}", id);
     }
 
-    // Pure + hybrid % increased Physical Damage merge into one summed FilterRow with combined tag.
+    // Pure + hybrid % increased Physical Damage merge into one summed FilterRow with combined tag
+    // and detach Accuracy into its own row.
     let combined_raw = "Item Class: Two Hand Swords\nRarity: Rare\nIron Edge\nGreatsword\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 4) }\n110(110-134)% increased Physical Damage\n{ Fractured Prefix Modifier \"Conqueror's\" (Tier: 3) }\n61(55-64)% increased Physical Damage\n+126(124-149) to Accuracy Rating\n";
     let c_item = parse_item_text(combined_raw).unwrap();
     let (_, c_rows) = build_query(&c_item, &db, SearchMode::Standard, &SearchConfig::default(), None);
@@ -2384,4 +2396,196 @@ Fractured Item"#;
         c_rows.iter().filter(|r| r.stat_id == "explicit.stat_phys_pct").count(),
         1
     );
+    assert!(c_rows.iter().any(|r| r.stat_id == "explicit.stat_acc" && r.value == 126.0));
+}
+
+#[test]
+fn dictators_magic_maul_groups_hybrid_uses_tier_floor_and_skips_junk_t1() {
+    let db = StatDb::from_json_str(
+        r##"{
+          "result": [
+            { "id": "explicit", "entries": [
+              { "id": "explicit.stat_phys_pct", "text": "#% increased Physical Damage", "type": "explicit" },
+              { "id": "explicit.stat_acc", "text": "+# to Accuracy Rating", "type": "explicit" },
+              { "id": "explicit.stat_attr_req", "text": "#% increased Attribute Requirements", "type": "explicit" }
+            ]}
+          ]
+        }"##,
+    )
+    .expect("stat db");
+
+    let raw = r#"Item Class: Two Hand Maces
+Rarity: Magic
+Dictator's Sacred Maul of the Proficient
+--------
+Physical Damage: 123-256 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.20
+--------
+Requires: Level 72, 144 (augmented) Str
+--------
+Item Level: 81
+--------
+{ Prefix Modifier "Dictator's" (Tier: 1) — Damage, Physical, Attack }
+78(75-79)% increased Physical Damage
++199(175-200) to Accuracy Rating
+{ Suffix Modifier "of the Proficient" (Tier: 1) }
+35% reduced Attribute Requirements"#;
+
+    let item = parse_item_text(raw).unwrap();
+    let (query, rows) = build_query(&item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+
+    // Unified hybrid Dictator's row with exact T1 floors (75, 175).
+    let dict = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_phys_pct")
+        .expect("unified Dictator's row");
+    assert_eq!(dict.affix_tag.as_deref(), Some("P1"));
+    assert_eq!(dict.mod_name.as_deref(), Some("Dictator's"));
+    assert_eq!(dict.value, 78.0);
+    assert_eq!(dict.min, Some(75.0));
+    assert!(dict.enabled);
+    assert_eq!(dict.extra_stats.len(), 1);
+    assert_eq!(dict.extra_stats[0].stat_id, "explicit.stat_acc");
+    assert_eq!(dict.extra_stats[0].value, 199.0);
+    assert_eq!(dict.extra_stats[0].min, Some(175.0));
+    assert!(!rows.iter().any(|r| r.stat_id == "explicit.stat_acc"));
+
+    // Dead T1 reduced Attribute Requirements must stay unchecked on crafting base.
+    let attr_req = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_attr_req")
+        .expect("reduced attribute requirements row");
+    assert!(!attr_req.enabled, "junk T1 mod must NOT auto-check on crafting base");
+
+    // Trade2 JSON emits BOTH component stats with exact T1 floors.
+    let filters = query
+        .pointer("/query/stats/0/filters")
+        .and_then(|v| v.as_array())
+        .expect("stats filters array");
+    let phys_f = filters
+        .iter()
+        .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("explicit.stat_phys_pct"))
+        .expect("phys filter in JSON");
+    assert_eq!(phys_f.pointer("/value/min").and_then(|v| v.as_f64()), Some(75.0));
+    let acc_f = filters
+        .iter()
+        .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("explicit.stat_acc"))
+        .expect("acc filter in JSON");
+    assert_eq!(acc_f.pointer("/value/min").and_then(|v| v.as_f64()), Some(175.0));
+}
+
+#[test]
+fn crafting_base_classification_follows_poe2_endgame_rules() {
+    // 1. Corruption Shroud: 4-mod iLvl 81 Rare chest with bricked P1 Thorns -> WearableRare.
+    let thorns_chest = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nCorruption Shroud\nWarlord Cuirass\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Thorny\" (Tier: 1) }\n139 to 214 Physical Thorns damage\n{ Prefix Modifier \"Armoured\" (Tier: 2) }\n92% increased Armour and Energy Shield\n{ Suffix Modifier \"of the Walrus\" (Tier: 3) }\n+35% to Cold Resistance\n{ Suffix Modifier \"of Restoring\" (Tier: 3) }\n25.3 Life Regeneration per second\n",
+    )
+    .unwrap();
+    assert_eq!(classify_item(&thorns_chest), ItemRoute::WearableRare);
+
+    // 2. Clean 4-mod iLvl 82 Rare chest (no dead mods, 2 good T1/T2 + open prefix) -> CraftingBase.
+    let clean_chest = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nAegis Plate\nWarlord Cuirass\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Impenetrable\" (Tier: 1) }\n110% increased Armour and Energy Shield\n{ Prefix Modifier \"Vigorous\" (Tier: 2) }\n+140 to maximum Life\n{ Suffix Modifier \"of the Phoenix\" (Tier: 1) }\n+44% to Fire Resistance\n{ Suffix Modifier \"of the Walrus\" (Tier: 3) }\n+35% to Cold Resistance\n",
+    )
+    .unwrap();
+    assert_eq!(classify_item(&clean_chest), ItemRoute::CraftingBase);
+
+    // 3. Low-iLvl Magic ring with ONLY T1 reduced Attribute Requirements -> WearableRare.
+    let junk_magic = parse_item_text(
+        "Item Class: Rings\nRarity: Magic\nIron Ring of the Proficient\n--------\nItem Level: 70\n--------\n{ Suffix Modifier \"of the Proficient\" (Tier: 1) }\n35% reduced Attribute Requirements\n",
+    )
+    .unwrap();
+    assert_eq!(classify_item(&junk_magic), ItemRoute::WearableRare);
+
+    // 4. Corrupted Normal / Magic items are never CraftingBases.
+    let corr_normal = parse_item_text(
+        "Item Class: Belts\nRarity: Normal\nHeavy Belt\n--------\nItem Level: 82\n--------\nCorrupted\n",
+    )
+    .unwrap();
+    assert_eq!(classify_item(&corr_normal), ItemRoute::WearableRare);
+
+    // 5. Fractured desirable T1 mod overrides a dead suffix -> CraftingBase.
+    let frac_sword = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nEdge\nGreatsword\n--------\nItem Level: 82\n--------\n{ Fractured Prefix Modifier \"Merciless\" (Tier: 1) }\n175% increased Physical Damage\n{ Prefix Modifier \"Flat\" (Tier: 3) }\nAdds 20 to 35 Physical Damage\n{ Suffix Modifier \"of Light\" (Tier: 1) }\n15% increased Light Radius\n{ Suffix Modifier \"of Ease\" (Tier: 5) }\n14% increased Attack Speed\n--------\nFractured Item\n",
+    )
+    .unwrap();
+    assert_eq!(classify_item(&frac_sword), ItemRoute::CraftingBase);
+}
+
+#[test]
+fn harvest_slice_queries_use_securable_and_alternate_sort_modes() {
+    use poe2_price_core::build_harvest_slice_query;
+    let mut saw_twosword = false;
+    let mut saw_twomace = false;
+
+    for idx in 0..28 {
+        let (class, is_price_sorted, q) = build_harvest_slice_query(idx);
+        assert_eq!(
+            q.pointer("/query/status/option").and_then(|v| v.as_str()),
+            Some("securable"),
+            "slice {} ({}) must use securable",
+            idx,
+            class
+        );
+        if idx < 14 {
+            assert!(!is_price_sorted, "pass 0 slice {} must not be price-sorted", idx);
+            assert_eq!(q.pointer("/sort/indexed").and_then(|v| v.as_str()), Some("desc"));
+        } else {
+            assert!(is_price_sorted, "pass 1 slice {} must be price-sorted", idx);
+            assert_eq!(q.pointer("/sort/price").and_then(|v| v.as_str()), Some("asc"));
+            assert_eq!(
+                q.pointer("/query/filters/trade_filters/filters/price/min")
+                    .and_then(|v| v.as_i64()),
+                Some(5)
+            );
+        }
+        let cat = q
+            .pointer("/query/filters/type_filters/filters/category/option")
+            .and_then(|v| v.as_str());
+        if class == "Two Hand Swords" && cat == Some("weapon.twosword") {
+            saw_twosword = true;
+        }
+        if class == "Two Hand Maces" && cat == Some("weapon.twomace") {
+            saw_twomace = true;
+        }
+    }
+    assert!(saw_twosword, "expected Two Hand Swords slice");
+    assert!(saw_twomace, "expected Two Hand Maces slice");
+}
+
+#[test]
+fn can_background_harvest_gates_on_poesessid_activity_and_tokens() {
+    use poe2_price_core::{
+        KnnPredictor, NinjaPrices, PriceEngine, PriceThresholds, SearchConfig, StatDb, TradeClient,
+    };
+    let tmp = std::env::temp_dir().join(format!("poe2_harvest_gate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let trade = std::sync::Arc::new(TradeClient::with_options(None, None).unwrap());
+    let db = StatDb::from_json_str(r#"{"result":[]}"#).unwrap();
+    let eng = PriceEngine::new(
+        trade,
+        db,
+        NinjaPrices::empty("Test"),
+        KnnPredictor::load(tmp.join("obs.jsonl")),
+        "Test".into(),
+        SearchConfig::default(),
+        PriceThresholds::default(),
+        10,
+        tmp.clone(),
+    );
+
+    assert!(!eng.can_background_harvest(), "unsigned client must never harvest");
+    eng.trade.set_poesessid(Some("test_session_id_12345".into()));
+    assert!(
+        eng.can_background_harvest(),
+        "signed-in idle client with cold-start slot should allow initial probe"
+    );
+    eng.mark_user_activity();
+    assert!(
+        !eng.can_background_harvest(),
+        "active user session must pause background harvesting"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

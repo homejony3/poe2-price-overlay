@@ -53,6 +53,15 @@ impl Default for SearchConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridStatPart {
+    pub stat_id: String,
+    pub label: String,
+    pub value: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilterRow {
     pub stat_id: String,
     pub label: String,
@@ -64,6 +73,10 @@ pub struct FilterRow {
     pub kind: String,
     #[serde(default)]
     pub affix_tag: Option<String>,
+    #[serde(default)]
+    pub extra_stats: Vec<HybridStatPart>,
+    #[serde(default)]
+    pub mod_name: Option<String>,
 }
 
 const JUNK_PATTERNS: &[&str] = &[
@@ -72,8 +85,12 @@ const JUNK_PATTERNS: &[&str] = &[
     "light radius",
     "life per enemy hit",
     "mana per enemy hit",
+    "life per enemy killed",
+    "mana per enemy killed",
     "life on kill",
     "mana on kill",
+    "stun duration on enemies",
+    "reduced enemy stun threshold",
     "thorns",
 ];
 
@@ -94,9 +111,9 @@ pub fn max_useful_ilvl(item_class: &str) -> u32 {
     }
 }
 
-/// Returns true when a Normal/Magic item should be priced as a crafting base (EE2 exact preset).
+/// Returns true when a Normal/Magic item should be priced as a crafting base (PoE 2 endgame rules).
 pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
-    if item.sanctified {
+    if item.corrupted || item.mirrored || item.sanctified {
         return false;
     }
     let c = item.item_class.to_ascii_lowercase();
@@ -115,14 +132,20 @@ pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
             if c.contains("jewel") || has_exceptional_sockets(item) {
                 return true;
             }
-            let max_ilvl = max_useful_ilvl(&item.item_class);
-            if max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl.saturating_sub(15)) {
-                return true;
-            }
             if item.quality.unwrap_or(0) > 20 {
                 return true;
             }
-            if item.mods.iter().any(|m| m.tier.is_some_and(|t| t <= 2)) {
+            let max_ilvl = max_useful_ilvl(&item.item_class);
+            if max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl.saturating_sub(2)) {
+                return true;
+            }
+            if item.mods.iter().any(|m| {
+                m.tier.is_some_and(|t| t <= 2)
+                    && m.text.lines().any(|line| {
+                        !line.trim().is_empty()
+                            && !is_junk_stat(line, m.values.first().copied().unwrap_or(0.0))
+                    })
+            }) {
                 return true;
             }
             item.mods.iter().any(|m| {
@@ -560,11 +583,12 @@ pub fn build_query(
         query.insert("filters".to_string(), Value::Object(filters));
     }
 
-    // Stat filters.
+    // Stat filters (emit primary + any unified hybrid component stats).
     let active_filters: Vec<Value> = rows
         .iter()
         .filter(|r| r.enabled)
-        .map(|r| {
+        .flat_map(|r| {
+            let mut out = Vec::with_capacity(1 + r.extra_stats.len());
             let mut val_obj = Map::new();
             if let Some(opt) = &r.option {
                 val_obj.insert("option".to_string(), opt.clone());
@@ -576,11 +600,26 @@ pub fn build_query(
                     val_obj.insert("max".to_string(), json!(max));
                 }
             }
-            json!({
+            out.push(json!({
                 "id": r.stat_id,
                 "value": Value::Object(val_obj),
                 "disabled": false
-            })
+            }));
+            for es in &r.extra_stats {
+                let mut evo = Map::new();
+                if let Some(min) = es.min {
+                    evo.insert("min".to_string(), json!(min));
+                }
+                if let Some(max) = es.max {
+                    evo.insert("max".to_string(), json!(max));
+                }
+                out.push(json!({
+                    "id": es.stat_id,
+                    "value": Value::Object(evo),
+                    "disabled": false
+                }));
+            }
+            out
         })
         .collect();
 
@@ -671,6 +710,8 @@ fn build_default_rows(
                     enabled,
                     kind: m.kind.label().to_string(),
                     affix_tag: m.affix_tier_tag(),
+                    extra_stats: Vec::new(),
+                    mod_name: m.mod_name.clone(),
                 });
             }
         }
@@ -700,6 +741,8 @@ fn build_default_rows(
                     enabled: true,
                     kind: "pseudo".to_string(),
                     affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
                 });
                 row_tiers.push(None);
             }
@@ -715,6 +758,8 @@ fn build_default_rows(
                     enabled: true,
                     kind: "pseudo".to_string(),
                     affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
                 });
                 row_tiers.push(None);
             }
@@ -750,6 +795,8 @@ fn build_default_rows(
                     enabled: true,
                     kind: "pseudo".to_string(),
                     affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
                 });
                 row_tiers.push(None);
             }
@@ -767,6 +814,8 @@ fn build_default_rows(
                     enabled: true,
                     kind: "pseudo".to_string(),
                     affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
                 });
                 row_tiers.push(None);
             }
@@ -784,6 +833,8 @@ fn build_default_rows(
                     enabled: true,
                     kind: "pseudo".to_string(),
                     affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
                 });
                 row_tiers.push(None);
             }
@@ -809,7 +860,18 @@ fn build_default_rows(
             continue;
         }
 
+        struct MatchedComp {
+            stat_id: String,
+            label: String,
+            value: f64,
+            min: Option<f64>,
+            max: Option<f64>,
+            option: Option<Value>,
+            enabled: bool,
+        }
+
         let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
+        let mut comps: Vec<MatchedComp> = Vec::new();
         for (sm, line_text, line_ranges) in
             stats.match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
         {
@@ -858,7 +920,7 @@ fn build_default_rows(
                         | ModKind::Desecrated
                         | ModKind::Crafted => {
                             if has_any_tier {
-                                m.tier.is_some_and(|t| t <= 2)
+                                !junk && m.tier.is_some_and(|t| t <= 2)
                             } else {
                                 !junk
                             }
@@ -889,7 +951,7 @@ fn build_default_rows(
             let (eff_pct, tight) = if is_exact {
                 (100.0, true)
             } else if crafting_base && mode == SearchMode::Standard {
-                (98.0, true)
+                (90.0, true)
             } else if is_t1 && mode == SearchMode::Standard {
                 (92.0, true)
             } else {
@@ -902,6 +964,13 @@ fn build_default_rows(
                 (Some(lo), if mode == SearchMode::Broad { None } else { hi })
             } else if discrete {
                 (Some(val.floor()), Some(val.ceil()))
+            } else if crafting_base
+                && mode == SearchMode::Standard
+                && line_ranges.len() == 1
+                && line_ranges[0].0 > 0.0
+            {
+                // Crafting bases search the exact tier floor so high rolls still match all same-tier bases.
+                (Some(line_ranges[0].0.floor()), None)
             } else {
                 // De-scale catalyzed roll values in Standard so catalyzed jewelry compares against raw tiers.
                 let cat_q = item.quality.unwrap_or(0);
@@ -939,25 +1008,110 @@ fn build_default_rows(
                 (Some(min_v), max_v)
             };
 
-            let tag = m.affix_tier_tag();
-            if sm.option.is_none() {
+            comps.push(MatchedComp {
+                stat_id: sm.id,
+                label: line_text,
+                value: val,
+                min,
+                max,
+                option: sm.option,
+                enabled,
+            });
+        }
+
+        if comps.is_empty() {
+            continue;
+        }
+        let tag = m.affix_tier_tag();
+        let can_group = comps.len() >= 2
+            && comps.iter().all(|c| c.option.is_none())
+            && !comps
+                .iter()
+                .any(|c| rows.iter().any(|r| r.option.is_none() && r.stat_id == c.stat_id));
+        if can_group {
+            let mut it = comps.into_iter();
+            let first = it.next().unwrap();
+            let rest: Vec<MatchedComp> = it.collect();
+            let mut label_lines = vec![first.label];
+            let mut extra_stats = Vec::with_capacity(rest.len());
+            let mut any_enabled = first.enabled;
+            for c in rest {
+                any_enabled |= c.enabled;
+                label_lines.push(c.label.clone());
+                extra_stats.push(HybridStatPart {
+                    stat_id: c.stat_id,
+                    label: c.label,
+                    value: c.value,
+                    min: c.min,
+                    max: c.max,
+                });
+            }
+            rows.push(FilterRow {
+                stat_id: first.stat_id,
+                label: label_lines.join("\n"),
+                value: first.value,
+                min: first.min,
+                max: first.max,
+                option: first.option,
+                enabled: any_enabled,
+                kind: m.kind.label().to_string(),
+                affix_tag: tag,
+                extra_stats,
+                mod_name: m.mod_name.clone(),
+            });
+            row_tiers.push(m.tier);
+            continue;
+        }
+
+        for c in comps {
+            if c.option.is_none() {
                 if let Some(pos) = rows
                     .iter()
-                    .position(|r| r.option.is_none() && r.stat_id == sm.id)
+                    .position(|r| r.option.is_none() && r.stat_id == c.stat_id)
                 {
+                    // If the existing row was a unified hybrid affix, split its extra parts out
+                    // before summing the colliding stat_id (e.g. Bloodthirsty + Conqueror's).
+                    if !rows[pos].extra_stats.is_empty() {
+                        let detached = std::mem::take(&mut rows[pos].extra_stats);
+                        if let Some(first_line) = rows[pos].label.lines().next() {
+                            rows[pos].label = first_line.to_string();
+                        }
+                        let d_kind = rows[pos].kind.clone();
+                        let d_tag = rows[pos].affix_tag.clone();
+                        let d_name = rows[pos].mod_name.clone();
+                        let d_en = rows[pos].enabled;
+                        let d_tier = row_tiers[pos];
+                        for es in detached {
+                            rows.push(FilterRow {
+                                stat_id: es.stat_id,
+                                label: es.label,
+                                value: es.value,
+                                min: es.min,
+                                max: es.max,
+                                option: None,
+                                enabled: d_en,
+                                kind: d_kind.clone(),
+                                affix_tag: d_tag.clone(),
+                                extra_stats: Vec::new(),
+                                mod_name: d_name.clone(),
+                            });
+                            row_tiers.push(d_tier);
+                        }
+                    }
+
                     let existing = &mut rows[pos];
-                    existing.value += val;
+                    existing.value += c.value;
                     existing.min = (existing.value > 0.0)
                         .then(|| round_human_breakpoint(existing.value, pct, false));
                     existing.max = None;
-                    existing.enabled |= enabled;
-                    if let Some(new_tag) = tag {
+                    existing.enabled |= c.enabled;
+                    if let Some(ref new_tag) = tag {
                         match existing.affix_tag.as_mut() {
-                            Some(cur) if !cur.split('+').any(|t| t == new_tag) => {
+                            Some(cur) if !cur.split('+').any(|t| t == new_tag.as_str()) => {
                                 cur.push('+');
-                                cur.push_str(&new_tag);
+                                cur.push_str(new_tag);
                             }
-                            None => existing.affix_tag = Some(new_tag),
+                            None => existing.affix_tag = Some(new_tag.clone()),
                             _ => {}
                         }
                     }
@@ -971,15 +1125,17 @@ fn build_default_rows(
             }
 
             rows.push(FilterRow {
-                stat_id: sm.id,
-                label: line_text,
-                value: val,
-                min,
-                max,
-                option: sm.option,
-                enabled,
+                stat_id: c.stat_id,
+                label: c.label,
+                value: c.value,
+                min: c.min,
+                max: c.max,
+                option: c.option,
+                enabled: c.enabled,
                 kind: m.kind.label().to_string(),
-                affix_tag: tag,
+                affix_tag: tag.clone(),
+                extra_stats: Vec::new(),
+                mod_name: m.mod_name.clone(),
             });
             row_tiers.push(m.tier);
         }

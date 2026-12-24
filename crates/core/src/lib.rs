@@ -32,11 +32,11 @@ pub use normalizer::{lookup_socketable, normalize_listing_price, normalize_user_
 pub use observations::{ClassTrend, KnnPredictor, MarketModel, Observation, StatTrend, UniquePriceEntry};
 pub use parser::{parse_item_text, parse_item_text_with_bases, strip_markup, ParseError};
 pub use pricing::{
-    compute_recommendation, extract_item_features, filter_listing_pool, filters_loosened_vs_live,
-    listing_matches_filter, rarity_label, score_listing_similarity, PriceEngine, PriceResult,
-    PriceSource, PriceThresholds,
+    build_harvest_slice_query, compute_recommendation, extract_item_features, filter_listing_pool,
+    filters_loosened_vs_live, listing_matches_filter, rarity_label, score_listing_similarity,
+    PriceEngine, PriceResult, PriceSource, PriceThresholds,
 };
-pub use query::{build_query, is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, SearchConfig, SearchMode};
+pub use query::{build_query, is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, HybridStatPart, SearchConfig, SearchMode};
 pub use ratelimit::{RateLimitStatus, RateLimiter, RateLimiterSnapshot, RateRule};
 pub use stats::{app_data_dir, PseudoIds, StatDb, StatMatch, DEFAULT_USER_AGENT};
 pub use trade::{

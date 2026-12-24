@@ -51,7 +51,7 @@ impl Default for AppConfig {
             auto_price_session: true,
             auto_live_search: true,
             smart_live_refine: true,
-            background_harvest: false,
+            background_harvest: true,
             overlay_width: 780.0,
             overlay_height: 660.0,
             history_width: 220.0,

@@ -572,6 +572,16 @@ impl PriceEngine {
                             c.min = Some(round_human_breakpoint(min_v, 85.0, false));
                         }
                     }
+                    for es in &mut c.extra_stats {
+                        if !crate::query::is_discrete_tier_stat(&es.label) {
+                            es.max = None;
+                        }
+                        if let Some(min_v) = es.min {
+                            if min_v > 5.0 {
+                                es.min = Some(round_human_breakpoint(min_v, 85.0, false));
+                            }
+                        }
+                    }
                 }
                 c
             })
@@ -1088,7 +1098,7 @@ impl PriceEngine {
         }
     }
 
-    /// Seeds the local market trend DB by fetching 10 recent listings across 4 core gear categories + uniques.
+    /// Seeds the local market trend DB by fetching 10 recent Instant Buyout listings across 4 core gear categories + uniques.
     pub async fn sync_market_trends(&self) -> Result<(usize, usize), String> {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
         let targets: &[(&str, Value)] = &[
@@ -1096,7 +1106,7 @@ impl PriceEngine {
                 "Rings",
                 json!({
                     "query": {
-                        "status": { "option": "online" },
+                        "status": { "option": "securable" },
                         "filters": { "type_filters": { "filters": { "category": { "option": "accessory.ring" }, "rarity": { "option": "rare" } } } }
                     },
                     "sort": { "indexed": "desc" }
@@ -1106,7 +1116,7 @@ impl PriceEngine {
                 "Boots",
                 json!({
                     "query": {
-                        "status": { "option": "online" },
+                        "status": { "option": "securable" },
                         "filters": { "type_filters": { "filters": { "category": { "option": "armour.boots" }, "rarity": { "option": "rare" } } } }
                     },
                     "sort": { "indexed": "desc" }
@@ -1116,7 +1126,7 @@ impl PriceEngine {
                 "Bows",
                 json!({
                     "query": {
-                        "status": { "option": "online" },
+                        "status": { "option": "securable" },
                         "filters": { "type_filters": { "filters": { "category": { "option": "weapon.bow" }, "rarity": { "option": "rare" } } } }
                     },
                     "sort": { "indexed": "desc" }
@@ -1126,7 +1136,7 @@ impl PriceEngine {
                 "Body Armours",
                 json!({
                     "query": {
-                        "status": { "option": "online" },
+                        "status": { "option": "securable" },
                         "filters": { "type_filters": { "filters": { "category": { "option": "armour.chest" }, "rarity": { "option": "rare" } } } }
                     },
                     "sort": { "indexed": "desc" }
@@ -1136,7 +1146,7 @@ impl PriceEngine {
                 "Uniques",
                 json!({
                     "query": {
-                        "status": { "option": "online" },
+                        "status": { "option": "securable" },
                         "filters": { "type_filters": { "filters": { "rarity": { "option": "unique" } } } }
                     },
                     "sort": { "indexed": "desc" }
@@ -1152,11 +1162,17 @@ impl PriceEngine {
                 .search_and_fetch(&self.league, q, 10, &ninja_snap)
                 .await
             {
-                Ok((_search, listings)) => {
+                Ok((_search, mut listings)) => {
+                    for l in &mut listings {
+                        normalize_listing_price(l, &ninja_snap);
+                    }
                     let obs: Vec<Observation> = listings
                         .into_iter()
                         .filter_map(|l| {
-                            let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                            let price_ex = l
+                                .adjusted_price_ex
+                                .or(l.price_ex)
+                                .filter(|p| p.is_finite() && *p > 0.0)?;
                             Some(Observation {
                                 league: self.league.clone(),
                                 item_class: (*item_class).to_string(),
@@ -1185,75 +1201,84 @@ impl PriceEngine {
                 }
             }
         }
+        if added_total > 0 {
+            let obs_snap = self
+                .knn
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .observations()
+                .to_vec();
+            let sales_snap = self
+                .velocity
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .cleared_sales()
+                .to_vec();
+            let retrained = LocalMlModel::train(&obs_snap, &sales_snap);
+            *self.ml.write().unwrap_or_else(|e| e.into_inner()) = retrained;
+        }
         Ok((added_total, self.observation_count()))
     }
 
-    /// Politely harvests a single 10-listing market slice (yielding immediately to user activity).
+    /// True when signed in with POESESSID, idle >= 25s, under daily cap, and spare tokens allow polite harvesting.
+    pub fn can_background_harvest(&self) -> bool {
+        if !self.trade.has_poesessid() {
+            return false;
+        }
+        if self.seconds_since_user_activity() < 25 {
+            return false;
+        }
+        if self.fresh_observation_count(24) >= 2_500 {
+            return false;
+        }
+        let (search_st, fetch_st) = self.trade.rate_limit_status();
+        let search_ok = matches!(
+            search_st,
+            RateLimitStatus::Ready { spare_tokens, max_tokens }
+                if spare_tokens >= 3 || (max_tokens == 1 && spare_tokens >= 1)
+        );
+        let fetch_ok = matches!(
+            fetch_st,
+            RateLimitStatus::Ready { spare_tokens, max_tokens }
+                if spare_tokens >= 2 || (max_tokens == 1 && spare_tokens >= 1)
+        );
+        search_ok && fetch_ok
+    }
+
+    /// Politely harvests a single 10-listing Instant Buyout slice (yielding immediately to user activity).
     pub async fn harvest_one_slice(&self, slice_idx: usize) -> Result<(usize, usize), String> {
-        if self.seconds_since_user_activity() < 25 || self.trade.current_rate_limit_wait().is_some()
-        {
+        if !self.can_background_harvest() {
             return Ok((0, self.observation_count()));
         }
 
-        const SLICES: &[(&str, &str, bool)] = &[
-            ("Rings", "accessory.ring", false),
-            ("Amulets", "accessory.amulet", false),
-            ("Belts", "accessory.belt", false),
-            ("Boots", "armour.boots", false),
-            ("Gloves", "armour.gloves", false),
-            ("Helmets", "armour.helmet", false),
-            ("Body Armours", "armour.chest", false),
-            ("Bows", "weapon.bow", false),
-            ("Crossbows", "weapon.crossbow", false),
-            ("Wands", "weapon.wand", false),
-            ("Quarterstaves", "weapon.warstaff", false),
-            ("Uniques", "", true),
-        ];
-
-        let (item_class, cat, is_unique) = SLICES[slice_idx % SLICES.len()];
-        let high_tier_pass = (slice_idx / SLICES.len()) % 2 == 1;
-
-        let q = if is_unique {
-            json!({
-                "query": {
-                    "status": { "option": "online" },
-                    "filters": { "type_filters": { "filters": { "rarity": { "option": "unique" } } } }
-                },
-                "sort": { "indexed": "desc" }
-            })
-        } else if high_tier_pass {
-            json!({
-                "query": {
-                    "status": { "option": "online" },
-                    "filters": {
-                        "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } },
-                        "trade_filters": { "filters": { "price": { "min": 3, "option": "exalted" } } }
-                    }
-                },
-                "sort": { "indexed": "desc" }
-            })
-        } else {
-            json!({
-                "query": {
-                    "status": { "option": "online" },
-                    "filters": { "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } } }
-                },
-                "sort": { "indexed": "desc" }
-            })
-        };
-
+        let (item_class, is_price_sorted, q) = build_harvest_slice_query(slice_idx);
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
         match self
             .trade
             .search_and_fetch(&self.league, &q, 10, &ninja_snap)
             .await
         {
-            Ok((_search, listings)) => {
+            Ok((_search, mut listings)) => {
                 let now = Utc::now();
+                for l in &mut listings {
+                    normalize_listing_price(l, &ninja_snap);
+                }
+                let new_sales = if is_price_sorted {
+                    let q_key = format!("harvest::{}::{}::price_asc", self.league, item_class);
+                    self.velocity
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ingest_snapshot(&self.league, &q_key, item_class, &listings, now)
+                } else {
+                    Vec::new()
+                };
                 let obs: Vec<Observation> = listings
                     .into_iter()
                     .filter_map(|l| {
-                        let price_ex = l.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                        let price_ex = l
+                            .adjusted_price_ex
+                            .or(l.price_ex)
+                            .filter(|p| p.is_finite() && *p > 0.0)?;
                         Some(Observation {
                             league: self.league.clone(),
                             item_class: item_class.to_string(),
@@ -1273,11 +1298,97 @@ impl PriceEngine {
                 if !obs.is_empty() {
                     self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
                 }
+                if !new_sales.is_empty() || (added > 0 && slice_idx % 3 == 0) {
+                    let obs_snap = self
+                        .knn
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observations()
+                        .to_vec();
+                    let sales_snap = self
+                        .velocity
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cleared_sales()
+                        .to_vec();
+                    let retrained = LocalMlModel::train(&obs_snap, &sales_snap);
+                    *self.ml.write().unwrap_or_else(|e| e.into_inner()) = retrained;
+                }
                 Ok((added, self.observation_count()))
             }
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+/// Builds one background-harvest Trade2 query using Instant Buyout (`securable`) listings.
+/// Returns `(item_class, is_price_sorted, query_json)`.
+/// - Pass 0 (`indexed: desc`): fresh diverse buyouts for KNN + ML training (never fed into disappearance inference).
+/// - Pass 1 (`price: asc`, `min: 5 ex`): price-ordered buyout floor suitable for `VelocityTracker::ingest_snapshot`.
+pub fn build_harvest_slice_query(slice_idx: usize) -> (&'static str, bool, Value) {
+    const SLICES: &[(&str, &str, bool)] = &[
+        ("Rings", "accessory.ring", false),
+        ("Amulets", "accessory.amulet", false),
+        ("Belts", "accessory.belt", false),
+        ("Boots", "armour.boots", false),
+        ("Gloves", "armour.gloves", false),
+        ("Helmets", "armour.helmet", false),
+        ("Body Armours", "armour.chest", false),
+        ("Bows", "weapon.bow", false),
+        ("Crossbows", "weapon.crossbow", false),
+        ("Wands", "weapon.wand", false),
+        ("Quarterstaves", "weapon.warstaff", false),
+        ("Two Hand Swords", "weapon.twosword", false),
+        ("Two Hand Maces", "weapon.twomace", false),
+        ("Uniques", "", true),
+    ];
+
+    let (item_class, cat, is_unique) = SLICES[slice_idx % SLICES.len()];
+    let price_sorted_pass = (slice_idx / SLICES.len()) % 2 == 1;
+
+    let q = if is_unique {
+        if price_sorted_pass {
+            json!({
+                "query": {
+                    "status": { "option": "securable" },
+                    "filters": {
+                        "type_filters": { "filters": { "rarity": { "option": "unique" } } },
+                        "trade_filters": { "filters": { "price": { "min": 5, "option": "exalted" } } }
+                    }
+                },
+                "sort": { "price": "asc" }
+            })
+        } else {
+            json!({
+                "query": {
+                    "status": { "option": "securable" },
+                    "filters": { "type_filters": { "filters": { "rarity": { "option": "unique" } } } }
+                },
+                "sort": { "indexed": "desc" }
+            })
+        }
+    } else if price_sorted_pass {
+        json!({
+            "query": {
+                "status": { "option": "securable" },
+                "filters": {
+                    "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } },
+                    "trade_filters": { "filters": { "price": { "min": 5, "option": "exalted" } } }
+                }
+            },
+            "sort": { "price": "asc" }
+        })
+    } else {
+        json!({
+            "query": {
+                "status": { "option": "securable" },
+                "filters": { "type_filters": { "filters": { "category": { "option": cat }, "rarity": { "option": "rare" } } } }
+            },
+            "sort": { "indexed": "desc" }
+        })
+    };
+
+    (item_class, price_sorted_pass, q)
 }
 
 pub fn extract_item_features(
@@ -1548,12 +1659,27 @@ fn sum_listing_attr(listing: &Listing, target: &str) -> f64 {
     total
 }
 
-/// Checks whether a cached `Listing` satisfies a single UI `FilterRow` locally (0 API calls).
+/// Checks whether a cached `Listing` satisfies a single UI `FilterRow` (including hybrid extras).
 pub fn listing_matches_filter(listing: &Listing, row: &FilterRow) -> bool {
     if !row.enabled {
         return true;
     }
-    let sid = row.stat_id.as_str();
+    let primary_label = row.label.lines().next().unwrap_or(&row.label);
+    if !listing_matches_stat(listing, &row.stat_id, primary_label, row.min, row.max) {
+        return false;
+    }
+    row.extra_stats
+        .iter()
+        .all(|es| listing_matches_stat(listing, &es.stat_id, &es.label, es.min, es.max))
+}
+
+fn listing_matches_stat(
+    listing: &Listing,
+    sid: &str,
+    label: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> bool {
     let val_opt: Option<f64> = if let Some((_, v)) =
         listing.stat_values.iter().find(|(k, _)| k == sid)
     {
@@ -1599,7 +1725,7 @@ pub fn listing_matches_filter(listing: &Listing, row: &FilterRow) -> bool {
             .find(|(k, _)| k.split_once('.').map(|(_, r)| r).unwrap_or(k) == suffix)
             .map(|(_, v)| *v)
             .or_else(|| {
-                let low = row.label.to_ascii_lowercase();
+                let low = label.to_ascii_lowercase();
                 let canon = if low.contains("movement speed") {
                     Some("__ms")
                 } else if low.contains("to level of ") {
@@ -1618,18 +1744,18 @@ pub fn listing_matches_filter(listing: &Listing, row: &FilterRow) -> bool {
                     .map(|(_, v)| *v)
                     .filter(|&v| v > 0.0)
             })
-            .or_else(|| mod_text_fallback_value(listing, &row.label))
+            .or_else(|| mod_text_fallback_value(listing, label))
     };
 
     let Some(val) = val_opt else {
         return false;
     };
-    if let Some(min_v) = row.min {
+    if let Some(min_v) = min {
         if val + 1e-6 < min_v {
             return false;
         }
     }
-    if let Some(max_v) = row.max {
+    if let Some(max_v) = max {
         if val - 1e-6 > max_v {
             return false;
         }

@@ -319,6 +319,13 @@ impl TradeClient {
         *self.poesessid.write().unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
+    pub fn has_poesessid(&self) -> bool {
+        self.poesessid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     fn current_cookie(&self) -> Option<String> {
         self.poesessid
             .read()
@@ -508,6 +515,10 @@ impl TradeClient {
 
     pub fn search_spare_tokens(&self) -> usize {
         self.search_limiter.spare_tokens()
+    }
+
+    pub fn fetch_spare_tokens(&self) -> usize {
+        self.fetch_limiter.spare_tokens()
     }
 
     pub fn trade_url(league: &str, search_id: &str) -> String {
