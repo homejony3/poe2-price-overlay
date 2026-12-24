@@ -19,8 +19,11 @@ pub fn trade_category_for_item_class(item_class: &str) -> Option<&'static str> {
         "one hand axes" | "one hand axe" => Some("weapon.oneaxe"),
         "two hand axes" | "two hand axe" => Some("weapon.twoaxe"),
         "one hand swords" | "one hand sword" => Some("weapon.onesword"),
-        "two hand swords" | "two hand sword" => Some("weapon.twosword"),
+        "two hand swords" | "two hand sword" | "greatswords" | "greatsword" => {
+            Some("weapon.twosword")
+        }
         "talismans" | "talisman" => Some("weapon.talisman"),
+        "traps" | "trap" => Some("weapon.trap"),
 
         // Armour
         "helmets" | "helmet" => Some("armour.helmet"),
@@ -28,6 +31,9 @@ pub fn trade_category_for_item_class(item_class: &str) -> Option<&'static str> {
         "gloves" => Some("armour.gloves"),
         "boots" => Some("armour.boots"),
         "shields" | "shield" => Some("armour.shield"),
+        "tower shields" | "tower shield" => Some("armour.towershield"),
+        "crest shields" | "crest shield" => Some("armour.crestshield"),
+        "targes" | "targe" => Some("armour.targe"),
         "bucklers" | "buckler" => Some("armour.buckler"),
         "foci" | "focus" => Some("armour.focus"),
         "quivers" | "quiver" => Some("armour.quiver"),

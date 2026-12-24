@@ -1,4 +1,5 @@
 use crate::categories::trade_category_for_item_class;
+use crate::classifier::{classify_item, slot_mod_weight, ItemRoute};
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::stats::{PseudoGroup, StatDb};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,12 @@ pub struct SearchConfig {
     pub narrow_pct: f64,
     pub broad_pct: f64,
     pub listing_status: String,
+    #[serde(default = "default_true")]
+    pub use_pseudo: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SearchConfig {
@@ -35,7 +42,8 @@ impl Default for SearchConfig {
             standard_pct: 85.0,
             narrow_pct: 90.0,
             broad_pct: 70.0,
-            listing_status: "online".to_string(),
+            listing_status: "securable".to_string(),
+            use_pseudo: true,
         }
     }
 }
@@ -56,13 +64,119 @@ const JUNK_PATTERNS: &[&str] = &[
     "reduced attribute requirements",
     "increased attribute requirements",
     "light radius",
-    "stun threshold",
     "life per enemy hit",
     "mana per enemy hit",
     "life on kill",
     "mana on kill",
     "thorns",
 ];
+
+pub fn max_useful_ilvl(item_class: &str) -> u32 {
+    let c = item_class.to_ascii_lowercase();
+    if c.contains("wand") || c.contains("staff") || c.contains("stave") {
+        81
+    } else if c.contains("relic") {
+        80
+    } else if c.contains("tablet")
+        || c.contains("jewel")
+        || c.contains("waystone")
+        || c.contains("map")
+    {
+        1
+    } else {
+        82
+    }
+}
+
+/// Returns true when a Normal/Magic item should be priced as a crafting base (EE2 exact preset).
+pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
+    let c = item.item_class.to_ascii_lowercase();
+    if c.contains("flask")
+        || c.contains("charm")
+        || c.contains("tincture")
+        || c.contains("map")
+        || c.contains("waystone")
+        || c.contains("tablet")
+    {
+        return false;
+    }
+    match item.rarity {
+        Rarity::Normal => true,
+        Rarity::Magic => {
+            if c.contains("jewel") {
+                return true;
+            }
+            let max_ilvl = max_useful_ilvl(&item.item_class);
+            if max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl.saturating_sub(15)) {
+                return true;
+            }
+            if item.quality.unwrap_or(0) > 20 {
+                return true;
+            }
+            if item.mods.iter().any(|m| m.tier.is_some_and(|t| t <= 2)) {
+                return true;
+            }
+            item.mods.iter().any(|m| {
+                m.text.to_ascii_lowercase().contains("charm slot")
+                    && m.values.first().copied().unwrap_or(0.0) >= 2.0
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_exact_min_stat(label: &str, _stat_id: &str, value: f64) -> bool {
+    let l = label.to_ascii_lowercase();
+    if l.contains("charm slot")
+        || l.contains("use remaining")
+        || l.contains("uses remaining")
+        || l.contains("to level of ")
+        || l.contains("additional arrow")
+        || l.contains("additional projectile")
+        || l.contains("sockets")
+    {
+        return true;
+    }
+    value > 0.0 && value <= 5.0 && (value - value.round()).abs() < f64::EPSILON
+}
+
+fn is_redundant_local_weapon_mod(stat_text: &str) -> bool {
+    let l = stat_text.to_ascii_lowercase();
+    l.contains("(local)")
+        && (l.contains("increased physical damage")
+            || l.contains("increased attack speed")
+            || l.starts_with("adds # to # physical damage")
+            || l.starts_with("adds # to # fire damage")
+            || l.starts_with("adds # to # cold damage")
+            || l.starts_with("adds # to # lightning damage")
+            || l.starts_with("adds # to # chaos damage"))
+}
+
+fn is_redundant_local_armour_mod(stat_text: &str) -> bool {
+    let l = stat_text.to_ascii_lowercase();
+    l.contains("(local)")
+        && (l.contains("to armour")
+            || l.contains("to evasion rating")
+            || l.contains("to maximum energy shield")
+            || l.contains("increased armour")
+            || l.contains("increased evasion")
+            || l.contains("increased energy shield"))
+}
+
+fn has_standard_weapon_dps_filter(item: &ParsedItem) -> bool {
+    item.weapon_props
+        .as_ref()
+        .and_then(|w| w.dps())
+        .is_some_and(|d| d >= 25.0)
+}
+
+fn has_standard_armour_def_filter(item: &ParsedItem) -> bool {
+    item.armour_props.as_ref().is_some_and(|ap| {
+        ap.armour.is_some_and(|v| v >= 50.0)
+            || ap.evasion.is_some_and(|v| v >= 50.0)
+            || ap.energy_shield.is_some_and(|v| v >= 30.0)
+    })
+}
 
 pub fn is_junk_stat(label: &str, value: f64) -> bool {
     let low = label.to_ascii_lowercase();
@@ -75,60 +189,82 @@ pub fn is_junk_stat(label: &str, value: f64) -> bool {
     false
 }
 
-/// Importance ranking (lower is more important) for choosing top Broad filters.
-fn importance_rank(label: &str, stat_id: &str) -> u8 {
-    let l = label.to_ascii_lowercase();
-    if stat_id.starts_with("pseudo.pseudo_total_elemental_resistance")
-        || stat_id.starts_with("pseudo.pseudo_total_resistance")
-        || l.contains("resistance")
-    {
-        return 1;
+/// Rounds filter min values to human buyer breakpoints (multiples of 5 or 10).
+/// Uses tight floor() rounding for T1/near-perfect/exact crafting thresholds.
+pub fn round_human_breakpoint(val: f64, pct: f64, tight: bool) -> f64 {
+    let scaled = val * (pct / 100.0);
+    if scaled <= 0.0 {
+        return scaled.floor();
     }
-    if l.contains("maximum life") || l.contains("total maximum life") {
-        return 2;
+    if tight {
+        return scaled.floor().max(if val > 0.0 { 1.0 } else { 0.0 });
     }
-    if l.contains("movement speed") {
-        return 3;
+    if scaled >= 100.0 {
+        ((scaled / 10.0).floor() * 10.0).max(10.0)
+    } else if scaled >= 20.0 {
+        ((scaled / 5.0).floor() * 5.0).max(5.0)
+    } else {
+        scaled.floor().max(if val > 0.0 { 1.0 } else { 0.0 })
     }
-    if l.contains("to level of all") || l.contains("to level of ") {
-        return 4;
-    }
-    if l.contains("increased physical damage")
-        || l.contains("increased spell damage")
-        || l.contains("increased elemental damage")
-        || l.contains("adds ")
-    {
-        return 5;
-    }
-    if l.contains("critical") {
-        return 6;
-    }
-    if l.contains("attack speed") || l.contains("cast speed") {
-        return 7;
-    }
-    if l.contains("energy shield") || l.contains("armour") || l.contains("evasion") {
-        return 8;
-    }
-    if stat_id.contains("attribute")
-        || l.contains("strength")
-        || l.contains("dexterity")
-        || l.contains("intelligence")
-    {
-        return 9;
-    }
-    50
 }
 
-fn round_filter_val(val: f64, pct: f64) -> f64 {
-    let scaled = val * (pct / 100.0);
-    if scaled >= 0.0 {
-        scaled.floor().max(if val > 0.0 { 1.0 } else { 0.0 })
-    } else {
-        // For negative stats (e.g. -15% reduced attr req), leave some slack toward 0?
-        // Actually `min` on an increased stat of `-15` scaled at 90% would be `-13.5` (less negative = stricter),
-        // so multiply by larger factor or leave as ceil for min. Keeping scaled floor is simple and safe.
-        scaled.floor()
+/// Estimates query complexity against GGG's unauthenticated ~100 weight ceiling
+/// and disables lowest slot-weighted non-implicit filters if needed.
+pub fn enforce_complexity_budget(rows: &mut [FilterRow], item_class: &str) {
+    const MAX_COMPLEXITY: usize = 90;
+    let base_cost = 15usize;
+    let row_cost = |r: &FilterRow| -> usize {
+        if r.kind == "pseudo" {
+            15
+        } else {
+            10
+        }
+    };
+    loop {
+        let total: usize = base_cost
+            + rows
+                .iter()
+                .filter(|r| r.enabled)
+                .map(row_cost)
+                .sum::<usize>();
+        if total <= MAX_COMPLEXITY {
+            break;
+        }
+        let drop_idx = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.enabled && r.kind != "implicit")
+            .min_by(|(_, a), (_, b)| {
+                let wa = slot_mod_weight(item_class, &a.label, &a.stat_id);
+                let wb = slot_mod_weight(item_class, &b.label, &b.stat_id);
+                wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i);
+        match drop_idx {
+            Some(i) => rows[i].enabled = false,
+            None => break,
+        }
     }
+}
+
+fn is_count_slot(item_class: &str) -> bool {
+    let c = item_class.to_ascii_lowercase();
+    c.contains("bow")
+        || c.contains("crossbow")
+        || c.contains("wand")
+        || c.contains("staff")
+        || c.contains("stave")
+        || c.contains("sceptre")
+        || c.contains("sword")
+        || c.contains("axe")
+        || c.contains("mace")
+        || c.contains("spear")
+        || c.contains("dagger")
+        || c.contains("claw")
+        || c.contains("flail")
+        || c.contains("talisman")
+        || c.contains("amulet")
+        || c.contains("jewel")
 }
 
 /// Builds a trade2 search JSON body and the editable `Vec<FilterRow>`.
@@ -145,11 +281,13 @@ pub fn build_query(
         SearchMode::Narrow => cfg.narrow_pct,
     };
 
-    let rows = overrides.unwrap_or_else(|| build_default_rows(item, stats, mode, pct));
+    let mut rows = overrides
+        .unwrap_or_else(|| build_default_rows(item, stats, mode, pct, cfg.use_pseudo));
+    enforce_complexity_budget(&mut rows, &item.item_class);
 
     let mut query = Map::new();
     let status = if cfg.listing_status.trim().is_empty() {
-        "online"
+        "securable"
     } else {
         cfg.listing_status.trim()
     };
@@ -160,6 +298,17 @@ pub fn build_query(
     let mut type_f = Map::new();
     let mut misc_f = Map::new();
     let mut equip_f = Map::new();
+    let mut map_f = Map::new();
+    let mut trade_f = Map::new();
+    trade_f.insert("collapse".to_string(), json!({ "option": "true" }));
+
+    if let Some(tier) = item.map_tier {
+        map_f.insert("map_tier".to_string(), json!({ "min": tier, "max": tier }));
+    }
+
+    let route = classify_item(item);
+    let crafting_base = mode != SearchMode::Broad && route == ItemRoute::CraftingBase;
+    let max_ilvl = max_useful_ilvl(&item.item_class);
 
     match item.rarity {
         Rarity::Unique => {
@@ -182,8 +331,11 @@ pub fn build_query(
             }
         }
         _ => {
-            // Rare / Magic / Normal / Other gear.
-            if mode == SearchMode::Broad {
+            // WearableRare in Broad/Standard searches by category (e.g. ALL Two-Handed Swords).
+            // CraftingBase and Narrow search by exact base type.
+            let use_category =
+                mode == SearchMode::Broad || (route == ItemRoute::WearableRare && mode == SearchMode::Standard);
+            if use_category {
                 if let Some(cat) = trade_category_for_item_class(&item.item_class) {
                     type_f.insert("category".to_string(), json!({ "option": cat }));
                 } else if !item.base_type.is_empty() {
@@ -193,23 +345,92 @@ pub fn build_query(
                 query.insert("type".to_string(), json!(item.base_type));
             }
 
-            type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+            if crafting_base {
+                let r_opt = match item.rarity {
+                    Rarity::Normal => "normal",
+                    Rarity::Magic => "magic",
+                    _ => "nonunique",
+                };
+                type_f.insert("rarity".to_string(), json!({ "option": r_opt }));
+                if let Some(ilvl) = item.ilvl {
+                    if max_ilvl > 1 && ilvl >= max_ilvl.saturating_sub(15) {
+                        type_f.insert("ilvl".to_string(), json!({ "min": ilvl.min(max_ilvl) }));
+                    }
+                }
+                if !item.is_fractured && !item.mods.iter().any(|m| m.kind == ModKind::Fractured) {
+                    misc_f.insert("fractured_item".to_string(), json!({ "option": "false" }));
+                }
+            } else {
+                type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+            }
 
             if item.corrupted {
                 misc_f.insert("corrupted".to_string(), json!({ "option": "true" }));
             } else {
                 misc_f.insert("corrupted".to_string(), json!({ "option": "false" }));
             }
+            if item.mirrored {
+                misc_f.insert("mirrored".to_string(), json!({ "option": "true" }));
+            } else {
+                misc_f.insert("mirrored".to_string(), json!({ "option": "false" }));
+            }
+
+            // Exceptional quality (>20%) on non-Rare gear is valuable even in Standard mode.
+            if mode == SearchMode::Standard && item.rarity != Rarity::Rare {
+                if let Some(q) = item.quality {
+                    if q > 20 {
+                        type_f.insert("quality".to_string(), json!({ "min": q }));
+                    }
+                }
+            }
+
+            if mode == SearchMode::Standard && !crafting_base {
+                if let Some(ref wp) = item.weapon_props {
+                    if let Some(dps) = wp.dps() {
+                        let pdps = wp.pdps().unwrap_or(0.0);
+                        let edps = wp.edps().unwrap_or(0.0);
+                        let mut set_split = false;
+                        if pdps >= 20.0 && pdps >= 0.45 * dps {
+                            equip_f.insert("pdps".to_string(), json!({ "min": (pdps * pct / 100.0).floor() }));
+                            set_split = true;
+                        }
+                        if edps >= 20.0 && edps >= 0.45 * dps {
+                            equip_f.insert("edps".to_string(), json!({ "min": (edps * pct / 100.0).floor() }));
+                            set_split = true;
+                        }
+                        if !set_split && dps >= 25.0 {
+                            equip_f.insert("dps".to_string(), json!({ "min": (dps * pct / 100.0).floor() }));
+                        }
+                    }
+                }
+                if let Some(ref ap) = item.armour_props {
+                    if let Some(ar) = ap.armour {
+                        if ar >= 50.0 {
+                            equip_f.insert("ar".to_string(), json!({ "min": (ar * pct / 100.0).floor() }));
+                        }
+                    }
+                    if let Some(ev) = ap.evasion {
+                        if ev >= 50.0 {
+                            equip_f.insert("ev".to_string(), json!({ "min": (ev * pct / 100.0).floor() }));
+                        }
+                    }
+                    if let Some(es) = ap.energy_shield {
+                        if es >= 30.0 {
+                            equip_f.insert("es".to_string(), json!({ "min": (es * pct / 100.0).floor() }));
+                        }
+                    }
+                }
+            }
 
             if mode == SearchMode::Narrow {
-                if matches!(item.rarity, Rarity::Normal | Rarity::Magic) {
+                if matches!(item.rarity, Rarity::Normal | Rarity::Magic) && !type_f.contains_key("ilvl") {
                     if let Some(ilvl) = item.ilvl {
-                        misc_f.insert("ilvl".to_string(), json!({ "min": ilvl.saturating_sub(2) }));
+                        type_f.insert("ilvl".to_string(), json!({ "min": ilvl.saturating_sub(2) }));
                     }
                 }
                 if let Some(q) = item.quality {
                     if q >= 10 {
-                        misc_f.insert("quality".to_string(), json!({ "min": q }));
+                        type_f.insert("quality".to_string(), json!({ "min": q }));
                     }
                 }
                 if item.sockets > 0 {
@@ -262,6 +483,12 @@ pub fn build_query(
     if !equip_f.is_empty() {
         filters.insert("equipment_filters".to_string(), json!({ "filters": equip_f }));
     }
+    if !map_f.is_empty() {
+        filters.insert("map_filters".to_string(), json!({ "filters": map_f }));
+    }
+    if !trade_f.is_empty() {
+        filters.insert("trade_filters".to_string(), json!({ "filters": trade_f }));
+    }
     if !filters.is_empty() {
         query.insert("filters".to_string(), Value::Object(filters));
     }
@@ -291,8 +518,17 @@ pub fn build_query(
         .collect();
 
     if !active_filters.is_empty() {
-        let stats_block = if mode == SearchMode::Broad && active_filters.len() >= 2 {
-            let min_count = (active_filters.len() - 1).max(1);
+        let use_count_group = (mode == SearchMode::Broad && active_filters.len() >= 2)
+            || (mode == SearchMode::Standard
+                && route == ItemRoute::WearableRare
+                && is_count_slot(&item.item_class)
+                && active_filters.len() >= 4);
+        let stats_block = if use_count_group {
+            let min_count = if mode == SearchMode::Broad {
+                (active_filters.len() - 1).max(1)
+            } else {
+                (active_filters.len() - 1).max(2)
+            };
             json!([{
                 "type": "count",
                 "value": { "min": min_count },
@@ -320,6 +556,7 @@ fn build_default_rows(
     stats: &StatDb,
     mode: SearchMode,
     pct: f64,
+    allow_pseudo: bool,
 ) -> Vec<FilterRow> {
     if matches!(item.rarity, Rarity::Currency | Rarity::Gem) {
         return Vec::new();
@@ -340,7 +577,7 @@ fn build_default_rows(
                     stat_id: sm.id,
                     label: m.text.replace('\n', " / "),
                     value: avg,
-                    min: (avg > 0.0).then(|| round_filter_val(avg, pct)),
+                    min: (avg > 0.0).then(|| round_human_breakpoint(avg, pct, true)),
                     max: None,
                     option: sm.option,
                     enabled,
@@ -352,9 +589,46 @@ fn build_default_rows(
     }
 
     let mut rows: Vec<FilterRow> = Vec::new();
+    let route = classify_item(item);
+    let crafting_base = mode != SearchMode::Broad && route == ItemRoute::CraftingBase;
+    let has_any_tier = item
+        .mods
+        .iter()
+        .any(|m| m.kind == ModKind::Explicit && m.tier.is_some());
 
-    // Standard & Broad collapse resistances and attributes into pseudo totals.
-    let use_pseudos = mode != SearchMode::Narrow;
+    // Add Open Affix filter for Rare crafting bases.
+    if crafting_base && item.rarity == Rarity::Rare && mode != SearchMode::Broad {
+        if item.open_prefixes > 0 {
+            if let Some(id) = &stats.pseudo.empty_prefix {
+                rows.push(FilterRow {
+                    stat_id: id.clone(),
+                    label: "# Empty Prefix Modifiers".to_string(),
+                    value: item.open_prefixes as f64,
+                    min: Some(1.0),
+                    max: None,
+                    option: None,
+                    enabled: true,
+                    kind: "pseudo".to_string(),
+                });
+            }
+        } else if item.open_suffixes > 0 {
+            if let Some(id) = &stats.pseudo.empty_suffix {
+                rows.push(FilterRow {
+                    stat_id: id.clone(),
+                    label: "# Empty Suffix Modifiers".to_string(),
+                    value: item.open_suffixes as f64,
+                    min: Some(1.0),
+                    max: None,
+                    option: None,
+                    enabled: true,
+                    kind: "pseudo".to_string(),
+                });
+            }
+        }
+    }
+
+    // Standard & Broad collapse resistances and attributes into pseudo totals (when enabled).
+    let use_pseudos = allow_pseudo && mode != SearchMode::Narrow && !crafting_base;
     let pseudos = if use_pseudos {
         stats.pseudo_totals(item)
     } else {
@@ -371,9 +645,9 @@ fn build_default_rows(
                 has_ele_res_pseudo = true;
                 rows.push(FilterRow {
                     stat_id: id.clone(),
-                    label: format!("+#% total Elemental Resistance"),
+                    label: "+#% total Elemental Resistance".to_string(),
                     value: v,
-                    min: Some(round_filter_val(v, pct)),
+                    min: Some(round_human_breakpoint(v, pct, false)),
                     max: None,
                     option: None,
                     enabled: true,
@@ -386,9 +660,9 @@ fn build_default_rows(
                 has_chaos_res_pseudo = true;
                 rows.push(FilterRow {
                     stat_id: id.clone(),
-                    label: format!("+#% total to Chaos Resistance"),
+                    label: "+#% total to Chaos Resistance".to_string(),
                     value: v,
-                    min: Some(round_filter_val(v, pct)),
+                    min: Some(round_human_breakpoint(v, pct, false)),
                     max: None,
                     option: None,
                     enabled: true,
@@ -403,7 +677,7 @@ fn build_default_rows(
                     stat_id: id.clone(),
                     label: "+# total to Attributes".to_string(),
                     value: v,
-                    min: Some(round_filter_val(v, pct)),
+                    min: Some(round_human_breakpoint(v, pct, false)),
                     max: None,
                     option: None,
                     enabled: true,
@@ -440,18 +714,60 @@ fn build_default_rows(
         if let Some(sm) = stats.match_mod(m, &item.item_class) {
             let val = primary_value(&sm.values);
             let junk = is_junk_stat(&m.text, val) || is_junk_stat(&sm.text, val);
-            let fixed_implicit = m.kind == ModKind::Implicit
-                && (m.ranges.is_empty()
-                    || m.ranges.iter().all(|(lo, hi)| (lo - hi).abs() < f64::EPSILON));
-            let enabled = match mode {
-                SearchMode::Narrow => true,
-                SearchMode::Standard => !junk && !fixed_implicit,
-                SearchMode::Broad => !junk && m.kind != ModKind::Implicit,
+            let is_charm_slot = m.text.to_ascii_lowercase().contains("charm slot");
+            let has_range = !m.ranges.is_empty()
+                && !m.ranges.iter().all(|(lo, hi)| (lo - hi).abs() < f64::EPSILON);
+            let fixed_implicit = m.kind == ModKind::Implicit && !has_range && !is_charm_slot;
+            let skip_local_weapon = mode == SearchMode::Standard
+                && !crafting_base
+                && m.kind != ModKind::Implicit
+                && has_standard_weapon_dps_filter(item)
+                && is_redundant_local_weapon_mod(&sm.text);
+            let skip_local_armour = mode == SearchMode::Standard
+                && !crafting_base
+                && m.kind != ModKind::Implicit
+                && has_standard_armour_def_filter(item)
+                && is_redundant_local_armour_mod(&sm.text);
+            let enabled = if crafting_base {
+                match mode {
+                    SearchMode::Narrow => true,
+                    SearchMode::Standard => match m.kind {
+                        ModKind::Implicit => !junk && (has_range || is_charm_slot),
+                        ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated => {
+                            if has_any_tier {
+                                m.tier.is_some_and(|t| t <= 2)
+                            } else {
+                                !junk
+                            }
+                        }
+                        _ => !junk,
+                    },
+                    SearchMode::Broad => !junk && m.kind != ModKind::Implicit,
+                }
+            } else {
+                match mode {
+                    SearchMode::Narrow => true,
+                    SearchMode::Standard => {
+                        !junk && !fixed_implicit && !skip_local_weapon && !skip_local_armour
+                    }
+                    SearchMode::Broad => !junk && m.kind != ModKind::Implicit,
+                }
+            };
+            let is_exact = is_exact_min_stat(&m.text, &sm.id, val);
+            let is_t1 = m.tier == Some(1);
+            let (eff_pct, tight) = if is_exact {
+                (100.0, true)
+            } else if crafting_base && mode == SearchMode::Standard {
+                (98.0, true)
+            } else if is_t1 && mode == SearchMode::Standard {
+                (92.0, true)
+            } else {
+                (pct, false)
             };
             let min = if sm.option.is_some() {
                 None
             } else if !sm.values.is_empty() && val > 0.0 {
-                Some(round_filter_val(val, pct))
+                Some(round_human_breakpoint(val, eff_pct, tight))
             } else {
                 None
             };
@@ -468,17 +784,22 @@ fn build_default_rows(
         }
     }
 
-    if matches!(mode, SearchMode::Broad | SearchMode::Standard) {
-        // Keep only the top 4 non-junk filters enabled by default so Standard rarely 0-matches.
-        let mut ranked: Vec<(usize, u8)> = rows
+    if !crafting_base && matches!(mode, SearchMode::Broad | SearchMode::Standard) {
+        // Keep top 4-5 slot-weighted filters (up to 5 on count-group slots so count has choices).
+        let cap = if mode == SearchMode::Standard && is_count_slot(&item.item_class) {
+            5
+        } else {
+            4
+        };
+        let mut ranked: Vec<(usize, f64)> = rows
             .iter()
             .enumerate()
             .filter(|(_, r)| r.enabled)
-            .map(|(idx, r)| (idx, importance_rank(&r.label, &r.stat_id)))
+            .map(|(idx, r)| (idx, slot_mod_weight(&item.item_class, &r.label, &r.stat_id)))
             .collect();
-        ranked.sort_by_key(|&(_, rank)| rank);
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         for (i, &(idx, _)) in ranked.iter().enumerate() {
-            rows[idx].enabled = i < 4;
+            rows[idx].enabled = i < cap;
         }
     }
 

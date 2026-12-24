@@ -113,6 +113,8 @@ pub struct PseudoIds {
     pub intelligence: Option<String>,
     pub all_attributes: Option<String>,
     pub total_attributes: Option<String>,
+    pub empty_prefix: Option<String>,
+    pub empty_suffix: Option<String>,
 }
 
 /// Zero-regex O(1) template index for PoE2 Trade2 stat definitions.
@@ -120,6 +122,7 @@ pub struct PseudoIds {
 #[derive(Debug, Clone)]
 pub struct StatDb {
     by_type_template: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>>,
+    by_type_singular: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>>,
     options_by_type: HashMap<String, Vec<OptionStatEntry>>,
     pub pseudo: PseudoIds,
     pub base_types: Vec<String>,
@@ -133,6 +136,8 @@ impl StatDb {
     pub fn from_json_str(stats_json: &str) -> Result<Self, StatsError> {
         let parsed: ApiResponse<StatGroup> = serde_json::from_str(stats_json)?;
         let mut by_type_template: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>> =
+            HashMap::new();
+        let mut by_type_singular: HashMap<String, HashMap<String, Vec<StatTemplateEntry>>> =
             HashMap::new();
         let mut options_by_type: HashMap<String, Vec<OptionStatEntry>> = HashMap::new();
         let mut pseudo = PseudoIds::default();
@@ -170,6 +175,10 @@ impl StatDb {
                         pseudo.all_attributes = Some(entry.id.clone());
                     } else if t == "+# total to attributes" {
                         pseudo.total_attributes = Some(entry.id.clone());
+                    } else if entry.id == "pseudo.pseudo_number_of_empty_prefix_mods" {
+                        pseudo.empty_prefix = Some(entry.id.clone());
+                    } else if entry.id == "pseudo.pseudo_number_of_empty_suffix_mods" {
+                        pseudo.empty_suffix = Some(entry.id.clone());
                     }
                 }
 
@@ -204,22 +213,31 @@ impl StatDb {
                     }
                 } else {
                     let norm_key = normalize_template_key(&clean_pattern);
+                    let sing_key = singularize_template(&norm_key);
+                    let tpl_entry = StatTemplateEntry {
+                        id: entry.id,
+                        text: entry.text,
+                        is_local,
+                    };
                     by_type_template
-                        .entry(stat_type)
+                        .entry(stat_type.clone())
                         .or_default()
                         .entry(norm_key)
                         .or_default()
-                        .push(StatTemplateEntry {
-                            id: entry.id,
-                            text: entry.text,
-                            is_local,
-                        });
+                        .push(tpl_entry.clone());
+                    by_type_singular
+                        .entry(stat_type)
+                        .or_default()
+                        .entry(sing_key)
+                        .or_default()
+                        .push(tpl_entry);
                 }
             }
         }
 
         Ok(Self {
             by_type_template,
+            by_type_singular,
             options_by_type,
             pseudo,
             base_types: Vec::new(),
@@ -394,8 +412,18 @@ impl StatDb {
             }
         }
 
-        // O(1) exact template lookup.
-        if let Some(bucket) = self.by_type_template.get(category).and_then(|m| m.get(&template)) {
+        // O(1) exact template lookup, then case-insensitive singular fallback (e.g. "Charm Slots" -> "Charm Slot").
+        let bucket = self
+            .by_type_template
+            .get(category)
+            .and_then(|m| m.get(&template))
+            .or_else(|| {
+                let sing = singularize_template(&template);
+                self.by_type_singular
+                    .get(category)
+                    .and_then(|m| m.get(&sing))
+            });
+        if let Some(bucket) = bucket {
             if !bucket.is_empty() {
                 let best = bucket
                     .iter()
@@ -479,7 +507,10 @@ impl StatDb {
                     continue;
                 };
 
-                if low.contains("to all elemental resistances") {
+                if low.contains("to all resistances") {
+                    all_ele += val;
+                    chaos += val;
+                } else if low.contains("to all elemental resistances") {
                     all_ele += val;
                 } else if low.contains("to fire and cold resistances") {
                     fire += val;
@@ -490,6 +521,15 @@ impl StatDb {
                 } else if low.contains("to cold and lightning resistances") {
                     cold += val;
                     light += val;
+                } else if low.contains("to fire and chaos resistances") {
+                    fire += val;
+                    chaos += val;
+                } else if low.contains("to cold and chaos resistances") {
+                    cold += val;
+                    chaos += val;
+                } else if low.contains("to lightning and chaos resistances") {
+                    light += val;
+                    chaos += val;
                 } else if low.contains("to fire resistance") && !low.contains("maximum fire") {
                     fire += val;
                 } else if low.contains("to cold resistance") && !low.contains("maximum cold") {
@@ -536,6 +576,14 @@ impl StatDb {
         let tot_int = int_v + all_attr;
         let tot_attrs = tot_str + tot_dex + tot_int;
 
+        // PoE2 grants +2 maximum Life per Strength and +2 maximum Mana per Intelligence.
+        if life > 0.0 && tot_str > 0.0 {
+            life += 2.0 * tot_str;
+        }
+        if mana > 0.0 && tot_int > 0.0 {
+            mana += 2.0 * tot_int;
+        }
+
         let mut insert_if = |opt_id: &Option<String>, val: f64| {
             if val > 0.0 {
                 if let Some(id) = opt_id {
@@ -566,7 +614,8 @@ impl StatDb {
         if low.contains('\n') {
             return None;
         }
-        if low.contains("to all elemental resistances")
+        if low.contains("to all resistances")
+            || low.contains("to all elemental resistances")
             || (low.contains("to fire resistance") && !low.contains("maximum fire"))
             || (low.contains("to cold resistance") && !low.contains("maximum cold"))
             || (low.contains("to lightning resistance") && !low.contains("maximum lightning"))
@@ -574,6 +623,9 @@ impl StatDb {
             || low.contains("to fire and cold resistances")
             || low.contains("to fire and lightning resistances")
             || low.contains("to cold and lightning resistances")
+            || low.contains("to fire and chaos resistances")
+            || low.contains("to cold and chaos resistances")
+            || low.contains("to lightning and chaos resistances")
         {
             return Some(PseudoGroup::Resistance);
         }
@@ -608,6 +660,42 @@ fn strip_local_marker(text: &str) -> (String, bool) {
 /// Normalizes a stat template (`+#` -> `#`, `\r\n` -> `\n`).
 fn normalize_template_key(pattern: &str) -> String {
     pattern.trim().replace("\r\n", "\n").replace("+#", "#")
+}
+
+/// Lowercases a template and singularizes simple ASCII plural nouns (`Slots` -> `Slot`, `Enemies` -> `Enemy`).
+fn singularize_template(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut word = String::new();
+    let flush = |w: &mut String, dest: &mut String| {
+        if w.is_empty() {
+            return;
+        }
+        let low = w.to_ascii_lowercase();
+        if low.len() >= 4 && low.ends_with("ies") {
+            dest.push_str(&low[..low.len() - 3]);
+            dest.push('y');
+        } else if low.len() >= 4
+            && low.ends_with('s')
+            && !low.ends_with("ss")
+            && !low.ends_with("us")
+            && !low.ends_with("is")
+        {
+            dest.push_str(&low[..low.len() - 1]);
+        } else {
+            dest.push_str(&low);
+        }
+        w.clear();
+    };
+    for ch in template.chars() {
+        if ch.is_ascii_alphabetic() {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 /// Fast single-pass scanner converting numeric literals to `#` while collecting their values.

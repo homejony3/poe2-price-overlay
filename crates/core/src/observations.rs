@@ -493,6 +493,10 @@ impl KnnPredictor {
         self.observations.len()
     }
 
+    pub fn observations(&self) -> &[Observation] {
+        &self.observations
+    }
+
     pub fn fresh_observation_count(&self, hours: i64) -> usize {
         let cutoff = Utc::now() - Duration::hours(hours);
         self.observations
@@ -633,11 +637,19 @@ impl KnnPredictor {
                 return (
                     PriceEstimate {
                         quick_sell_ex: entry.quick_ex,
+                        fair_low_ex: entry.quick_ex,
                         list_price_ex: entry.list_ex,
                         high_ex: entry.high_ex,
                         n_raw: entry.n_samples,
                         n_used: entry.n_samples,
                         confidence: conf,
+                        confidence_pct: match conf {
+                            Confidence::High => 80,
+                            Confidence::Medium => 55,
+                            Confidence::Low => 30,
+                            Confidence::None => 0,
+                        },
+                        stale_count: 0,
                         notes: vec![format!(
                             "Instant local unique trend ({} listings)",
                             entry.n_samples
@@ -705,11 +717,19 @@ impl KnnPredictor {
                 (
                     PriceEstimate {
                         quick_sell_ex: quick,
+                        fair_low_ex: quick,
                         list_price_ex: list,
                         high_ex: high,
                         n_raw: a.count,
                         n_used: a.count,
                         confidence: conf,
+                        confidence_pct: match conf {
+                            Confidence::High => 78,
+                            Confidence::Medium => 55,
+                            Confidence::Low => 35,
+                            Confidence::None => 0,
+                        },
+                        stale_count: 0,
                         notes: vec![format!(
                             "Instant local model ({} similar listings)",
                             a.count
@@ -727,11 +747,14 @@ impl KnnPredictor {
                 (
                     PriceEstimate {
                         quick_sell_ex: b_ex * 0.75,
+                        fair_low_ex: b_ex * 0.85,
                         list_price_ex: b_ex,
                         high_ex: b_ex * 1.35,
                         n_raw: b_n,
                         n_used: b_n,
                         confidence: conf,
+                        confidence_pct: if conf == Confidence::Medium { 50 } else { 30 },
+                        stale_count: 0,
                         notes: vec![format!("Instant log-price model ({} class listings)", b_n)],
                     },
                     "Local Trend (Ridge model)".to_string(),
@@ -740,6 +763,7 @@ impl KnnPredictor {
             (Some(a), None) => (
                 PriceEstimate {
                     quick_sell_ex: a.quick_ex,
+                    fair_low_ex: a.quick_ex,
                     list_price_ex: a.list_ex,
                     high_ex: a.high_ex,
                     n_raw: a.count,
@@ -749,6 +773,8 @@ impl KnnPredictor {
                     } else {
                         Confidence::Low
                     },
+                    confidence_pct: if a.count >= 5 { 52 } else { 32 },
+                    stale_count: 0,
                     notes: vec![format!(
                         "Instant local trend ({} similar listings)",
                         a.count
@@ -761,11 +787,14 @@ impl KnnPredictor {
                 (
                     PriceEstimate {
                         quick_sell_ex: (score * 0.7).max(0.3),
+                        fair_low_ex: (score * 0.75).max(0.3),
                         list_price_ex: score,
                         high_ex: score * 1.5,
                         n_raw: 0,
                         n_used: 0,
                         confidence: Confidence::Low,
+                        confidence_pct: 20,
+                        stale_count: 0,
                         notes: vec!["Instant estimate (PoE2 priors — building local DB)".to_string()],
                     },
                     "PoE2 market priors".to_string(),

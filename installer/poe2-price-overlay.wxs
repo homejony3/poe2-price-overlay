@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="PoE2 Price Overlay"
+           Language="1033"
+           Version="0.1.0"
+           Manufacturer="homejony3"
+           UpgradeCode="6F7B6C89-3B74-4A72-9C7C-34B05D1D91A1">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Platform="x64"
+             Description="Native Rust price-checking overlay for Path of Exile 2" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PoE2 Price Overlay is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="DivineOrb.ico" SourceFile="..\crates\app\assets\divine_orb.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DivineOrb.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/homejony3/poe2-price-overlay" />
+    <WixVariable Id="WixUILicenseRtf" Value="LICENSE.rtf" />
+    <UIRef Id="WixUI_Minimal" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="PoE2 Price Overlay" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="PoE2 Price Overlay" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E001" Win64="yes">
+        <File Id="PoE2PriceOverlayExe"
+              Source="..\target\release\poe2-price-overlay.exe" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E002" Win64="yes">
+        <File Id="ReadmeMd"
+              Source="..\README.md" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="readme"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E003" Win64="yes">
+        <Shortcut Id="ApplicationStartMenuShortcut"
+                  Name="PoE2 Price Overlay"
+                  Description="Path of Exile 2 Price-Checking Overlay"
+                  Target="[INSTALLFOLDER]poe2-price-overlay.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="DivineOrb.ico" />
+        <RemoveFolder Id="CleanUpShortCutFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="start_menu_shortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E004" Win64="yes">
+        <Shortcut Id="ApplicationDesktopShortcut"
+                  Name="PoE2 Price Overlay"
+                  Description="Path of Exile 2 Price-Checking Overlay"
+                  Target="[INSTALLFOLDER]poe2-price-overlay.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="DivineOrb.ico" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="desktop_shortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="PoE2 Price Overlay" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Product>
+</Wix>

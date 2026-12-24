@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -9,15 +11,103 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_MENU,
+    GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LMENU, VK_MBUTTON, VK_MENU,
+    VK_RBUTTON, VK_RMENU,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextW,
     IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
-    HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
+
+pub const OVERLAY_WIDTH: i32 = 720;
+pub const OVERLAY_HEIGHT: i32 = 620;
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_AUTO_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub fn mark_shown() {
+    LAST_SHOWN_MS.store(monotonic_ms(), Ordering::Relaxed);
+}
+
+pub fn ms_since_shown() -> u64 {
+    monotonic_ms().saturating_sub(LAST_SHOWN_MS.load(Ordering::Relaxed))
+}
+
+pub fn ms_since_auto_hidden() -> u64 {
+    let last = LAST_AUTO_HIDDEN_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        u64::MAX
+    } else {
+        monotonic_ms().saturating_sub(last)
+    }
+}
+
+pub fn window_rect(hwnd_val: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd_val == 0 {
+        return None;
+    }
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: Valid HWND and stack RECT pointer.
+    let ok = unsafe { GetWindowRect(hwnd_from_isize(hwnd_val), &mut r) };
+    if ok != 0 {
+        Some((r.left, r.top, r.right, r.bottom))
+    } else {
+        None
+    }
+}
+
+pub fn is_point_outside_rect(pt: (i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    pt.0 < rect.0 || pt.0 >= rect.2 || pt.1 < rect.1 || pt.1 >= rect.3
+}
+
+pub fn any_mouse_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|&vk| {
+        // SAFETY: Querying global key state for standard mouse button virtual keys.
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    })
+}
+
+pub fn spawn_click_outside_thread(hwnd: Arc<AtomicIsize>, hide_on_focus_loss: Arc<AtomicBool>) {
+    let _ = monotonic_ms();
+    let _ = std::thread::Builder::new()
+        .name("click-outside-watcher".to_string())
+        .spawn(move || {
+            let mut prev_down = false;
+            loop {
+                let oh = hwnd.load(Ordering::Relaxed);
+                if !hide_on_focus_loss.load(Ordering::Relaxed) || oh == 0 || !is_window_visible(oh) {
+                    prev_down = false;
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                let down = any_mouse_button_down();
+                if down && !prev_down && ms_since_shown() >= 300 {
+                    if let Some(rect) = window_rect(oh) {
+                        if is_point_outside_rect(cursor_pos(), rect) {
+                            LAST_AUTO_HIDDEN_MS.store(monotonic_ms().max(1), Ordering::Relaxed);
+                            hide_overlay(oh, None);
+                        }
+                    }
+                }
+                prev_down = down;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+}
 
 pub fn hwnd_from_isize(val: isize) -> HWND {
     val as HWND
@@ -42,6 +132,27 @@ pub fn find_window_by_title(title: &str) -> isize {
     let wide = to_wide(title);
     // SAFETY: Null-terminated UTF-16 title passed to FindWindowW.
     unsafe { hwnd_to_isize(FindWindowW(std::ptr::null(), wide.as_ptr())) }
+}
+
+pub fn find_poe2_window() -> isize {
+    let cls = to_wide("POEWindowClass");
+    // SAFETY: Null-terminated UTF-16 class name passed to FindWindowW.
+    let by_class = unsafe { hwnd_to_isize(FindWindowW(cls.as_ptr(), std::ptr::null())) };
+    if by_class != 0 {
+        by_class
+    } else {
+        find_window_by_title("Path of Exile 2")
+    }
+}
+
+pub fn focus_window(hwnd_val: isize) {
+    if hwnd_val == 0 {
+        return;
+    }
+    // SAFETY: Valid HWND passed to SetForegroundWindow.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd_from_isize(hwnd_val));
+    }
 }
 
 pub fn ensure_hwnd(slot: &AtomicIsize) -> isize {
@@ -120,23 +231,58 @@ pub fn clipboard_seq() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+pub fn is_poe_item_text(text: &str) -> bool {
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    t.starts_with("Item Class:") || t.starts_with("Rarity:")
+}
+
 pub fn send_ctrl_alt_c() {
     let vk_c: VIRTUAL_KEY = 0x43;
-    let inputs = [
+    let downs = [
         key_input(VK_CONTROL, false),
         key_input(VK_MENU, false),
         key_input(vk_c, false),
+    ];
+    let ups = [
         key_input(vk_c, true),
         key_input(VK_MENU, true),
         key_input(VK_CONTROL, true),
     ];
-    // SAFETY: Valid array of properly initialized INPUT structs.
+    // SAFETY: Valid arrays of properly initialized INPUT structs with a short hold so PoE2 catches it.
+    unsafe {
+        let _ = SendInput(downs.len() as u32, downs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+    std::thread::sleep(Duration::from_millis(15));
+    unsafe {
+        let _ = SendInput(ups.len() as u32, ups.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+/// Sends plain Ctrl+C (releasing any held Alt from Alt+E) for items where PoE2 ignores Ctrl+Alt+C.
+pub fn send_ctrl_c() {
+    let vk_c: VIRTUAL_KEY = 0x43;
+    let release_alt = [
+        key_input(VK_MENU, true),
+        key_input(VK_LMENU, true),
+        key_input(VK_RMENU, true),
+    ];
+    let downs = [key_input(VK_CONTROL, false), key_input(vk_c, false)];
+    let ups = [key_input(vk_c, true), key_input(VK_CONTROL, true)];
+    // SAFETY: Valid arrays of properly initialized INPUT structs.
     unsafe {
         let _ = SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
+            release_alt.len() as u32,
+            release_alt.as_ptr(),
             size_of::<INPUT>() as i32,
         );
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    unsafe {
+        let _ = SendInput(downs.len() as u32, downs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+    std::thread::sleep(Duration::from_millis(15));
+    unsafe {
+        let _ = SendInput(ups.len() as u32, ups.as_ptr(), size_of::<INPUT>() as i32);
     }
 }
 
@@ -180,27 +326,34 @@ fn monitor_work_area(pt: POINT) -> RECT {
     }
 }
 
-pub fn show_overlay_near_cursor(hwnd_val: isize, w: i32, h: i32) {
+pub fn top_left_overlay_pos(work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
+    let x = (work.0 + 48).clamp(work.0, (work.2 - w).max(work.0));
+    let y = (work.1 + 64).clamp(work.1, (work.3 - h).max(work.1));
+    (x, y)
+}
+
+pub fn show_overlay_top_left(hwnd_val: isize, w: i32, h: i32) {
     if hwnd_val == 0 {
         return;
     }
     let hwnd = hwnd_from_isize(hwnd_val);
     let (cx, cy) = cursor_pos();
     let work = monitor_work_area(POINT { x: cx, y: cy });
+    let (x, y) = top_left_overlay_pos((work.left, work.top, work.right, work.bottom), w, h);
 
-    let mut x = cx + 20;
-    if x + w > work.right {
-        x = cx - w - 20;
-    }
-    x = x.clamp(work.left, (work.right - w).max(work.left));
-    let y = (cy - 40).clamp(work.top, (work.bottom - h).max(work.top));
-
-    // SAFETY: Valid HWND handles passed to Win32 window state APIs.
+    mark_shown();
+    // SAFETY: Valid HWND handles passed to Win32 window state APIs without stealing game focus.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -222,6 +375,7 @@ pub fn show_overlay_centered(hwnd_val: isize, w: i32, h: i32) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
+    mark_shown();
 }
 
 pub fn hide_overlay(hwnd_val: isize, restore_focus_to: Option<isize>) {
@@ -305,5 +459,33 @@ pub fn write_clipboard_retry(text: &str) {
         if attempt < 2 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_point_outside_rect, top_left_overlay_pos};
+
+    #[test]
+    fn point_outside_rect_edges() {
+        let rect = (100, 200, 500, 600);
+        assert!(!is_point_outside_rect((250, 400), rect));
+        assert!(!is_point_outside_rect((100, 200), rect));
+        assert!(is_point_outside_rect((500, 400), rect));
+        assert!(is_point_outside_rect((250, 600), rect));
+        assert!(is_point_outside_rect((99, 400), rect));
+        assert!(is_point_outside_rect((250, 199), rect));
+        assert!(is_point_outside_rect((50, 50), rect));
+    }
+
+    #[test]
+    fn top_left_overlay_pos_clamping() {
+        assert_eq!(top_left_overlay_pos((0, 0, 1920, 1040), 490, 620), (48, 64));
+        assert_eq!(
+            top_left_overlay_pos((-1920, 0, 0, 1040), 490, 620),
+            (-1872, 64)
+        );
+        assert_eq!(top_left_overlay_pos((0, 0, 500, 630), 490, 620), (10, 10));
+        assert_eq!(top_left_overlay_pos((0, 0, 400, 500), 490, 620), (0, 0));
     }
 }

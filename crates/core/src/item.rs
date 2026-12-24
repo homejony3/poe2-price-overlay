@@ -151,6 +151,37 @@ impl WeaponProps {
             None
         }
     }
+
+    pub fn cdps(&self) -> Option<f64> {
+        let (lo, hi) = self.chaos_range?;
+        let aps = self.aps?;
+        Some(((lo + hi) / 2.0) * aps)
+    }
+
+    /// Physical DPS normalized to 20% quality when uncorrupted (matching EE2 calc-q20).
+    pub fn q20_pdps(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+        let pdps = self.pdps()?;
+        if corrupted {
+            return Some(pdps);
+        }
+        let q = quality.unwrap_or(0) as f64;
+        if q >= 20.0 {
+            Some(pdps)
+        } else {
+            Some(pdps * (1.20 / (1.0 + q / 100.0)))
+        }
+    }
+
+    /// Total DPS normalized to 20% quality (only scales physical component).
+    pub fn q20_dps(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+        let dps = self.dps()?;
+        if corrupted {
+            return Some(dps);
+        }
+        let pdps = self.pdps().unwrap_or(0.0);
+        let q20_pdps = self.q20_pdps(quality, corrupted).unwrap_or(pdps);
+        Some(dps - pdps + q20_pdps)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -168,6 +199,30 @@ impl ArmourProps {
             || self.energy_shield.is_some()
             || self.block.is_some()
     }
+
+    pub fn q20_ar(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+        scale_q20(self.armour?, quality, corrupted)
+    }
+
+    pub fn q20_ev(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+        scale_q20(self.evasion?, quality, corrupted)
+    }
+
+    pub fn q20_es(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+        scale_q20(self.energy_shield?, quality, corrupted)
+    }
+}
+
+fn scale_q20(val: f64, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+    if corrupted {
+        return Some(val);
+    }
+    let q = quality.unwrap_or(0) as f64;
+    if q >= 20.0 {
+        Some(val)
+    } else {
+        Some(val * (1.20 / (1.0 + q / 100.0)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,8 +237,16 @@ pub struct ParsedItem {
     pub corrupted: bool,
     pub unidentified: bool,
     pub mirrored: bool,
+    #[serde(default)]
+    pub is_fractured: bool,
+    #[serde(default)]
+    pub open_prefixes: u8,
+    #[serde(default)]
+    pub open_suffixes: u8,
     pub stack_size: Option<(u32, u32)>,
     pub gem_level: Option<u32>,
+    #[serde(default)]
+    pub map_tier: Option<u32>,
     pub requirements: Requirements,
     pub weapon_props: Option<WeaponProps>,
     pub armour_props: Option<ArmourProps>,

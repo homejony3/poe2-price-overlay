@@ -15,7 +15,8 @@ use thiserror::Error;
 
 const TRADE_BASE: &str = "https://www.pathofexile.com/api/trade2";
 const LEAGUES_URL: &str = "https://www.pathofexile.com/api/trade2/data/leagues";
-const CACHE_TTL: Duration = Duration::from_secs(600);
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHE_ENTRIES: usize = 64;
 
 static RE_STAT_NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
 
@@ -62,23 +63,71 @@ pub struct ItemSummary {
     pub es: Option<f64>,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub quality: Option<u32>,
+    #[serde(default)]
+    pub sockets: u32,
+    #[serde(default)]
+    pub socketed_items: Vec<String>,
+    #[serde(default)]
+    pub implicit_mods: Vec<String>,
+    #[serde(default)]
+    pub rune_mods: Vec<String>,
+    #[serde(default)]
+    pub fractured_mods: Vec<String>,
+    #[serde(default)]
+    pub explicit_mods: Vec<String>,
 }
 
 fn default_rare() -> Rarity {
     Rarity::Rare
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BuyoutKind {
+    #[default]
+    InstantBuyout,
+    WhisperBuyout,
+    DumpTab,
+}
+
+impl BuyoutKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BuyoutKind::InstantBuyout => "Buyout",
+            BuyoutKind::WhisperBuyout => "Whisper",
+            BuyoutKind::DumpTab => "Tab",
+        }
+    }
+
+    pub fn weight(self) -> f64 {
+        match self {
+            BuyoutKind::InstantBuyout => 1.0,
+            BuyoutKind::WhisperBuyout => 0.7,
+            BuyoutKind::DumpTab => 0.4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listing {
+    #[serde(default)]
+    pub listing_id: String,
     pub price_amount: f64,
     pub currency: String,
     pub price_ex: Option<f64>,
+    #[serde(default)]
+    pub socketable_value_ex: f64,
+    #[serde(default)]
+    pub adjusted_price_ex: Option<f64>,
     pub indexed: Option<DateTime<Utc>>,
     pub account: String,
     pub item_summary: ItemSummary,
     pub stat_ids: Vec<String>,
     #[serde(default)]
     pub stat_values: Vec<(String, f64)>,
+    #[serde(default)]
+    pub buyout_kind: BuyoutKind,
 }
 
 #[derive(Debug, Clone)]
@@ -193,30 +242,38 @@ impl TradeClient {
             self.fetch(&search.ids, limit, &search.id, ninja).await?
         };
 
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                cache_key,
-                CacheEntry {
-                    at: Instant::now(),
-                    search: search.clone(),
-                    listings: listings.clone(),
-                },
-            );
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, v| v.at.elapsed() < CACHE_TTL);
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            cache_key,
+            CacheEntry {
+                at: Instant::now(),
+                search: search.clone(),
+                listings: listings.clone(),
+            },
+        );
 
         Ok((search, listings))
     }
 
     pub async fn search(&self, league: &str, query_json: &Value) -> Result<SearchResult, TradeError> {
-        self.search_limiter.acquire().await;
+        self.search_limiter
+            .acquire_or_fail_fast(Duration::from_secs(2))
+            .await
+            .map_err(TradeError::RateLimited)?;
         let url = format!("{}/search/poe2/{}", TRADE_BASE, urlencoding::encode(league));
         let resp = self.http.post(&url).json(query_json).send().await?;
 
-        let limit_hdr = header_str(&resp, "x-rate-limit-ip");
-        let state_hdr = header_str(&resp, "x-rate-limit-ip-state");
-        self.search_limiter
-            .update_from_headers(limit_hdr.as_deref(), state_hdr.as_deref());
+        update_limiter_from_resp(&self.search_limiter, &resp);
 
         let status = resp.status();
         if status.as_u16() == 429 {
@@ -313,7 +370,10 @@ async fn fetch_chunk(
     search_id: &str,
     ninja: &NinjaPrices,
 ) -> Result<Vec<Listing>, TradeError> {
-    limiter.acquire().await;
+    limiter
+        .acquire_or_fail_fast(Duration::from_secs(2))
+        .await
+        .map_err(TradeError::RateLimited)?;
     let joined = chunk.join(",");
     let url = format!(
         "{}/fetch/{}?query={}",
@@ -323,9 +383,7 @@ async fn fetch_chunk(
     );
     let resp = http.get(&url).send().await?;
 
-    let limit_hdr = header_str(&resp, "x-rate-limit-ip");
-    let state_hdr = header_str(&resp, "x-rate-limit-ip-state");
-    limiter.update_from_headers(limit_hdr.as_deref(), state_hdr.as_deref());
+    update_limiter_from_resp(limiter, &resp);
 
     let status = resp.status();
     if status.as_u16() == 429 {
@@ -363,6 +421,36 @@ fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn update_limiter_from_resp(limiter: &RateLimiter, resp: &reqwest::Response) {
+    if let Some(rules_hdr) = header_str(resp, "x-rate-limit-rules") {
+        let mut limits = Vec::new();
+        let mut states = Vec::new();
+        for rule in rules_hdr.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            if rule.is_empty() {
+                continue;
+            }
+            if let Some(lim) = header_str(resp, &format!("x-rate-limit-{}", rule)) {
+                limits.push(lim);
+                if let Some(st) = header_str(resp, &format!("x-rate-limit-{}-state", rule)) {
+                    states.push(st);
+                }
+            }
+        }
+        if !limits.is_empty() {
+            let joined_lim = limits.join(",");
+            let joined_st = states.join(",");
+            limiter.update_from_headers(
+                Some(&joined_lim),
+                (!joined_st.is_empty()).then_some(joined_st.as_str()),
+            );
+            return;
+        }
+    }
+    let limit_hdr = header_str(resp, "x-rate-limit-ip");
+    let state_hdr = header_str(resp, "x-rate-limit-ip-state");
+    limiter.update_from_headers(limit_hdr.as_deref(), state_hdr.as_deref());
+}
+
 fn parse_item_rarity(v: Option<&Value>) -> Rarity {
     match v.and_then(|x| x.as_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("normal") => Rarity::Normal,
@@ -397,6 +485,22 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .unwrap_or_default()
         .to_string();
     let price_ex = ninja.to_ex(price_amount, &currency);
+    let has_fee = entry.pointer("/listing/fee").is_some();
+    let price_type = price_obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let item_note = entry
+        .pointer("/item/note")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let buyout_kind = if has_fee {
+        BuyoutKind::InstantBuyout
+    } else if price_type.eq_ignore_ascii_case("~b/o") || item_note.contains("~b/o") {
+        BuyoutKind::WhisperBuyout
+    } else {
+        BuyoutKind::DumpTab
+    };
 
     let indexed = entry
         .pointer("/listing/indexed")
@@ -406,6 +510,12 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
 
     let account = entry
         .pointer("/listing/account/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let listing_id = entry
+        .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
@@ -435,6 +545,46 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let quality = item
+        .and_then(|i| i.get("properties"))
+        .and_then(|v| v.as_array())
+        .and_then(|props| {
+            props.iter().find_map(|p| {
+                let p_name = p.get("name").and_then(|x| x.as_str())?;
+                if p_name.eq_ignore_ascii_case("quality") {
+                    let s = p
+                        .get("values")
+                        .and_then(|vals| vals.as_array())
+                        .and_then(|vals| vals.first())
+                        .and_then(|pair| pair.as_array())
+                        .and_then(|pair| pair.first())
+                        .and_then(|x| x.as_str())?;
+                    s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+        });
+    let sockets = item
+        .and_then(|i| i.get("sockets"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len() as u32)
+        .unwrap_or(0);
+    let socketed_items: Vec<String> = item
+        .and_then(|i| i.get("socketedItems"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|si| {
+                    si.get("typeLine")
+                        .or_else(|| si.get("baseType"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| strip_markup(s))
+                        .filter(|s| !s.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let ext = item.and_then(|i| i.get("extended"));
     let get_ext_f64 = |k: &str| {
@@ -450,9 +600,14 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let es = get_ext_f64("es");
 
     let mut mods = Vec::new();
+    let mut implicit_mods = Vec::new();
+    let mut rune_mods = Vec::new();
+    let mut fractured_mods = Vec::new();
+    let mut explicit_mods = Vec::new();
     let mut stat_values = Vec::new();
     for key in [
         "implicitMods",
+        "runeMods",
         "explicitMods",
         "fracturedMods",
         "desecratedMods",
@@ -474,6 +629,15 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                             if let Some(val) = extract_stat_value(&t) {
                                 stat_values.push((id.to_string(), val));
                             }
+                        }
+                        match key {
+                            "implicitMods" => implicit_mods.push(t.clone()),
+                            "runeMods" => rune_mods.push(t.clone()),
+                            "fracturedMods" => fractured_mods.push(t.clone()),
+                            "explicitMods" | "desecratedMods" | "enchantMods" => {
+                                explicit_mods.push(t.clone())
+                            }
+                            _ => {}
                         }
                         mods.push(t);
                     }
@@ -525,9 +689,12 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     }
 
     Some(Listing {
+        listing_id,
         price_amount,
         currency,
         price_ex,
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: price_ex,
         indexed,
         account,
         item_summary: ItemSummary {
@@ -544,8 +711,16 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             ev,
             es,
             icon,
+            quality,
+            sockets,
+            socketed_items,
+            implicit_mods,
+            rune_mods,
+            fractured_mods,
+            explicit_mods,
         },
         stat_ids,
         stat_values,
+        buyout_kind,
     })
 }

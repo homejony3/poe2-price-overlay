@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetMessageW, LoadIconW, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, RegisterClassW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
@@ -69,42 +70,20 @@ pub fn remove_tray_icon() {
     }
 }
 
-fn create_gold_orb_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
-    let mut xor_bits = [0u8; 16 * 16 * 4];
-    let mut and_bits = [0xFFu8; 16 * 2];
-    for y in 0..16i32 {
-        for x in 0..16i32 {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * 16 + x) * 4) as usize;
-            if dist <= 6.8 {
-                let bit = 1u8 << (7 - (x % 8));
-                let byte_idx = (y * 2 + x / 8) as usize;
-                and_bits[byte_idx] &= !bit;
-                if dist >= 5.2 {
-                    xor_bits[idx] = 40;
-                    xor_bits[idx + 1] = 105;
-                    xor_bits[idx + 2] = 160;
-                    xor_bits[idx + 3] = 255;
-                } else {
-                    let glow = ((1.0 - dist / 6.0).clamp(0.0, 1.0) * 60.0) as u8;
-                    xor_bits[idx] = 75u8.saturating_add(glow / 2);
-                    xor_bits[idx + 1] = 185u8.saturating_add(glow);
-                    xor_bits[idx + 2] = 235u8.saturating_add(glow / 3);
-                    xor_bits[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    // SAFETY: Valid 16x16 icon bitmaps; falls back to IDI_APPLICATION if CreateIcon fails.
+fn load_divine_orb_tray_icon(hinst: HINSTANCE) -> HICON {
+    // SAFETY: Loads embedded icon resource #1 (Divine Orb) sized for the system tray; falls back cleanly.
     unsafe {
-        let icon = CreateIcon(null_mut(), 16, 16, 1, 32, and_bits.as_ptr(), xor_bits.as_ptr());
-        if !icon.is_null() {
-            icon
-        } else {
-            LoadIconW(null_mut(), IDI_APPLICATION)
+        let cx = GetSystemMetrics(SM_CXSMICON);
+        let cy = GetSystemMetrics(SM_CYSMICON);
+        let h = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        if !h.is_null() {
+            return h as HICON;
         }
+        let icon = LoadIconW(hinst, 1 as *const u16);
+        if !icon.is_null() {
+            return icon;
+        }
+        LoadIconW(null_mut(), IDI_APPLICATION)
     }
 }
 
@@ -147,9 +126,9 @@ fn run_tray_loop() {
         nid.uID = TRAY_ICON_ID;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        nid.hIcon = create_gold_orb_icon();
+        nid.hIcon = load_divine_orb_tray_icon(hinst);
 
-        let tip = win::to_wide("PoE2 Price Overlay — Alt+L check | Alt+O open | Alt+K capture");
+        let tip = win::to_wide("PoE2 Price Overlay — Alt+E check | Alt+O open | Alt+K capture");
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -177,9 +156,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     let oh = win::ensure_hwnd(&tc.overlay_hwnd);
                     if win::is_window_visible(oh) {
                         win::hide_overlay(oh, None);
-                    } else {
+                    } else if win::ms_since_auto_hidden() >= 400 {
                         let _ = tc.tx.send(AppEvent::FocusTab(None));
-                        win::show_overlay_centered(oh, 490, 620);
+                        win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
                         tc.egui_ctx.request_repaint();
                     }
                 }
@@ -236,12 +215,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     match cmd {
         CMD_OPEN => {
             let _ = tc.tx.send(AppEvent::FocusTab(None));
-            win::show_overlay_centered(oh, 490, 620);
+            win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
             tc.egui_ctx.request_repaint();
         }
         CMD_SETTINGS => {
             let _ = tc.tx.send(AppEvent::FocusTab(Some(Tab::Settings)));
-            win::show_overlay_centered(oh, 490, 620);
+            win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
             tc.egui_ctx.request_repaint();
         }
         CMD_TOGGLE_CAPTURE => {

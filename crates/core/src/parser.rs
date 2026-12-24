@@ -29,6 +29,8 @@ static RE_QUALITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"Quality:\s*\+?(\d+)%"
 static RE_ILVL: Lazy<Regex> = Lazy::new(|| Regex::new(r"Item Level:\s*(\d+)").unwrap());
 static RE_STACK: Lazy<Regex> = Lazy::new(|| Regex::new(r"Stack Size:\s*([\d,\.]+)\s*/\s*([\d,\.]+)").unwrap());
 static RE_LEVEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^Level:\s*(\d+)").unwrap());
+static RE_MAP_TIER: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(?:Waystone|Map)\s+Tier:\s*(\d+)").unwrap());
 
 /// Strips PoE2 bracket markup like `[Physical|Physical]` or `[Hit]` and collapses whitespace.
 pub fn strip_markup(s: &str) -> String {
@@ -44,7 +46,10 @@ pub fn parse_item_text(raw: &str) -> Result<ParsedItem, ParseError> {
 
 /// Parses item clipboard text, optionally using known base-type names to disambiguate Magic items.
 pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<ParsedItem, ParseError> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = raw
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err(ParseError::Empty);
@@ -101,8 +106,10 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     let mut corrupted = false;
     let mut unidentified = false;
     let mut mirrored = false;
+    let mut is_fractured = false;
     let mut stack_size = None;
     let mut gem_level = None;
+    let mut map_tier = None;
     let mut requirements = Requirements::default();
     let mut weapon = WeaponProps::default();
     let mut armour = ArmourProps::default();
@@ -215,6 +222,12 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     section_had_props = true;
                     continue;
                 }
+                "Fractured Item" => {
+                    flush_pending(&active_header, &mut pending_lines, &mut mods);
+                    is_fractured = true;
+                    section_had_props = true;
+                    continue;
+                }
                 _ => {}
             }
 
@@ -227,6 +240,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     &mut sockets,
                     &mut stack_size,
                     &mut gem_level,
+                    &mut map_tier,
                     &mut weapon,
                     &mut armour,
                     &rarity,
@@ -281,6 +295,10 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
 
     let weapon_props = weapon.has_any().then_some(weapon);
     let armour_props = armour.has_any().then_some(armour);
+    if mods.iter().any(|m| m.kind == ModKind::Fractured) {
+        is_fractured = true;
+    }
+    let (open_prefixes, open_suffixes) = compute_open_affixes(rarity, &item_class, &mods);
 
     Ok(ParsedItem {
         item_class,
@@ -293,14 +311,70 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         corrupted,
         unidentified,
         mirrored,
+        is_fractured,
+        open_prefixes,
+        open_suffixes,
         stack_size,
         gem_level,
+        map_tier,
         requirements,
         weapon_props,
         armour_props,
         mods,
         raw_text: normalized,
     })
+}
+
+fn compute_open_affixes(rarity: Rarity, item_class: &str, mods: &[ItemMod]) -> (u8, u8) {
+    let low_cls = item_class.to_ascii_lowercase();
+    let max_per_side: u8 = match rarity {
+        Rarity::Magic => 1,
+        Rarity::Rare => {
+            if low_cls.contains("jewel")
+                || low_cls.contains("tablet")
+                || low_cls.contains("relic")
+            {
+                2
+            } else {
+                3
+            }
+        }
+        _ => return (0, 0),
+    };
+
+    let explicit_mods: Vec<&ItemMod> = mods
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+            )
+        })
+        .collect();
+    let has_affix_tags = explicit_mods.iter().any(|m| m.affix.is_some());
+    if has_affix_tags {
+        let prefixes = explicit_mods
+            .iter()
+            .filter(|m| m.affix == Some(AffixType::Prefix))
+            .count() as u8;
+        let suffixes = explicit_mods
+            .iter()
+            .filter(|m| m.affix == Some(AffixType::Suffix))
+            .count() as u8;
+        (
+            max_per_side.saturating_sub(prefixes),
+            max_per_side.saturating_sub(suffixes),
+        )
+    } else {
+        let total = explicit_mods.len() as u8;
+        let max_total = max_per_side * 2;
+        if total >= max_total {
+            (0, 0)
+        } else {
+            let rem = max_total - total;
+            (rem.div_ceil(2), rem / 2)
+        }
+    }
 }
 
 fn parse_rarity(s: &str) -> Rarity {
@@ -535,6 +609,7 @@ fn try_parse_property(
     sockets: &mut u32,
     stack_size: &mut Option<(u32, u32)>,
     gem_level: &mut Option<u32>,
+    map_tier: &mut Option<u32>,
     weapon: &mut WeaponProps,
     armour: &mut ArmourProps,
     rarity: &Rarity,
@@ -565,6 +640,10 @@ fn try_parse_property(
         if let (Some(cur), Some(max)) = (a, b) {
             *stack_size = Some((cur, max));
         }
+        return true;
+    }
+    if let Some(cap) = RE_MAP_TIER.captures(line) {
+        *map_tier = cap.get(1).and_then(|m| m.as_str().parse().ok());
         return true;
     }
     if *rarity == Rarity::Gem {

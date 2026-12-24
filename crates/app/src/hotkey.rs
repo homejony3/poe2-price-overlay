@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Parses human-friendly hotkey strings such as `"Alt+L"` or `"Ctrl+Shift+P"` into `HotKey`.
+/// Parses human-friendly hotkey strings such as `"Alt+E"` or `"Ctrl+Shift+P"` into `HotKey`.
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
     let normalized = normalize_hotkey_str(spec);
     HotKey::from_str(&normalized)
@@ -70,7 +70,7 @@ pub fn spawn_hotkey_thread(
                     win::hide_overlay(oh, None);
                 } else {
                     let _ = tx.send(AppEvent::FocusTab(None));
-                    win::show_overlay_centered(oh, 490, 620);
+                    win::show_overlay_centered(oh, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
                     ctx.request_repaint();
                 }
                 continue;
@@ -91,38 +91,80 @@ pub fn spawn_hotkey_thread(
                 continue;
             }
 
-            let game_hwnd = win::foreground_window();
-            let from_poe2 = win::is_poe2(game_hwnd);
+            let overlay_hwnd = win::ensure_hwnd(&hwnd);
+            let fg = win::foreground_window();
+            let (target_poe2, need_refocus_poe2) = if win::is_poe2(fg) {
+                (Some(fg), false)
+            } else if fg == overlay_hwnd
+                && win::window_rect(overlay_hwnd)
+                    .map(|rect| win::is_point_outside_rect(win::cursor_pos(), rect))
+                    .unwrap_or(true)
+            {
+                let poe2 = win::find_poe2_window();
+                if poe2 != 0 && win::is_window_visible(poe2) {
+                    (Some(poe2), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+
+            let from_poe2 = target_poe2.is_some();
             let mut old_clip: Option<String> = None;
 
-            let item_text = if from_poe2 {
+            let item_text = if let Some(poe2_hwnd) = target_poe2 {
+                // Reset auto-hide grace period before focus handoff so focus loss never hides overlay.
+                win::mark_shown();
+                if need_refocus_poe2 {
+                    win::focus_window(poe2_hwnd);
+                    thread::sleep(Duration::from_millis(35));
+                }
                 old_clip = win::read_clipboard_retry();
                 let seq_before = win::clipboard_seq();
                 thread::sleep(Duration::from_millis(12));
                 win::send_ctrl_alt_c();
 
-                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut changed = false;
+                let deadline = Instant::now() + Duration::from_millis(180);
                 while Instant::now() < deadline {
                     if win::clipboard_seq() != seq_before {
+                        changed = true;
                         break;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
-                win::read_clipboard_retry()
+                // Fallback to plain Ctrl+C for currency / items where PoE2 ignores Ctrl+Alt+C.
+                if !changed {
+                    win::send_ctrl_c();
+                    let deadline2 = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < deadline2 {
+                        if win::clipboard_seq() != seq_before {
+                            changed = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                if changed {
+                    win::read_clipboard_retry()
+                } else {
+                    None
+                }
             } else {
                 win::read_clipboard_retry()
             };
 
             let valid_item = item_text
                 .as_deref()
-                .map(|t| t.trim_start().starts_with("Item Class:"))
+                .map(win::is_poe_item_text)
                 .unwrap_or(false);
 
             if valid_item {
                 let text = item_text.unwrap();
                 let _ = tx.send(AppEvent::PriceCheck {
                     raw_text: text,
-                    game_hwnd: if from_poe2 { Some(game_hwnd) } else { None },
+                    game_hwnd: target_poe2,
                 });
             } else {
                 let _ = tx.send(AppEvent::Toast(
@@ -135,8 +177,7 @@ pub fn spawn_hotkey_thread(
                 ));
             }
 
-            let overlay_hwnd = win::ensure_hwnd(&hwnd);
-            win::show_overlay_near_cursor(overlay_hwnd, 490, 620);
+            win::show_overlay_top_left(overlay_hwnd, win::OVERLAY_WIDTH, win::OVERLAY_HEIGHT);
             ctx.request_repaint();
 
             if from_poe2 && restore_clipboard.load(Ordering::Relaxed) {

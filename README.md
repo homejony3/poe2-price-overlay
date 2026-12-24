@@ -1,6 +1,6 @@
 # PoE2 Price Overlay
 
-A native Rust Windows overlay app for **Path of Exile 2** that gives you an **instant local price estimate** the moment you press `Alt+L`, optionally refines it live against the official **PoE2 Trade2 API** (single-fetch fast path for Standard/Broad), minimizes cleanly to the **system tray**, and avoids G-Sync flicker completely.
+A native Rust Windows overlay app for **Path of Exile 2** that gives you an **instant local price estimate** the moment you press `Alt+E`, optionally refines it live against the official **PoE2 Trade2 API** (single-fetch fast path for Standard/Broad), minimizes cleanly to the **system tray**, and avoids G-Sync flicker completely.
 
 ## Requirements & Setup
 
@@ -23,7 +23,7 @@ The release executable is written to `target\release\poe2-price-overlay.exe`.
 
 | Hotkey | Action |
 |---|---|
-| `Alt+L` | Price-check the hovered item in Path of Exile 2 (or current clipboard item outside the game). Shows an **instant local estimate** immediately, then refines live if enabled. |
+| `Alt+E` | Price-check the hovered item in Path of Exile 2 (or current clipboard item outside the game). Shows an **instant local estimate** immediately, then refines live if enabled. |
 | `Alt+O` | Show / hide the overlay window (Item / Session / Settings) from the system tray. |
 | `Alt+K` | Toggle **Capture Mode** for the ToS-safe Loot Session. |
 | `Esc` | Hide the overlay to the system tray and return focus to PoE2. |
@@ -32,7 +32,7 @@ All hotkeys can be customized in **Settings** (`config.json`, restart required t
 
 ## Instant Local Market-Trend Pricing
 
-When you press `Alt+L`, you see a price immediately (< 5 ms) — no waiting on HTTP round-trips:
+When you press `Alt+E`, you see a price immediately (< 5 ms) — no waiting on HTTP round-trips:
 
 1. **Stackables / currency / runes / essences / uncut gems:** instant lookup from cached **poe.ninja** rates (multiplied by stack size).
 2. **Uniques:** instant lookup from the local unique price index built from previously fetched trade listings (`market_model.json`).
@@ -42,7 +42,7 @@ When you press `Alt+L`, you see a price immediately (< 5 ms) — no waiting on H
    - **Layer C (Cold-Start PoE2 Priors):** heuristic baseline for high-value PoE2 stats (resistances, life, boots move speed, `+level of all skills`, Spirit, weapon DPS, ES, high iLvl bases) so even a fresh install gives an instant ballpark.
 4. **Smart Auto-Refine & Speed Optimizations:**
    - **Smart skip:** when **Smart skip live query on confident local / vendor hits** is enabled, skips the ~5s live Trade2 round-trip whenever your local model has `High` confidence (or `Medium` vendor-trash confidence). Click **Live** anytime to force a live lookup.
-   - **Background Market Trend Collector:** quietly fetches 1 slice (10 listings) every ~40s across 12 PoE2 categories + uniques (yielding immediately for 25s whenever you press `Alt+L`), and keeps TLS sockets warm via lightweight `HEAD` keep-alive.
+   - **Background Market Trend Collector:** quietly fetches 1 slice (10 listings) every ~40s across 12 PoE2 categories + uniques (yielding immediately for 25s whenever you press `Alt+E`), and keeps TLS sockets warm via lightweight `HEAD` keep-alive.
    - **Parallel `/fetch` chunks:** Narrow searches (20–30 listings) fetch chunks concurrently to cut latency roughly in half.
    - **Top-4 Standard filters:** Standard mode keeps all matched mods editable but enables only the top 4 important ones by default, reducing 0-match fallbacks.
    - **Tighter clipboard polling:** `12ms` initial delay + `5ms` polling when copying from PoE2.

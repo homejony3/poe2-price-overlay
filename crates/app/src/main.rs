@@ -40,6 +40,17 @@ fn register_hk(
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/divine_orb.png")).ok()?;
+    let rgba = img.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
     let config = AppConfig::load_or_create();
 
@@ -70,6 +81,7 @@ fn main() {
     let capture_enabled = Arc::new(AtomicBool::new(false));
     let restore_clipboard = Arc::new(AtomicBool::new(config.restore_clipboard));
     let background_harvest = Arc::new(AtomicBool::new(config.background_harvest));
+    let hide_on_focus_loss = Arc::new(AtomicBool::new(config.hide_on_focus_loss));
     let (tx, rx) = mpsc::channel();
 
     let data_dir = app_data_dir();
@@ -112,17 +124,19 @@ fn main() {
 
     let (sq_tx, sq_rx) = tokio::sync::mpsc::unbounded_channel::<SessionJob>();
 
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
-        egui::ViewportBuilder::default()
-            .with_title("PoE2 Price Overlay")
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_inner_size([500.0_f32, 650.0_f32])
-            .with_min_inner_size([400.0_f32, 440.0_f32])
-            .with_resizable(true)
-            .with_visible(true),
-    );
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("PoE2 Price Overlay")
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_inner_size([win::OVERLAY_WIDTH as f32, win::OVERLAY_HEIGHT as f32])
+        .with_min_inner_size([560.0_f32, 440.0_f32])
+        .with_resizable(true)
+        .with_visible(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(viewport);
 
     let mut init_once = Some((
         config,
@@ -135,6 +149,7 @@ fn main() {
         capture_enabled,
         restore_clipboard,
         background_harvest,
+        hide_on_focus_loss,
         tx,
         rx,
         startup_warning,
@@ -153,6 +168,7 @@ fn main() {
             capture_enabled,
             restore_clipboard,
             background_harvest,
+            hide_on_focus_loss,
             tx,
             rx,
             startup_warning,
@@ -175,7 +191,7 @@ fn main() {
             });
         }
 
-        // Polite background TLS keep-alive + market trend harvester (1 slice every 40s, yields to Alt+L).
+        // Polite background TLS keep-alive + market trend harvester (1 slice every 40s, yields to Alt+E).
         {
             let h_slot = engine_slot.clone();
             let h_trade = trade.clone();
@@ -239,6 +255,7 @@ fn main() {
             tx.clone(),
             ctx.clone(),
         );
+        win::spawn_click_outside_thread(hwnd.clone(), hide_on_focus_loss.clone());
 
         OverlayApp::new(
             ctx,
@@ -252,6 +269,7 @@ fn main() {
             capture_enabled,
             restore_clipboard,
             background_harvest,
+            hide_on_focus_loss,
             tx,
             rx,
             startup_warning,
@@ -263,4 +281,17 @@ fn main() {
         eprintln!("PoE2 Price Overlay error: {}", err);
     }
     drop(runtime);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_app_icon;
+
+    #[test]
+    fn embedded_divine_orb_icon_loads() {
+        let icon = load_app_icon().expect("embedded divine_orb.png should decode");
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
 }

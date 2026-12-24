@@ -29,7 +29,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             league: "Conquerors of Wraeclast".to_string(),
-            hotkey: "Alt+L".to_string(),
+            hotkey: "Alt+E".to_string(),
             toggle_overlay_hotkey: "Alt+O".to_string(),
             capture_toggle_hotkey: "Alt+K".to_string(),
             standard_pct: 85.0,
@@ -37,14 +37,14 @@ impl Default for AppConfig {
             broad_pct: 70.0,
             vendor_threshold_ex: 1.0,
             narrow_threshold_ex: 5.0,
-            listing_status: "online".to_string(),
+            listing_status: "securable".to_string(),
             max_listings: 20,
             restore_clipboard: true,
             hide_on_focus_loss: true,
             auto_price_session: true,
             auto_live_search: true,
             smart_live_refine: true,
-            background_harvest: true,
+            background_harvest: false,
         }
     }
 }
@@ -82,6 +82,7 @@ impl AppConfig {
             narrow_pct: self.narrow_pct,
             broad_pct: self.broad_pct,
             listing_status: self.listing_status.clone(),
+            use_pseudo: true,
         }
     }
 

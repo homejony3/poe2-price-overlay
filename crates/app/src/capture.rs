@@ -32,7 +32,7 @@ pub fn spawn_capture_thread(
             }
             last_seq = seq;
             if let Some(text) = win::read_clipboard_retry() {
-                if text.trim_start().starts_with("Item Class:") && text != last_text {
+                if win::is_poe_item_text(&text) && text != last_text {
                     last_text = text.clone();
                     let eng = engine_slot
                         .read()

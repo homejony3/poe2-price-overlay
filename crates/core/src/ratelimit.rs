@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const DESYNC_PAD: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub struct RateRule {
     pub max_hits: usize,
@@ -118,6 +120,29 @@ impl RateLimiter {
         }
     }
 
+    /// Acquires a slot immediately, waits briefly if `< max_stall`, or fails fast with retry seconds.
+    pub async fn acquire_or_fail_fast(&self, max_stall: Duration) -> Result<(), u64> {
+        for attempt in 0..2 {
+            let wait = {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let w = compute_wait(&mut st, now);
+                if w.is_zero() {
+                    for dq in &mut st.hits {
+                        dq.push_back(now);
+                    }
+                    return Ok(());
+                }
+                w
+            };
+            if wait >= max_stall || attempt == 1 {
+                return Err(wait.as_secs().max(1));
+            }
+            tokio::time::sleep(wait).await;
+        }
+        Err(1)
+    }
+
     /// Updates rules and local state from `X-Rate-Limit-Ip` and `X-Rate-Limit-Ip-State` headers.
     pub fn update_from_headers(&self, limit_hdr: Option<&str>, state_hdr: Option<&str>) {
         let Some(limit_str) = limit_hdr else {
@@ -228,7 +253,7 @@ pub fn parse_rules(header: &str) -> Vec<RateRule> {
         if nums.len() >= 3 && nums[0] > 0 && nums[1] > 0 {
             out.push(RateRule {
                 max_hits: nums[0] as usize,
-                window: Duration::from_secs(nums[1]),
+                window: Duration::from_secs(nums[1]) + DESYNC_PAD,
                 penalty: Duration::from_secs(nums[2]),
             });
         }

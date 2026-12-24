@@ -1,3 +1,4 @@
+use crate::trade::BuyoutKind;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,11 +25,17 @@ impl Confidence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceEstimate {
     pub quick_sell_ex: f64,
+    #[serde(default)]
+    pub fair_low_ex: f64,
     pub list_price_ex: f64,
     pub high_ex: f64,
     pub n_raw: usize,
     pub n_used: usize,
     pub confidence: Confidence,
+    #[serde(default)]
+    pub confidence_pct: u8,
+    #[serde(default)]
+    pub stale_count: usize,
     pub notes: Vec<String>,
 }
 
@@ -36,11 +43,14 @@ impl PriceEstimate {
     pub fn empty(n_raw: usize, note: impl Into<String>) -> Self {
         Self {
             quick_sell_ex: 0.0,
+            fair_low_ex: 0.0,
             list_price_ex: 0.0,
             high_ex: 0.0,
             n_raw,
             n_used: 0,
             confidence: Confidence::None,
+            confidence_pct: 0,
+            stale_count: 0,
             notes: vec![note.into()],
         }
     }
@@ -48,11 +58,14 @@ impl PriceEstimate {
     pub fn from_single(price_ex: f64, note: impl Into<String>) -> Self {
         Self {
             quick_sell_ex: price_ex,
+            fair_low_ex: price_ex,
             list_price_ex: price_ex,
             high_ex: price_ex,
             n_raw: 1,
             n_used: 1,
             confidence: Confidence::High,
+            confidence_pct: 95,
+            stale_count: 0,
             notes: vec![note.into()],
         }
     }
@@ -64,15 +77,16 @@ pub struct ListingSample {
     pub price_ex: Option<f64>,
     pub indexed: Option<DateTime<Utc>>,
     pub account: String,
+    pub buyout_kind: BuyoutKind,
 }
 
 /// Robust price estimation:
 /// 1. Drop missing/non-positive/unconvertible prices.
 /// 2. Deduplicate by account (keep cheapest listing per seller).
-/// 3. Anti-bait filter: median `m` of cheapest 10 remaining; drop listings < 0.35 * m.
-/// 4. Time-decay weighting: <24h => 1.0, <3d => 0.7, older => 0.4.
-/// 5. Weighted quantiles: quick_sell=q15, list_price=q30, high=q75.
-/// 6. Confidence from sample count and relative IQR spread.
+/// 3. Anti-price-fixing: drop lowest listings > 35% below median of #3..#10.
+/// 4. Combined weighting: buyout_weight * time_decay_weight (relaxed on scarce high-value items).
+/// 5. Outputs: fair_low_ex (q25), list_price_ex (q50), high_ex (q75), quick_sell (~7.5% below #3..#8 cluster).
+/// 6. Confidence score (0..100%) from sample size, IQR spread, and listing freshness.
 pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate {
     let n_raw = samples.len();
     let mut notes = Vec::new();
@@ -93,14 +107,11 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
 
     // 2. Dedupe by account (case-insensitive); keep cheapest listing per seller.
     let mut per_account: HashMap<String, &ListingSample> = HashMap::new();
-    let mut anon_idx = 0usize;
     let mut anon_kept = Vec::new();
     for s in valid {
         let acct = s.account.trim().to_ascii_lowercase();
         let price = s.price_ex.unwrap();
         if acct.is_empty() {
-            anon_idx += 1;
-            let _ = anon_idx;
             anon_kept.push(s);
             continue;
         }
@@ -126,13 +137,33 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // 3. Anti-bait filter: compare against median of cheapest up to 10 listings.
-    let filtered: Vec<&ListingSample> = if deduped.len() >= 3 {
-        let top_k = deduped.len().min(10);
-        let top_prices: Vec<f64> = deduped[..top_k]
+    // 3. Anti-price-fixing outlier rejection (> 35% below median of #3..#10).
+    let filtered: Vec<&ListingSample> = if deduped.len() >= 4 {
+        let cluster_end = deduped.len().min(10);
+        let cluster_prices: Vec<f64> = deduped[2..cluster_end]
             .iter()
             .map(|s| s.price_ex.unwrap())
             .collect();
+        let m = simple_median(&cluster_prices);
+        let floor = 0.65 * m;
+        let kept: Vec<&ListingSample> = deduped
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, s)| *i >= 2 || s.price_ex.unwrap() >= floor)
+            .map(|(_, s)| s)
+            .collect();
+        let removed = deduped.len().saturating_sub(kept.len());
+        if removed > 0 {
+            notes.push(format!("removed {} suspicious low listings", removed));
+        }
+        if kept.is_empty() {
+            deduped
+        } else {
+            kept
+        }
+    } else if deduped.len() == 3 {
+        let top_prices: Vec<f64> = deduped.iter().map(|s| s.price_ex.unwrap()).collect();
         let m = simple_median(&top_prices);
         let floor = 0.35 * m;
         let kept: Vec<&ListingSample> = deduped
@@ -158,39 +189,67 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         return PriceEstimate::empty(n_raw, "All listings were filtered out.");
     }
 
-    // 4. Time-decay weights.
+    let raw_med = simple_median(&filtered.iter().map(|s| s.price_ex.unwrap()).collect::<Vec<_>>());
+    let scarce_high_value = n_used < 5 && raw_med >= 100.0;
+
+    // 4. Combined weighting: buyout_weight * time_decay_weight.
+    let mut stale_count = 0usize;
     let mut pairs: Vec<(f64, f64)> = filtered
         .iter()
         .map(|s| {
             let price = s.price_ex.unwrap();
-            let w = match s.indexed {
+            let mut time_w: f64 = match s.indexed {
                 Some(ts) => {
                     let age = now.signed_duration_since(ts);
-                    if age < Duration::hours(24) {
+                    if age < Duration::hours(2) {
                         1.0
+                    } else if age < Duration::hours(24) {
+                        0.85
                     } else if age < Duration::days(3) {
-                        0.7
+                        0.50
                     } else {
-                        0.4
+                        stale_count += 1;
+                        0.25
                     }
                 }
-                None => 0.7,
+                None => 0.70,
             };
+            if scarce_high_value {
+                time_w = time_w.max(0.75);
+            }
+            let w = (s.buyout_kind.weight() * time_w).max(0.05);
             (price, w)
         })
         .collect();
 
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // 5. Weighted quantiles.
-    let quick_sell_ex = weighted_quantile(&pairs, 0.15);
-    let list_price_ex = weighted_quantile(&pairs, 0.30);
-    let q25 = weighted_quantile(&pairs, 0.25);
-    let q50 = weighted_quantile(&pairs, 0.50);
+    // 5. Weighted quantiles & quick-sell cluster.
+    let fair_low_ex = weighted_quantile(&pairs, 0.25);
+    let list_price_ex = weighted_quantile(&pairs, 0.50);
     let high_ex = weighted_quantile(&pairs, 0.75);
+    let quick_cluster = if pairs.len() >= 4 {
+        &pairs[2..pairs.len().min(8)]
+    } else {
+        &pairs[..]
+    };
+    let cluster_med = weighted_quantile(quick_cluster, 0.50);
+    let quick_sell_ex = (cluster_med * 0.925).min(list_price_ex).max(0.1);
 
-    // 6. Confidence level.
-    let spread = if q50 > 0.0 { (high_ex - q25) / q50 } else { f64::INFINITY };
+    // 6. Confidence level & percentage (sample size + IQR spread + freshness).
+    let spread = if list_price_ex > 0.0 {
+        (high_ex - fair_low_ex) / list_price_ex
+    } else {
+        f64::INFINITY
+    };
+    let sample_score = ((n_used as f64) / 12.0).clamp(0.0, 1.0);
+    let spread_score = (1.0 - (spread / 1.5)).clamp(0.0, 1.0);
+    let stale_ratio = (stale_count as f64) / (n_used as f64);
+    let freshness_score = (1.0 - stale_ratio * 0.4).clamp(0.5, 1.0);
+    let conf_pct = ((0.45 * sample_score + 0.35 * spread_score + 0.20 * freshness_score) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+
     let confidence = if n_used >= 10 && spread < 0.6 {
         Confidence::High
     } else if n_used >= 5 {
@@ -204,14 +263,20 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     if n_used >= 10 && spread >= 0.6 {
         notes.push(format!("wide price spread (IQR/median = {:.2})", spread));
     }
+    if stale_count > 0 {
+        notes.push(format!("{} stale listing(s) (>72h)", stale_count));
+    }
 
     PriceEstimate {
         quick_sell_ex,
+        fair_low_ex,
         list_price_ex,
         high_ex,
         n_raw,
         n_used,
         confidence,
+        confidence_pct: conf_pct,
+        stale_count,
         notes,
     }
 }
