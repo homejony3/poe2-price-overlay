@@ -13,16 +13,15 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorking
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LMENU, VK_MBUTTON, VK_MENU,
-    VK_RBUTTON, VK_RMENU,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LMENU, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RMENU,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
+    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
 };
 
 pub const OVERLAY_WIDTH: i32 = 780;
@@ -90,6 +89,25 @@ pub fn scale_logical_to_physical(
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_AUTO_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+static IS_RESIZING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_resizing(active: bool) {
+    IS_RESIZING.store(active, Ordering::Relaxed);
+}
+
+pub fn is_resizing() -> bool {
+    IS_RESIZING.load(Ordering::Relaxed)
+}
+
+pub fn primary_mouse_down() -> bool {
+    // SAFETY: Querying standard Win32 virtual key state.
+    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+pub fn escape_key_down() -> bool {
+    // SAFETY: Querying standard Win32 virtual key state.
+    unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 }
+}
 
 fn monotonic_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -148,24 +166,48 @@ pub fn spawn_click_outside_thread(hwnd: Arc<AtomicIsize>, hide_on_focus_loss: Ar
         .name("click-outside-watcher".to_string())
         .spawn(move || {
             let mut prev_down = false;
+            let mut prev_esc = false;
             loop {
                 let oh = hwnd.load(Ordering::Relaxed);
-                if !hide_on_focus_loss.load(Ordering::Relaxed) || oh == 0 || !is_window_visible(oh) {
+                if oh == 0 || !is_window_visible(oh) {
                     prev_down = false;
-                    std::thread::sleep(Duration::from_millis(120));
+                    prev_esc = false;
+                    std::thread::sleep(Duration::from_millis(80));
                     continue;
                 }
+                let esc_down = escape_key_down();
+                if esc_down && !prev_esc && ms_since_shown() >= 150 {
+                    set_resizing(false);
+                    let restore = if foreground_window() == oh {
+                        let poe2 = find_poe2_window();
+                        (poe2 != 0 && is_window_visible(poe2)).then_some(poe2)
+                    } else {
+                        None
+                    };
+                    hide_overlay(oh, restore);
+                    prev_esc = true;
+                    prev_down = false;
+                    continue;
+                }
+                prev_esc = esc_down;
+
                 let down = any_mouse_button_down();
-                if down && !prev_down && ms_since_shown() >= 300 {
+                if hide_on_focus_loss.load(Ordering::Relaxed)
+                    && !is_resizing()
+                    && down
+                    && !prev_down
+                    && ms_since_shown() >= 300
+                {
                     if let Some(rect) = window_rect(oh) {
                         if is_point_outside_rect(cursor_pos(), rect) {
                             LAST_AUTO_HIDDEN_MS.store(monotonic_ms().max(1), Ordering::Relaxed);
+                            set_resizing(false);
                             hide_overlay(oh, None);
                         }
                     }
                 }
                 prev_down = down;
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
         });
 }
@@ -404,6 +446,60 @@ pub fn clamp_overlay_pos(
     (x, y)
 }
 
+pub fn monitor_work_area_for_point(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    let r = monitor_work_area(POINT { x, y });
+    (r.left, r.top, r.right, r.bottom)
+}
+
+pub fn compute_resized_rect(
+    edge: ResizeEdge,
+    start_rect: (i32, i32, i32, i32),
+    dx: i32,
+    dy: i32,
+    min_w: i32,
+    min_h: i32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (mut l, mut t, mut r, mut b) = start_rect;
+    match edge {
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
+            l = (l + dx).clamp(work.0, r - min_w);
+        }
+        ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
+            r = (r + dx).clamp(l + min_w, work.2);
+        }
+        _ => {}
+    }
+    match edge {
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
+            t = (t + dy).clamp(work.1, b - min_h);
+        }
+        ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => {
+            b = (b + dy).clamp(t + min_h, work.3);
+        }
+        _ => {}
+    }
+    (l, t, (r - l).max(min_w), (b - t).max(min_h))
+}
+
+pub fn set_window_rect(hwnd_val: isize, x: i32, y: i32, w: i32, h: i32) {
+    if hwnd_val == 0 {
+        return;
+    }
+    // SAFETY: Non-modal Win32 resize without stealing focus or copying stale pixels.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd_from_isize(hwnd_val),
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
+        );
+    }
+}
+
 pub fn resize_overlay_keep_pos(hwnd_val: isize, w: i32, h: i32) {
     let Some((cur_l, cur_t, _, _)) = window_rect(hwnd_val) else {
         return;
@@ -427,7 +523,7 @@ pub fn resize_overlay_keep_pos(hwnd_val: isize, w: i32, h: i32) {
             y,
             w,
             h,
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
         );
     }
 }
@@ -522,27 +618,6 @@ pub fn start_window_drag(hwnd_val: isize) {
     }
 }
 
-pub fn start_window_resize(hwnd_val: isize, edge: ResizeEdge) {
-    if hwnd_val == 0 {
-        return;
-    }
-    let ht = match edge {
-        ResizeEdge::Left => HTLEFT,
-        ResizeEdge::Right => HTRIGHT,
-        ResizeEdge::Top => HTTOP,
-        ResizeEdge::Bottom => HTBOTTOM,
-        ResizeEdge::TopLeft => HTTOPLEFT,
-        ResizeEdge::TopRight => HTTOPRIGHT,
-        ResizeEdge::BottomLeft => HTBOTTOMLEFT,
-        ResizeEdge::BottomRight => HTBOTTOMRIGHT,
-    };
-    // SAFETY: Initiates native Win32 border resize on the borderless window.
-    unsafe {
-        let _ = ReleaseCapture();
-        let _ = SendMessageW(hwnd_from_isize(hwnd_val), WM_NCLBUTTONDOWN, ht as usize, 0);
-    }
-}
-
 pub fn open_url_browser(url: &str) {
     let op = to_wide("open");
     let target = to_wide(url);
@@ -590,8 +665,31 @@ pub fn write_clipboard_retry(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_overlay_pos, is_point_outside_rect, scale_logical_to_physical, top_left_overlay_pos,
+        clamp_overlay_pos, compute_resized_rect, is_point_outside_rect, scale_logical_to_physical,
+        top_left_overlay_pos, ResizeEdge,
     };
+
+    #[test]
+    fn compute_resized_rect_anchors_opposite_edges() {
+        let start = (100, 100, 900, 700);
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(
+            compute_resized_rect(ResizeEdge::Right, start, 120, 0, 480, 380, work),
+            (100, 100, 920, 600)
+        );
+        assert_eq!(
+            compute_resized_rect(ResizeEdge::Left, start, 500, 0, 480, 380, work),
+            (420, 100, 480, 600)
+        );
+        assert_eq!(
+            compute_resized_rect(ResizeEdge::BottomRight, start, 2000, 2000, 480, 380, work),
+            (100, 100, 1820, 940)
+        );
+        assert_eq!(
+            compute_resized_rect(ResizeEdge::TopLeft, start, -200, -200, 480, 380, work),
+            (0, 0, 900, 700)
+        );
+    }
 
     #[test]
     fn scale_logical_to_physical_respects_dpi_and_work_area() {

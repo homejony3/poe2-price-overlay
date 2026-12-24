@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.4 (contact: matic)";
+pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.5 (contact: matic)";
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 const ITEMS_URL: &str = "https://www.pathofexile.com/api/trade2/data/items";
 const STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
@@ -357,12 +357,148 @@ impl StatDb {
         Ok(db)
     }
 
+    /// Protected variant routing static fetches through `TradeClient::fetch_static_json`
+    /// with 429 lockout checks, `POESESSID`, and 600ms spacing between requests.
+    pub async fn load_or_refresh_with_trade(
+        trade: &crate::trade::TradeClient,
+        cache_dir: &Path,
+        force_refresh: bool,
+    ) -> Result<Self, StatsError> {
+        fs::create_dir_all(cache_dir)?;
+        let stats_path = cache_dir.join("stats.json");
+        let items_path = cache_dir.join("items.json");
+        let static_path = cache_dir.join("static.json");
+
+        let mut hit_429 = false;
+        let mut fetched_any = false;
+
+        let stats_json = if force_refresh || is_stale(&stats_path, Duration::hours(24)) {
+            fetched_any = true;
+            match trade.fetch_static_json(STATS_URL).await {
+                Ok(body) => {
+                    let _ = fs::write(&stats_path, &body);
+                    body
+                }
+                Err(crate::trade::TradeError::RateLimited(_)) => {
+                    hit_429 = true;
+                    if stats_path.exists() {
+                        fs::read_to_string(&stats_path)?
+                    } else {
+                        return Err(StatsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "Rate limited by Trade API before stats.json was cached",
+                        )));
+                    }
+                }
+                Err(_) if stats_path.exists() => fs::read_to_string(&stats_path)?,
+                Err(e) => {
+                    return Err(StatsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        e.to_string(),
+                    )));
+                }
+            }
+        } else {
+            fs::read_to_string(&stats_path)?
+        };
+
+        let mut db = Self::from_json_str(&stats_json)?;
+
+        if !hit_429 && (force_refresh || is_stale(&items_path, Duration::hours(24))) {
+            if fetched_any {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            fetched_any = true;
+            match trade.fetch_static_json(ITEMS_URL).await {
+                Ok(body) => {
+                    let _ = fs::write(&items_path, &body);
+                    db.load_base_types_from_items_json(&body);
+                }
+                Err(crate::trade::TradeError::RateLimited(_)) => {
+                    hit_429 = true;
+                    if let Ok(cached) = fs::read_to_string(&items_path) {
+                        db.load_base_types_from_items_json(&cached);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(cached) = fs::read_to_string(&items_path) {
+                        db.load_base_types_from_items_json(&cached);
+                    }
+                }
+            }
+        } else if let Ok(cached) = fs::read_to_string(&items_path) {
+            db.load_base_types_from_items_json(&cached);
+        }
+
+        if !hit_429 && (force_refresh || is_stale(&static_path, Duration::hours(24))) {
+            if fetched_any {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            match trade.fetch_static_json(STATIC_URL).await {
+                Ok(body) => {
+                    let _ = fs::write(&static_path, &body);
+                    db.load_static_images_from_json(&body);
+                }
+                Err(_) => {
+                    if let Ok(cached) = fs::read_to_string(&static_path) {
+                        db.load_static_images_from_json(&cached);
+                    }
+                }
+            }
+        } else if let Ok(cached) = fs::read_to_string(&static_path) {
+            db.load_static_images_from_json(&cached);
+        }
+
+        Ok(db)
+    }
+
     /// Matches a parsed item modifier against the official stat database in O(1).
     pub fn match_mod(&self, m: &ItemMod, item_class: &str) -> Option<StatMatch> {
         self.match_mod_prefer_explicit(m, item_class, m.kind == ModKind::Crafted)
     }
 
     /// Matches a modifier, optionally checking `explicit` before `crafted`/`fractured`/`desecrated`.
+    /// Falls back to matching each line individually for multi-line hybrid affixes (e.g. Conqueror's
+    /// `% increased Physical Damage` + `+# to Accuracy Rating`).
+    pub fn match_mod_all_prefer_explicit(
+        &self,
+        m: &ItemMod,
+        item_class: &str,
+        prefer_explicit: bool,
+    ) -> Vec<(StatMatch, String, Vec<(f64, f64)>)> {
+        if let Some(sm) = self.match_mod_prefer_explicit(m, item_class, prefer_explicit) {
+            return vec![(sm, m.text.replace('\n', " / "), m.ranges.clone())];
+        }
+        if !m.text.contains('\n') {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut range_cursor = 0usize;
+        for raw_line in m.text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (_tpl, line_vals) = extract_template_and_values(line);
+            let take_n = line_vals.len().min(m.ranges.len().saturating_sub(range_cursor));
+            let line_ranges = m.ranges[range_cursor..range_cursor + take_n].to_vec();
+            range_cursor += take_n;
+            let sub = ItemMod {
+                text: line.to_string(),
+                values: line_vals,
+                kind: m.kind,
+                affix: m.affix,
+                tier: m.tier,
+                mod_name: m.mod_name.clone(),
+                ranges: line_ranges.clone(),
+            };
+            if let Some(sm) = self.match_mod_prefer_explicit(&sub, item_class, prefer_explicit) {
+                out.push((sm, line.to_string(), line_ranges));
+            }
+        }
+        out
+    }
+
     pub fn match_mod_prefer_explicit(
         &self,
         m: &ItemMod,

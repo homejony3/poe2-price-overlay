@@ -1,7 +1,8 @@
 use crate::categories::trade_category_for_item_class;
 use crate::classifier::{
-    classify_item, detect_item_archetype, has_exceptional_sockets, is_off_archetype_mod,
-    normal_max_sockets, slot_mod_weight, ItemRoute,
+    catalyst_matches_mod, classify_item, detect_item_archetype, has_exceptional_sockets,
+    is_off_archetype_mod, mod_offensive_side, normal_max_sockets, slot_mod_weight_scored,
+    ItemArchetype, ItemRoute,
 };
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::stats::{PseudoGroup, StatDb};
@@ -61,6 +62,8 @@ pub struct FilterRow {
     pub option: Option<Value>,
     pub enabled: bool,
     pub kind: String,
+    #[serde(default)]
+    pub affix_tag: Option<String>,
 }
 
 const JUNK_PATTERNS: &[&str] = &[
@@ -286,8 +289,8 @@ pub fn enforce_complexity_budget(rows: &mut [FilterRow], item_class: &str) {
             .enumerate()
             .filter(|(_, r)| r.enabled && r.kind != "implicit")
             .min_by(|(_, a), (_, b)| {
-                let wa = slot_mod_weight(item_class, &a.label, &a.stat_id);
-                let wb = slot_mod_weight(item_class, &b.label, &b.stat_id);
+                let wa = slot_mod_weight_scored(item_class, &a.label, &a.stat_id, a.value, None, None);
+                let wb = slot_mod_weight_scored(item_class, &b.label, &b.stat_id, b.value, None, None);
                 wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(i, _)| i);
@@ -631,15 +634,19 @@ fn build_default_rows(
     if item.rarity == Rarity::Unique {
         let mut rows = Vec::new();
         for m in &item.mods {
-            if let Some(sm) = stats.match_mod(m, &item.item_class) {
-                let is_anoint =
-                    m.kind == ModKind::Enchant && m.text.to_ascii_lowercase().starts_with("allocates ");
-                let is_variant = (sm.id.contains('|') || sm.option.is_some()) && m.kind != ModKind::Enchant;
+            let prefer_explicit = m.kind == ModKind::Crafted;
+            for (sm, line_text, line_ranges) in
+                stats.match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
+            {
+                let is_anoint = m.kind == ModKind::Enchant
+                    && line_text.to_ascii_lowercase().starts_with("allocates ");
+                let is_variant =
+                    (sm.id.contains('|') || sm.option.is_some()) && m.kind != ModKind::Enchant;
                 if mode != SearchMode::Narrow && !is_variant && !is_anoint {
                     continue;
                 }
                 let avg = primary_value(&sm.values);
-                let has_range = !m.ranges.is_empty();
+                let has_range = !line_ranges.is_empty();
                 let enabled = if is_variant {
                     true
                 } else if is_anoint {
@@ -649,20 +656,21 @@ fn build_default_rows(
                 };
                 let (min, max) = if sm.option.is_some() || avg <= 0.0 {
                     (None, None)
-                } else if is_variant && is_discrete_tier_stat(&m.text) {
+                } else if is_variant && is_discrete_tier_stat(&line_text) {
                     (Some(avg.floor()), Some(avg.ceil()))
                 } else {
                     (Some(round_human_breakpoint(avg, pct, true)), None)
                 };
                 rows.push(FilterRow {
                     stat_id: sm.id,
-                    label: m.text.replace('\n', " / "),
+                    label: line_text,
                     value: avg,
                     min,
                     max,
                     option: sm.option,
                     enabled,
                     kind: m.kind.label().to_string(),
+                    affix_tag: m.affix_tier_tag(),
                 });
             }
         }
@@ -670,6 +678,7 @@ fn build_default_rows(
     }
 
     let mut rows: Vec<FilterRow> = Vec::new();
+    let mut row_tiers: Vec<Option<u8>> = Vec::new();
     let route = classify_item(item);
     let crafting_base = mode != SearchMode::Broad && route == ItemRoute::CraftingBase;
     let has_any_tier = item
@@ -690,7 +699,9 @@ fn build_default_rows(
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
+                    affix_tag: None,
                 });
+                row_tiers.push(None);
             }
         } else if item.open_suffixes > 0 {
             if let Some(id) = &stats.pseudo.empty_suffix {
@@ -703,7 +714,9 @@ fn build_default_rows(
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
+                    affix_tag: None,
                 });
+                row_tiers.push(None);
             }
         }
     }
@@ -736,7 +749,9 @@ fn build_default_rows(
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
+                    affix_tag: None,
                 });
+                row_tiers.push(None);
             }
         }
         if let Some(id) = &stats.pseudo.chaos_res {
@@ -751,7 +766,9 @@ fn build_default_rows(
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
+                    affix_tag: None,
                 });
+                row_tiers.push(None);
             }
         }
         if let Some(id) = &stats.pseudo.total_attributes {
@@ -766,7 +783,9 @@ fn build_default_rows(
                     option: None,
                     enabled: true,
                     kind: "pseudo".to_string(),
+                    affix_tag: None,
                 });
+                row_tiers.push(None);
             }
         }
     }
@@ -790,29 +809,31 @@ fn build_default_rows(
             continue;
         }
 
-        // Skip individual resistance/attribute lines if collapsed into a pseudo total.
-        if use_pseudos {
-            if let Some(grp) = stats.is_pseudo_covered_line(&m.text) {
-                let low = m.text.to_ascii_lowercase();
-                if grp == PseudoGroup::Resistance
-                    && ((low.contains("chaos") && has_chaos_res_pseudo)
-                        || (!low.contains("chaos") && has_ele_res_pseudo))
-                {
-                    continue;
-                }
-                if grp == PseudoGroup::Attribute && has_attr_pseudo {
-                    continue;
+        let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
+        for (sm, line_text, line_ranges) in
+            stats.match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
+        {
+            // Skip individual resistance/attribute lines if collapsed into a pseudo total.
+            if use_pseudos {
+                if let Some(grp) = stats.is_pseudo_covered_line(&line_text) {
+                    let low = line_text.to_ascii_lowercase();
+                    if grp == PseudoGroup::Resistance
+                        && ((low.contains("chaos") && has_chaos_res_pseudo)
+                            || (!low.contains("chaos") && has_ele_res_pseudo))
+                    {
+                        continue;
+                    }
+                    if grp == PseudoGroup::Attribute && has_attr_pseudo {
+                        continue;
+                    }
                 }
             }
-        }
 
-        let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
-        if let Some(sm) = stats.match_mod_prefer_explicit(m, &item.item_class, prefer_explicit) {
             let val = primary_value(&sm.values);
-            let junk = is_junk_stat(&m.text, val) || is_junk_stat(&sm.text, val);
-            let is_charm_slot = m.text.to_ascii_lowercase().contains("charm slot");
-            let has_range = !m.ranges.is_empty()
-                && !m.ranges.iter().all(|(lo, hi)| (lo - hi).abs() < f64::EPSILON);
+            let junk = is_junk_stat(&line_text, val) || is_junk_stat(&sm.text, val);
+            let is_charm_slot = line_text.to_ascii_lowercase().contains("charm slot");
+            let has_range = !line_ranges.is_empty()
+                && !line_ranges.iter().all(|(lo, hi)| (lo - hi).abs() < f64::EPSILON);
             let fixed_implicit = m.kind == ModKind::Implicit && !has_range && !is_charm_slot;
             let skip_local_weapon = mode == SearchMode::Standard
                 && !crafting_base
@@ -824,7 +845,7 @@ fn build_default_rows(
                 && m.kind != ModKind::Implicit
                 && has_standard_armour_def_filter(item)
                 && is_redundant_local_armour_mod(&sm.text);
-            let off_archetype = is_off_archetype_mod(archetype, &m.text);
+            let off_archetype = is_off_archetype_mod(archetype, &line_text);
             let enabled = if is_anoint {
                 false
             } else if crafting_base {
@@ -859,11 +880,11 @@ fn build_default_rows(
                     SearchMode::Broad => !junk && !off_archetype && m.kind != ModKind::Implicit,
                 }
             };
-            let discrete = is_discrete_tier_stat(&m.text) || is_discrete_tier_stat(&sm.text);
+            let discrete = is_discrete_tier_stat(&line_text) || is_discrete_tier_stat(&sm.text);
             let is_boots_ms = is_boots
-                && m.text.to_ascii_lowercase().contains("movement speed")
+                && line_text.to_ascii_lowercase().contains("movement speed")
                 && val > 0.0;
-            let is_exact = is_exact_min_stat(&m.text, &sm.id, val);
+            let is_exact = is_exact_min_stat(&line_text, &sm.id, val);
             let is_t1 = m.tier == Some(1);
             let (eff_pct, tight) = if is_exact {
                 (100.0, true)
@@ -890,15 +911,15 @@ fn build_default_rows(
                     && item
                         .catalyst_type
                         .as_deref()
-                        .is_some_and(|cat| catalyst_matches_mod(cat, &m.text))
+                        .is_some_and(|cat| catalyst_matches_mod(cat, &line_text))
                 {
                     val / (1.0 + cat_q as f64 / 100.0)
                 } else {
                     val
                 };
                 let mut min_v = round_human_breakpoint(eff_val, eff_pct, tight);
-                if !crafting_base && mode == SearchMode::Standard && m.ranges.len() == 1 {
-                    let lo = m.ranges[0].0;
+                if !crafting_base && mode == SearchMode::Standard && line_ranges.len() == 1 {
+                    let lo = line_ranges[0].0;
                     let lo_bp = round_human_breakpoint(lo, 100.0, false);
                     if lo_bp > min_v && lo_bp <= eff_val {
                         min_v = lo_bp;
@@ -906,10 +927,10 @@ fn build_default_rows(
                 }
                 let max_v = if mode == SearchMode::Broad || crafting_base || m.tier == Some(1) {
                     None
-                } else if m.ranges.len() == 1 && m.ranges[0].1 > m.ranges[0].0 {
-                    Some(m.ranges[0].1.ceil())
-                } else if m.ranges.len() == 2 {
-                    Some(((m.ranges[0].1 + m.ranges[1].1) / 2.0).ceil())
+                } else if line_ranges.len() == 1 && line_ranges[0].1 > line_ranges[0].0 {
+                    Some(line_ranges[0].1.ceil())
+                } else if line_ranges.len() == 2 {
+                    Some(((line_ranges[0].1 + line_ranges[1].1) / 2.0).ceil())
                 } else if mode == SearchMode::Standard {
                     Some(round_up_breakpoint(val, 125.0))
                 } else {
@@ -917,21 +938,127 @@ fn build_default_rows(
                 };
                 (Some(min_v), max_v)
             };
+
+            let tag = m.affix_tier_tag();
+            if sm.option.is_none() {
+                if let Some(pos) = rows
+                    .iter()
+                    .position(|r| r.option.is_none() && r.stat_id == sm.id)
+                {
+                    let existing = &mut rows[pos];
+                    existing.value += val;
+                    existing.min = (existing.value > 0.0)
+                        .then(|| round_human_breakpoint(existing.value, pct, false));
+                    existing.max = None;
+                    existing.enabled |= enabled;
+                    if let Some(new_tag) = tag {
+                        match existing.affix_tag.as_mut() {
+                            Some(cur) if !cur.split('+').any(|t| t == new_tag) => {
+                                cur.push('+');
+                                cur.push_str(&new_tag);
+                            }
+                            None => existing.affix_tag = Some(new_tag),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(cur_t), Some(new_t)) = (row_tiers[pos], m.tier) {
+                        row_tiers[pos] = Some(cur_t.min(new_t));
+                    } else if row_tiers[pos].is_none() {
+                        row_tiers[pos] = m.tier;
+                    }
+                    continue;
+                }
+            }
+
             rows.push(FilterRow {
                 stat_id: sm.id,
-                label: m.text.replace('\n', " / "),
+                label: line_text,
                 value: val,
                 min,
                 max,
                 option: sm.option,
                 enabled,
                 kind: m.kind.label().to_string(),
+                affix_tag: tag,
             });
+            row_tiers.push(m.tier);
         }
     }
 
     if !crafting_base && matches!(mode, SearchMode::Broad | SearchMode::Standard) {
-        // Keep top 4-5 slot-weighted filters (up to 5 on count-group slots so count has choices).
+        let cat = item.catalyst_type.as_deref();
+        let has_explicit_ele_res = item.mods.iter().any(|m| {
+            matches!(
+                m.kind,
+                ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Crafted
+            ) && {
+                let l = m.text.to_ascii_lowercase();
+                l.contains("resistance")
+                    && (!l.contains("chaos")
+                        || l.contains("fire")
+                        || l.contains("cold")
+                        || l.contains("lightning")
+                        || l.contains("all resistances"))
+            }
+        });
+        let score_row = |idx: usize, r: &FilterRow| -> f64 {
+            if !has_explicit_ele_res
+                && r.stat_id.starts_with("pseudo.pseudo_total_elemental_resistance")
+            {
+                return 25.0;
+            }
+            slot_mod_weight_scored(
+                &item.item_class,
+                &r.label,
+                &r.stat_id,
+                r.value,
+                row_tiers.get(idx).copied().flatten(),
+                cat,
+            )
+        };
+        let slot_low = item.item_class.to_ascii_lowercase();
+        let check_conflict = slot_low.contains("ring")
+            || slot_low.contains("amulet")
+            || slot_low.contains("belt")
+            || slot_low.contains("glove");
+
+        // Offensive conflict resolution on Jewellery & Gloves: disable weaker Attack vs Caster side.
+        if check_conflict {
+            let mut atk_sum = 0.0;
+            let mut cas_sum = 0.0;
+            let mut atk_idxs = Vec::new();
+            let mut cas_idxs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                if !r.enabled {
+                    continue;
+                }
+                let sc = score_row(idx, r);
+                match mod_offensive_side(&r.label) {
+                    Some(ItemArchetype::Attack) => {
+                        atk_sum += sc;
+                        atk_idxs.push(idx);
+                    }
+                    Some(ItemArchetype::Caster) => {
+                        cas_sum += sc;
+                        cas_idxs.push(idx);
+                    }
+                    _ => {}
+                }
+            }
+            if !atk_idxs.is_empty() && !cas_idxs.is_empty() {
+                if atk_sum >= cas_sum {
+                    for i in cas_idxs {
+                        rows[i].enabled = false;
+                    }
+                } else {
+                    for i in atk_idxs {
+                        rows[i].enabled = false;
+                    }
+                }
+            }
+        }
+
+        // Keep top 4-5 slot/value/tier/catalyst-scored filters; skip < 60.0 once >= 2 are enabled.
         let cap = if mode == SearchMode::Standard && is_count_slot(&item.item_class) {
             5
         } else {
@@ -941,49 +1068,20 @@ fn build_default_rows(
             .iter()
             .enumerate()
             .filter(|(_, r)| r.enabled)
-            .map(|(idx, r)| (idx, slot_mod_weight(&item.item_class, &r.label, &r.stat_id)))
+            .map(|(idx, r)| (idx, score_row(idx, r)))
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (i, &(idx, _)) in ranked.iter().enumerate() {
-            rows[idx].enabled = i < cap;
+        let mut enabled_cnt = 0usize;
+        for &(idx, score) in &ranked {
+            let keep = enabled_cnt < cap && (enabled_cnt < 2 || score >= 60.0);
+            rows[idx].enabled = keep;
+            if keep {
+                enabled_cnt += 1;
+            }
         }
     }
 
     rows
-}
-
-fn catalyst_matches_mod(catalyst: &str, mod_text: &str) -> bool {
-    let c = catalyst.to_ascii_lowercase();
-    let m = mod_text.to_ascii_lowercase();
-    if c.contains("life") {
-        m.contains("life")
-    } else if c.contains("mana") {
-        m.contains("mana")
-    } else if c.contains("defence") || c.contains("carapace") {
-        m.contains("armour") || m.contains("evasion") || m.contains("energy shield")
-    } else if c.contains("attribute") || c.contains("adaptive") {
-        m.contains("strength") || m.contains("dexterity") || m.contains("intelligence") || m.contains("all attributes")
-    } else if c.contains("resistance") {
-        m.contains("resistance")
-    } else if c.contains("fire") {
-        m.contains("fire")
-    } else if c.contains("cold") {
-        m.contains("cold")
-    } else if c.contains("lightning") {
-        m.contains("lightning")
-    } else if c.contains("chaos") {
-        m.contains("chaos")
-    } else if c.contains("physical") {
-        m.contains("physical")
-    } else if c.contains("speed") {
-        m.contains("attack speed") || m.contains("cast speed") || m.contains("movement speed")
-    } else if c.contains("caster") {
-        m.contains("spell") || m.contains("cast speed")
-    } else if c.contains("attack") {
-        m.contains("attack") || m.contains("accuracy")
-    } else {
-        false
-    }
 }
 
 fn primary_value(values: &[f64]) -> f64 {

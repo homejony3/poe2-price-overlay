@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod auth;
 mod capture;
 mod config;
 mod hotkey;
@@ -91,7 +92,11 @@ fn main() {
     let data_dir = app_data_dir();
     let cache_dir = data_dir.join("cache");
     let obs_path = data_dir.join("data").join("observations.jsonl");
-    let trade = Arc::new(TradeClient::new().expect("Failed to initialize HTTP client"));
+    let poesessid_opt = (!config.poesessid.trim().is_empty()).then(|| config.poesessid.trim().to_string());
+    let trade = Arc::new(
+        TradeClient::with_options(Some(cache_dir.clone()), poesessid_opt)
+            .expect("Failed to initialize HTTP client"),
+    );
 
     let initial_stats = std::fs::read_to_string(cache_dir.join("stats.json"))
         .ok()
@@ -188,6 +193,16 @@ fn main() {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
+                    if !job.item.is_ninja_candidate() {
+                        for _ in 0..20 {
+                            if eng.seconds_since_user_activity() >= 5
+                                && eng.trade.search_spare_tokens() >= 3
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    }
                     let result = eng.check(job.item, SearchMode::Standard, None).await;
                     let _ = worker_tx.send(AppEvent::SessionPriced { id: job.id, result });
                     worker_ctx.request_repaint();
@@ -195,15 +210,13 @@ fn main() {
             });
         }
 
-        // Polite background TLS keep-alive + market trend harvester (1 slice every 40s, yields to Alt+E).
+        // Optional background market trend harvester (1 slice every 40s, yields to Alt+E).
         {
             let h_slot = engine_slot.clone();
-            let h_trade = trade.clone();
             let h_flag = background_harvest.clone();
             let h_tx = tx.clone();
             let h_ctx = ctx.clone();
             rt_handle.spawn(async move {
-                h_trade.warm_connection().await;
                 let mut slice_idx = 0usize;
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(40));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -211,9 +224,6 @@ fn main() {
                 loop {
                     ticker.tick().await;
                     let eng = h_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
-                    if eng.seconds_since_user_activity() >= 25 {
-                        h_trade.warm_connection().await;
-                    }
                     if !h_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }

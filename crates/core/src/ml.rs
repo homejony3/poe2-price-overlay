@@ -357,6 +357,10 @@ pub fn summarize_mod_lines(lines: &[String], sockets: u32) -> (f64, f64, f64, f6
     (ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase)
 }
 
+pub fn first_number_pub(s: &str) -> Option<f64> {
+    first_number(s)
+}
+
 fn first_number(s: &str) -> Option<f64> {
     let mut started = false;
     let mut buf = String::new();

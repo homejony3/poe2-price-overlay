@@ -257,6 +257,84 @@ pub fn meta_pill(ui: &mut egui::Ui, text: &str, fg: Color32) {
         });
 }
 
+pub fn format_affix_tier_tooltip(tag: &str) -> String {
+    tag.split('+')
+        .map(|tok| {
+            let t = tok.trim();
+            let mut chars = t.chars();
+            let lead = chars.next().map(|c| c.to_ascii_uppercase());
+            let rest: String = chars.collect();
+            let has_num = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+            match (lead, has_num) {
+                (Some('P'), true) => format!("Prefix · Tier {}", rest),
+                (Some('P'), false) if rest.is_empty() => "Prefix".to_string(),
+                (Some('S'), true) => format!("Suffix · Tier {}", rest),
+                (Some('S'), false) if rest.is_empty() => "Suffix".to_string(),
+                (Some('T'), true) => format!("Tier {}", rest),
+                _ => t.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Renders a subtle translucent prefix/suffix tier badge (e.g. `P1`, `S2`, `P1+P3`).
+pub fn affix_tier_mark(ui: &mut egui::Ui, tag: &str) {
+    let lead = tag
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('T');
+    let best_tier: Option<u32> = tag
+        .split('+')
+        .filter_map(|tok| {
+            let digits: String = tok.chars().filter(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .min();
+
+    let (fg_a, fill_a, border_a) = if best_tier == Some(1) {
+        (235, 34, 115)
+    } else if best_tier.is_some_and(|t| t >= 5) {
+        (148, 16, 44)
+    } else {
+        (208, 24, 72)
+    };
+
+    let (fg, fill, border) = match lead {
+        'P' => (
+            Color32::from_rgba_unmultiplied(154, 204, 246, fg_a),
+            Color32::from_rgba_unmultiplied(56, 122, 188, fill_a),
+            Color32::from_rgba_unmultiplied(118, 178, 232, border_a),
+        ),
+        'S' => (
+            Color32::from_rgba_unmultiplied(232, 192, 122, fg_a),
+            Color32::from_rgba_unmultiplied(194, 146, 68, fill_a),
+            Color32::from_rgba_unmultiplied(212, 170, 96, border_a),
+        ),
+        _ => (
+            Color32::from_rgba_unmultiplied(178, 182, 194, fg_a),
+            Color32::from_rgba_unmultiplied(112, 118, 132, fill_a),
+            Color32::from_rgba_unmultiplied(142, 148, 164, border_a),
+        ),
+    };
+
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(tag).color(fg).size(9.5).strong())
+                    .selectable(false)
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        })
+        .response;
+    resp.on_hover_text(format_affix_tier_tooltip(tag));
+}
+
 pub fn segmented_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     ui.add(
         egui::Button::new(

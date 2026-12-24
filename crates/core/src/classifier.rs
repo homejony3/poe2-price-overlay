@@ -168,13 +168,21 @@ pub fn detect_item_archetype(item: &ParsedItem) -> ItemArchetype {
             || l.contains("increased spell damage")
             || l.contains("cast speed")
     });
-    let has_attack_mod = item.mods.iter().any(|m| {
+    let has_skill_attack_mod = item.mods.iter().any(|m| {
         let l = m.text.to_ascii_lowercase();
         l.contains("to level of ")
             && (l.contains("attack") || l.contains("melee") || l.contains("projectile"))
     });
+    let has_attack_mod = has_skill_attack_mod
+        || item.mods.iter().any(|m| {
+            let l = m.text.to_ascii_lowercase();
+            (l.contains("adds ") && l.contains("damage to attacks"))
+                || l.contains("elemental damage with attacks")
+        });
 
-    if (caster_slot || has_spell_mod) && pdps < 80.0 && !has_attack_mod {
+    if caster_slot && pdps < 80.0 && !has_skill_attack_mod {
+        ItemArchetype::Caster
+    } else if has_spell_mod && pdps < 80.0 && !has_attack_mod {
         ItemArchetype::Caster
     } else if (martial_slot || pdps >= 60.0 || has_attack_mod) && !has_spell_mod {
         ItemArchetype::Attack
@@ -203,35 +211,188 @@ pub fn is_off_archetype_mod(archetype: ItemArchetype, label: &str) -> bool {
     }
 }
 
+/// Returns true when a jewellery catalyst type boosts the given modifier line.
+pub fn catalyst_matches_mod(catalyst: &str, mod_text: &str) -> bool {
+    let c = catalyst.to_ascii_lowercase();
+    let m = mod_text.to_ascii_lowercase();
+    if c.contains("life") {
+        m.contains("life")
+    } else if c.contains("mana") {
+        m.contains("mana")
+    } else if c.contains("defence") || c.contains("carapace") {
+        m.contains("armour") || m.contains("evasion") || m.contains("energy shield")
+    } else if c.contains("attribute") || c.contains("adaptive") {
+        m.contains("strength")
+            || m.contains("dexterity")
+            || m.contains("intelligence")
+            || m.contains("all attributes")
+    } else if c.contains("resistance") {
+        m.contains("resistance")
+    } else if c.contains("fire") {
+        m.contains("fire")
+    } else if c.contains("cold") {
+        m.contains("cold")
+    } else if c.contains("lightning") {
+        m.contains("lightning")
+    } else if c.contains("chaos") {
+        m.contains("chaos")
+    } else if c.contains("physical") {
+        m.contains("physical")
+    } else if c.contains("speed") {
+        m.contains("attack speed") || m.contains("cast speed") || m.contains("movement speed")
+    } else if c.contains("caster") {
+        m.contains("spell") || m.contains("cast speed")
+    } else if c.contains("attack") {
+        m.contains("attack") || m.contains("accuracy")
+    } else {
+        false
+    }
+}
+
+/// Identifies whether a modifier is strictly Attack-aligned or Caster-aligned for conflict pruning.
+pub fn mod_offensive_side(label: &str) -> Option<ItemArchetype> {
+    let l = label.to_ascii_lowercase();
+    if l.contains("damage to attacks")
+        || l.contains("increased attack speed")
+        || l.contains("accuracy rating")
+        || l.contains("elemental damage with attacks")
+        || l.contains("level of all melee")
+        || l.contains("level of all attack")
+        || l.contains("bow damage")
+    {
+        Some(ItemArchetype::Attack)
+    } else if l.contains("increased cast speed")
+        || l.contains("increased spell damage")
+        || l.contains("for spells")
+        || l.contains("spell critical")
+        || l.contains("level of all spell")
+    {
+        Some(ItemArchetype::Caster)
+    } else {
+        None
+    }
+}
+
 /// Slot-aware meta mod importance weight (higher = more valuable to buyers in PoE2).
 pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
+    slot_mod_weight_scored(item_class, label, stat_id, 0.0, None, None)
+}
+
+/// Value-, tier-, and catalyst-aware meta mod importance score for PoE 2 items.
+pub fn slot_mod_weight_scored(
+    item_class: &str,
+    label: &str,
+    stat_id: &str,
+    value: f64,
+    tier: Option<u8>,
+    catalyst_type: Option<&str>,
+) -> f64 {
     let slot = item_class.to_ascii_lowercase();
     let l = label.to_ascii_lowercase();
+    let has_val = value.is_finite() && value > 0.0;
 
-    // Always top-priority universal mods.
-    if l.contains("charm slot") {
-        return 100.0;
-    }
-    if stat_id.starts_with("pseudo.pseudo_number_of_empty_") {
-        return 90.0;
-    }
-    if l.contains("to level of all") || l.contains("to level of ") {
-        return 95.0;
-    }
-    if l.contains("spirit") {
-        return 92.0;
-    }
-
-    // Slot-specific weighting.
-    if slot.contains("boot") {
+    let mut score: f64 = if l.contains("charm slot") {
+        if has_val && value >= 2.0 {
+            100.0
+        } else {
+            95.0
+        }
+    } else if stat_id.starts_with("pseudo.pseudo_number_of_empty_") {
+        90.0
+    } else if l.contains("to level of all") || l.contains("to level of ") {
+        if slot.contains("amulet") {
+            98.0
+        } else if slot.contains("glove") && l.contains("melee") {
+            97.0
+        } else {
+            95.0
+        }
+    } else if l.contains("spirit") {
+        if slot.contains("sceptre") {
+            94.0
+        } else if has_val && value >= 30.0 {
+            96.0
+        } else {
+            86.0
+        }
+    } else if has_val
+        && (stat_id.starts_with("pseudo.pseudo_total_elemental_resistance")
+            || l.contains("total elemental resistance"))
+    {
+        if slot.contains("jewel") {
+            if value >= 10.0 {
+                80.0
+            } else {
+                40.0
+            }
+        } else if value < 36.0 {
+            34.0
+        } else if value < 60.0 {
+            76.0
+        } else if value < 90.0 {
+            88.0
+        } else {
+            94.0
+        }
+    } else if has_val
+        && (stat_id.starts_with("pseudo.pseudo_total_chaos_resistance")
+            || l.contains("total to chaos resistance"))
+    {
+        if value < 15.0 {
+            45.0
+        } else if value < 24.0 {
+            74.0
+        } else {
+            88.0
+        }
+    } else if has_val
+        && (stat_id.starts_with("pseudo.pseudo_total_attributes")
+            || l.contains("total to attributes"))
+    {
+        if value < 35.0 {
+            44.0
+        } else if value < 60.0 {
+            76.0
+        } else {
+            88.0
+        }
+    } else if slot.contains("boot") {
         if l.contains("movement speed") {
-            return 98.0;
+            if !has_val || value >= 35.0 {
+                100.0
+            } else if value >= 25.0 {
+                98.0
+            } else if value >= 15.0 {
+                88.0
+            } else {
+                60.0
+            }
+        } else if l.contains("total elemental resistance") || l.contains("resistance") {
+            84.0
+        } else if l.contains("maximum life") {
+            if has_val && value < 60.0 {
+                52.0
+            } else if has_val && value >= 100.0 {
+                92.0
+            } else {
+                82.0
+            }
+        } else if l.contains("energy shield") {
+            80.0
+        } else {
+            20.0
         }
-        if l.contains("total elemental resistance") || l.contains("resistance") {
-            return 84.0;
-        }
-        if l.contains("maximum life") || l.contains("energy shield") {
-            return 80.0;
+    } else if slot.contains("quiver") {
+        if l.contains("adds ") {
+            if !has_val || value >= 10.0 {
+                90.0
+            } else {
+                55.0
+            }
+        } else if l.contains("bow damage") || l.contains("attack speed") || l.contains("critical") {
+            89.0
+        } else {
+            25.0
         }
     } else if slot.contains("bow")
         || slot.contains("crossbow")
@@ -249,122 +410,299 @@ pub fn slot_mod_weight(item_class: &str, label: &str, stat_id: &str) -> f64 {
         || slot.contains("talisman")
     {
         if l.contains("additional arrow") || l.contains("additional projectile") {
-            return 94.0;
-        }
-        if l.contains("critical") {
-            return 86.0;
-        }
-        if l.contains("increased physical damage")
+            94.0
+        } else if l.contains("gain ") && l.contains("extra") {
+            90.0
+        } else if l.contains("elemental damage with attacks") {
+            if !has_val || value >= 60.0 {
+                88.0
+            } else {
+                68.0
+            }
+        } else if l.contains("critical") {
+            86.0
+        } else if l.contains("increased physical damage")
             || l.contains("increased spell damage")
             || l.contains("increased elemental damage")
             || l.contains("adds ")
         {
-            return 84.0;
-        }
-        if l.contains("attack speed") || l.contains("cast speed") {
-            return 82.0;
-        }
-        if l.contains("gain ") && l.contains("extra") {
-            return 80.0;
+            84.0
+        } else if l.contains("attack speed") || l.contains("cast speed") {
+            82.0
+        } else {
+            20.0
         }
     } else if slot.contains("ring") || slot.contains("amulet") || slot.contains("belt") {
-        if l.contains("total elemental resistance") || l.contains("resistance") {
-            return 88.0;
-        }
-        if l.contains("maximum life") || l.contains("energy shield") {
-            return 84.0;
-        }
-        if l.contains("rarity of items found") {
-            return 86.0;
-        }
-        if l.contains("adds ") {
-            return 78.0;
-        }
-        if l.contains("attribute")
+        let is_ring = slot.contains("ring");
+        let is_amulet = slot.contains("amulet");
+        let is_belt = slot.contains("belt");
+
+        if l.contains("adds ") && l.contains("physical") && l.contains("attack") {
+            if !has_val || value >= 10.0 {
+                95.0
+            } else if value >= 7.0 {
+                86.0
+            } else if value >= 5.0 {
+                74.0
+            } else {
+                22.0
+            }
+        } else if l.contains("adds ")
+            && (l.contains("cold")
+                || l.contains("lightning")
+                || l.contains("fire")
+                || l.contains("chaos"))
+            && l.contains("attack")
+        {
+            if !has_val || value >= 18.0 {
+                91.0
+            } else if value >= 12.0 {
+                84.0
+            } else if value >= 7.0 {
+                70.0
+            } else {
+                20.0
+            }
+        } else if l.contains("rarity of items found") {
+            if has_val && value < 16.0 {
+                48.0
+            } else if has_val && value >= 24.0 {
+                93.0
+            } else {
+                84.0
+            }
+        } else if l.contains("maximum life") {
+            if has_val && value < 55.0 {
+                45.0
+            } else if has_val && value < 80.0 {
+                68.0
+            } else if has_val && value >= 110.0 {
+                92.0
+            } else {
+                84.0
+            }
+        } else if is_amulet && l.contains("increased maximum energy shield") {
+            if !has_val || value >= 20.0 {
+                92.0
+            } else {
+                72.0
+            }
+        } else if l.contains("energy shield") {
+            78.0
+        } else if l.contains("maximum mana") {
+            if has_val && value >= 130.0 {
+                88.0
+            } else if has_val && value >= 90.0 {
+                74.0
+            } else if has_val {
+                35.0
+            } else {
+                62.0
+            }
+        } else if is_ring
+            && (l.contains("elemental damage with attacks")
+                || (l.contains("increased ")
+                    && (l.contains("fire damage")
+                        || l.contains("cold damage")
+                        || l.contains("lightning damage")
+                        || l.contains("elemental damage"))))
+        {
+            if !has_val || value >= 22.0 {
+                86.0
+            } else {
+                62.0
+            }
+        } else if l.contains("attack speed") {
+            if !has_val || value >= 8.0 {
+                85.0
+            } else {
+                64.0
+            }
+        } else if l.contains("cast speed") {
+            if !has_val || value >= 14.0 {
+                85.0
+            } else {
+                64.0
+            }
+        } else if is_amulet && l.contains("critical") {
+            87.0
+        } else if is_amulet && l.contains("spell damage") {
+            if !has_val || value >= 35.0 {
+                85.0
+            } else {
+                60.0
+            }
+        } else if is_belt && l.contains("strength") {
+            if !has_val || value >= 30.0 {
+                82.0
+            } else {
+                56.0
+            }
+        } else if is_belt && l.contains("flask") {
+            if !has_val || value >= 25.0 {
+                72.0
+            } else {
+                45.0
+            }
+        } else if l.contains("resistance") {
+            if has_val && value < 20.0 {
+                52.0
+            } else if has_val && value >= 35.0 {
+                86.0
+            } else {
+                76.0
+            }
+        } else if l.contains("attribute")
             || l.contains("strength")
             || l.contains("dexterity")
             || l.contains("intelligence")
         {
-            return 74.0;
-        }
-        if l.contains("stun threshold") {
-            return 60.0;
+            if is_amulet && (!has_val || value >= 45.0) {
+                86.0
+            } else if has_val && value < 20.0 {
+                40.0
+            } else {
+                70.0
+            }
+        } else if l.contains("stun threshold") {
+            60.0
+        } else if l.contains("adds ") {
+            72.0
+        } else {
+            20.0
         }
     } else if slot.contains("glove") {
         if l.contains("attack speed") {
-            return 88.0;
-        }
-        if l.contains("adds ")
-            || l.contains("rarity of items found")
-            || l.contains("maximum life")
-            || l.contains("total elemental resistance")
-            || l.contains("resistance")
-        {
-            return 84.0;
-        }
-        if l.contains("critical") {
-            return 82.0;
-        }
-        if l.contains("energy shield") {
-            return 80.0;
+            if !has_val || value >= 10.0 {
+                91.0
+            } else {
+                80.0
+            }
+        } else if l.contains("adds ") && l.contains("physical") && l.contains("attack") {
+            if !has_val || value >= 8.0 {
+                91.0
+            } else {
+                55.0
+            }
+        } else if l.contains("adds ") {
+            if !has_val || value >= 12.0 {
+                86.0
+            } else {
+                50.0
+            }
+        } else if l.contains("critical") {
+            87.0
+        } else if l.contains("rarity of items found") {
+            if has_val && value < 14.0 {
+                50.0
+            } else if has_val && value >= 22.0 {
+                93.0
+            } else {
+                84.0
+            }
+        } else if l.contains("maximum life") {
+            if has_val && value < 60.0 {
+                52.0
+            } else if has_val && value >= 100.0 {
+                92.0
+            } else {
+                82.0
+            }
+        } else if l.contains("resistance") {
+            82.0
+        } else if l.contains("energy shield") {
+            80.0
+        } else {
+            20.0
         }
     } else if slot.contains("jewel") {
-        if l.contains("critical") || l.contains("attack speed") || l.contains("cast speed") {
-            return 86.0;
-        }
-        if l.contains("maximum life") || l.contains("energy shield") {
-            return 84.0;
-        }
-        if l.contains("increased ") && l.contains("damage") {
-            return 78.0;
+        if l.contains("increased maximum energy shield") {
+            92.0
+        } else if l.contains("critical") {
+            90.0
+        } else if l.contains("attack speed") || l.contains("cast speed") {
+            88.0
+        } else if l.contains("rage on hit")
+            || (l.contains("recover") && l.contains("on kill"))
+            || l.contains("penetration")
+            || l.contains("exposure")
+            || l.contains("chance to block")
+        {
+            86.0
+        } else if l.contains("increased ") && l.contains("damage") {
+            86.0
+        } else if l.contains("maximum life") {
+            84.0
+        } else {
+            20.0
         }
     } else {
-        // Helmets, Body Armours, Shields, Foci, Quivers.
+        // Helmets, Body Armours, Shields, Foci.
         if l.contains("total elemental resistance") || l.contains("resistance") {
-            return 86.0;
+            86.0
+        } else if l.contains("rarity of items found") {
+            if has_val && value < 14.0 {
+                50.0
+            } else if has_val && value >= 22.0 {
+                93.0
+            } else {
+                84.0
+            }
+        } else if l.contains("maximum life") {
+            if has_val && value < 60.0 {
+                52.0
+            } else if has_val && value >= 100.0 {
+                92.0
+            } else {
+                82.0
+            }
+        } else if l.contains("energy shield") || l.contains("evasion") || l.contains("armour") {
+            76.0
+        } else if stat_id.starts_with("pseudo.pseudo_total_elemental_resistance")
+            || stat_id.starts_with("pseudo.pseudo_total_resistance")
+        {
+            84.0
+        } else if l.contains("movement speed") {
+            92.0
+        } else if l.contains("critical") || l.contains("attack speed") || l.contains("cast speed") {
+            72.0
+        } else if l.contains("adds ") || l.contains("increased physical") || l.contains("spell damage") {
+            70.0
+        } else if l.contains("stun threshold") {
+            56.0
+        } else if stat_id.contains("attribute")
+            || l.contains("strength")
+            || l.contains("dexterity")
+            || l.contains("intelligence")
+        {
+            62.0
+        } else if l.contains("mana regeneration") {
+            52.0
+        } else {
+            20.0
         }
-        if l.contains("rarity of items found") {
-            return 86.0;
-        }
-        if l.contains("maximum life") {
-            return 82.0;
-        }
-        if l.contains("energy shield") || l.contains("evasion") || l.contains("armour") {
-            return 76.0;
+    };
+
+    // Tier adjustment (EE2-inspired: T1-T2 strongly favored, T4-T6+ penalized).
+    if let Some(t) = tier {
+        match t {
+            1 => score += 14.0,
+            2 => score += 8.0,
+            3 => score += 2.0,
+            4 => score -= 4.0,
+            5 => score -= 12.0,
+            _ => score -= 24.0,
         }
     }
 
-    // Generic fallbacks.
-    if stat_id.starts_with("pseudo.pseudo_total_elemental_resistance")
-        || stat_id.starts_with("pseudo.pseudo_total_resistance")
-        || l.contains("resistance")
-    {
-        84.0
-    } else if l.contains("maximum life") {
-        80.0
-    } else if l.contains("movement speed") {
-        92.0
-    } else if l.contains("rarity of items found") {
-        76.0
-    } else if l.contains("critical") || l.contains("attack speed") || l.contains("cast speed") {
-        72.0
-    } else if l.contains("adds ") || l.contains("increased physical") || l.contains("spell damage") {
-        70.0
-    } else if l.contains("energy shield") || l.contains("armour") || l.contains("evasion") {
-        66.0
-    } else if l.contains("stun threshold") {
-        56.0
-    } else if stat_id.contains("attribute")
-        || l.contains("strength")
-        || l.contains("dexterity")
-        || l.contains("intelligence")
-    {
-        62.0
-    } else if l.contains("mana regeneration") {
-        52.0
-    } else {
-        20.0
+    // Catalyst synergy boost (e.g. Physical catalyst on a flat-phys ring signals buyer intent).
+    if let Some(cat) = catalyst_type {
+        if catalyst_matches_mod(cat, label) {
+            score += 12.0;
+        }
     }
+
+    score.max(0.0)
 }
 
 /// Zero-API instant local pre-triage score (`0..=100`) computed before any HTTP call.
@@ -520,4 +858,81 @@ pub fn triage_item(item: &ParsedItem) -> TriageReport {
         score: final_score,
         reason,
     }
+}
+
+/// Strictly conservative guard: returns true ONLY when a rare is unmistakably vendor-tier
+/// with zero T1/T2 mods, zero chase mods, no fracture/corruption/extra sockets, and low ML estimate.
+pub fn is_safe_auto_skip_trash(
+    item: &ParsedItem,
+    triage: &TriageReport,
+    instant_list_ex: f64,
+) -> bool {
+    if triage.route != ItemRoute::WearableRare
+        || triage.badge != TriageBadge::Trash
+        || triage.score > 32
+    {
+        return false;
+    }
+    if item.is_fractured || item.sanctified || item.corrupted || has_exceptional_sockets(item) {
+        return false;
+    }
+    if instant_list_ex >= 15.0 {
+        return false;
+    }
+    let c = item.item_class.to_ascii_lowercase();
+    for special in [
+        "jewel", "tablet", "waystone", "map", "relic", "flask", "charm", "tincture",
+    ] {
+        if c.contains(special) {
+            return false;
+        }
+    }
+    if item.mods.iter().any(|m| m.tier.is_some_and(|t| t <= 2)) {
+        return false;
+    }
+    for m in &item.mods {
+        let low = m.text.to_ascii_lowercase();
+        if low.contains("to level of ")
+            || low.contains("spirit")
+            || low.contains("charm slot")
+            || low.contains("critical")
+        {
+            return false;
+        }
+        if low.contains("movement speed") && m.values.first().copied().unwrap_or(0.0) >= 20.0 {
+            return false;
+        }
+        if low.contains("rarity of items found") && m.values.first().copied().unwrap_or(0.0) >= 20.0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly conservative guard: returns true ONLY for cheap, uncorrupted, average-roll Uniques
+/// that already have a `poe.ninja` floor (expensive / top-roll / 2-socket Uniques always live-check).
+pub fn is_safe_auto_skip_unique(
+    item: &ParsedItem,
+    ninja_floor_ex: f64,
+    divine_in_ex: Option<f64>,
+) -> bool {
+    if item.rarity != Rarity::Unique || item.corrupted || item.sanctified {
+        return false;
+    }
+    if has_exceptional_sockets(item) || item.sockets >= 2 {
+        return false;
+    }
+    let ceiling = divine_in_ex.map(|d| (d * 0.5).min(100.0)).unwrap_or(100.0);
+    if !(ninja_floor_ex > 0.0 && ninja_floor_ex < ceiling) {
+        return false;
+    }
+    let has_high_roll = item.mods.iter().any(|m| {
+        !m.ranges.is_empty()
+            && m.values
+                .first()
+                .zip(m.ranges.first())
+                .is_some_and(|(&v, &(lo, hi))| hi > lo && (v - lo) / (hi - lo) >= 0.75)
+    });
+    !has_high_roll
 }

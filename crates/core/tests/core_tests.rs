@@ -578,8 +578,8 @@ fn waystone_tier_and_standard_armour_weapon_filters() {
 fn rate_limiter_desync_pad_and_fail_fast() {
     let rules = poe2_price_core::ratelimit::parse_rules("5:10:60,15:60:300");
     assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0].window, std::time::Duration::from_secs(12));
-    assert_eq!(rules[1].window, std::time::Duration::from_secs(62));
+    assert_eq!(rules[0].window, std::time::Duration::from_secs(11));
+    assert_eq!(rules[1].window, std::time::Duration::from_secs(61));
 
     let rl = RateLimiter::search_default();
     rl.mark_rate_limited(15);
@@ -663,6 +663,7 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
             option: None,
             enabled: true,
             kind: "explicit".to_string(),
+            affix_tag: None,
         })
         .collect::<Vec<_>>();
     poe2_price_core::query::enforce_complexity_budget(&mut many, "Boots");
@@ -731,6 +732,8 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
             fractured_mods: Vec::new(),
             enchant_mods: Vec::new(),
             explicit_mods: Vec::new(),
+            fractured_tiers: Vec::new(),
+            explicit_tiers: Vec::new(),
         },
         stat_ids: Vec::new(),
         stat_values: Vec::new(),
@@ -783,6 +786,8 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
             fractured_mods: Vec::new(),
             enchant_mods: Vec::new(),
             explicit_mods: Vec::new(),
+            fractured_tiers: Vec::new(),
+            explicit_tiers: Vec::new(),
         },
         stat_ids: Vec::new(),
         stat_values: Vec::new(),
@@ -1072,6 +1077,8 @@ fn post_fetch_similarity_and_stale_market_discount() {
                 "+45% to Fire Resistance".into(),
                 "+40% to Cold Resistance".into(),
             ],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
         },
         stat_ids: vec![],
         stat_values: vec![],
@@ -1290,6 +1297,7 @@ fn velocity_ignores_page_evicted_tail_listings() {
             dps: None, pdps: None, edps: None, ar: None, ev: None, es: None,
             icon: None, quality: None, sockets: 0, socketed_items: vec![],
             implicit_mods: vec![], rune_mods: vec![], fractured_mods: vec![], enchant_mods: vec![], explicit_mods: vec![],
+            fractured_tiers: vec![], explicit_tiers: vec![],
         },
         stat_ids: vec![],
         stat_values: vec![],
@@ -1518,4 +1526,862 @@ fn stash_unique_and_tablet_lookup_respects_base_and_variant() {
     assert!(!tab_r.is_ninja_candidate());
     assert_eq!(ninja.lookup_stash_item(&tab_n).map(|v| v.0), Some(158.0));
     assert_eq!(ninja.lookup_stash_item(&tab_r).map(|v| v.0), Some(215.0));
+}
+
+#[test]
+fn rate_limiter_multi_rule_headers_and_spare_tokens_and_429_status() {
+    use poe2_price_core::{RateLimitStatus, RateLimiter};
+    let lim = RateLimiter::search_default();
+    lim.update_from_rule_headers(&[
+        ("5:10:60,15:60:300", Some("2:10:0,5:60:0")),
+        ("10:60:120", None),
+    ]);
+    match lim.status() {
+        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+            assert_eq!(max_tokens, 4);
+            assert_eq!(spare_tokens, 2);
+        }
+        other => panic!("expected Ready, got {:?}", other),
+    }
+    assert_eq!(lim.spare_tokens(), 2);
+
+    // Reach safety ceiling (max_hits - 1 = 4) -> Throttled
+    lim.update_from_rule_headers(&[("5:10:60", Some("4:10:0"))]);
+    assert!(matches!(lim.status(), RateLimitStatus::Throttled { .. }));
+    assert_eq!(lim.spare_tokens(), 0);
+
+    // Explicit 429 -> RateLimited
+    lim.mark_rate_limited(45);
+    assert!(matches!(
+        lim.status(),
+        RateLimitStatus::RateLimited { retry_after_secs } if retry_after_secs >= 40
+    ));
+}
+
+#[test]
+fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
+    use poe2_price_core::{filter_listing_pool, FilterRow, ItemSummary, Listing};
+    let now = Utc::now();
+    let mk = |id: &str, life: f64, ele: f64, buyout: BuyoutKind| Listing {
+        listing_id: id.into(),
+        price_amount: 10.0,
+        currency: "exalted".into(),
+        price_ex: Some(10.0),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(10.0),
+        indexed: Some(now),
+        account: id.into(),
+        item_summary: ItemSummary {
+            name: id.into(),
+            type_line: "Ruby Ring".into(),
+            ilvl: Some(78),
+            mods: vec![format!("+{} to maximum Life", life as i32)],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: None, pdps: None, edps: None, ar: None, ev: None, es: None,
+            icon: None, quality: None, sockets: 0, socketed_items: vec![],
+            implicit_mods: vec![], rune_mods: vec![], fractured_mods: vec![],
+            enchant_mods: vec![], explicit_mods: vec![],
+            fractured_tiers: vec![], explicit_tiers: vec![],
+        },
+        stat_ids: vec!["explicit.stat_life".into()],
+        stat_values: vec![
+            ("explicit.stat_life".into(), life),
+            ("__ele_res".into(), ele),
+            ("__life".into(), life),
+        ],
+        buyout_kind: buyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+
+    let pool = vec![
+        mk("a", 110.0, 75.0, BuyoutKind::InstantBuyout),
+        mk("b", 80.0, 70.0, BuyoutKind::InstantBuyout),
+        mk("c", 120.0, 85.0, BuyoutKind::WhisperBuyout),
+    ];
+    let filters = vec![
+        FilterRow {
+            enabled: true,
+            stat_id: "explicit.stat_life".into(),
+            kind: "explicit".into(),
+            label: "+# to maximum Life".into(),
+            value: 100.0,
+            min: Some(100.0),
+            max: None,
+            option: None,
+            affix_tag: None,
+        },
+        FilterRow {
+            enabled: true,
+            stat_id: "pseudo.pseudo_total_elemental_resistance".into(),
+            kind: "pseudo".into(),
+            label: "+#% total Elemental Resistance".into(),
+            value: 70.0,
+            min: Some(70.0),
+            max: None,
+            option: None,
+            affix_tag: None,
+        },
+    ];
+    let buyout_only = filter_listing_pool(&pool, &filters, true);
+    assert_eq!(buyout_only.len(), 1);
+    assert_eq!(buyout_only[0].listing_id, "a");
+
+    let all_modes = filter_listing_pool(&pool, &filters, false);
+    assert_eq!(all_modes.len(), 2);
+}
+
+#[test]
+fn parse_listing_reads_extended_mods_magnitudes_without_scrambling() {
+    use poe2_price_core::parse_listing_json;
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja.divine_in_ex = Some(290.0);
+    // Intentionally scramble explicitMods order vs extended.hashes order.
+    let entry = serde_json::json!({
+        "id": "mag_ring",
+        "listing": {
+            "fee": 100,
+            "account": { "name": "trader" },
+            "price": { "amount": 1.0, "currency": "divine" }
+        },
+        "item": {
+            "name": "Scrambled Loop",
+            "typeLine": "Sapphire Ring",
+            "ilvl": 82,
+            "rarity": "Rare",
+            "explicitMods": [
+                "+20% to Chaos Resistance",
+                "+135 to maximum Life",
+                "Adds 8 to 16 Physical Damage to Attacks"
+            ],
+            "extended": {
+                "hashes": {
+                    "explicit": [
+                        ["explicit.stat_life", [0]],
+                        ["explicit.stat_chaos", [1]],
+                        ["explicit.stat_flat_phys", [2]]
+                    ]
+                },
+                "mods": {
+                    "explicit": [
+                        { "tier": "P1", "magnitudes": [{ "hash": "explicit.stat_life", "min": "135", "max": "135" }] },
+                        { "tier": "S1", "magnitudes": [{ "hash": "explicit.stat_chaos", "min": "20", "max": "20" }] },
+                        { "tier": "P2", "magnitudes": [{ "hash": "explicit.stat_flat_phys", "min": "8", "max": "16" }] }
+                    ]
+                }
+            }
+        }
+    });
+    let l = parse_listing_json(&entry, &ninja).expect("listing");
+    let get = |id: &str| l.stat_values.iter().find(|(k, _)| k == id).map(|(_, v)| *v);
+    assert_eq!(get("explicit.stat_life"), Some(135.0));
+    assert_eq!(get("explicit.stat_chaos"), Some(20.0));
+    assert_eq!(get("explicit.stat_flat_phys"), Some(12.0));
+}
+
+#[test]
+fn ring_value_aware_selection_prioritizes_flat_phys_and_skips_low_ele_and_conflict() {
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"pseudo","entries":[
+                {"id":"pseudo.pseudo_total_elemental_resistance","text":"+#% total Elemental Resistance","type":"pseudo"},
+                {"id":"pseudo.pseudo_total_chaos_resistance","text":"+#% total to Chaos Resistance","type":"pseudo"},
+                {"id":"pseudo.pseudo_total_attributes","text":"+# total to Attributes","type":"pseudo"}
+            ]},
+            {"id":"implicit","entries":[
+                {"id":"implicit.stat_all_ele","text":"+#% to all Elemental Resistances","type":"implicit"}
+            ]},
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_life","text":"+# to maximum Life","type":"explicit"},
+                {"id":"explicit.stat_phys","text":"Adds # to # Physical Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_cold","text":"Adds # to # Cold Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_fire","text":"Adds # to # Fire Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_cast","text":"#% increased Cast Speed","type":"explicit"},
+                {"id":"explicit.stat_chaos","text":"+#% to Chaos Resistance","type":"explicit"},
+                {"id":"explicit.stat_str","text":"+# to Strength","type":"explicit"},
+                {"id":"explicit.stat_dex","text":"+# to Dexterity","type":"explicit"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+
+    // Loath Grip: Q+20% Physical, +137 Life, Adds 8-16 Phys, Adds 10-17 Cold, 30% implicit Ele Res, 19% Chaos, +28 Attr
+    let loath = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nLoath Grip\nPrismatic Ring\n--------\nQuality (Physical Modifiers): +20% (augmented)\n--------\nItem Level: 56\n--------\n+10% to all Elemental Resistances (implicit)\n--------\n+137 to maximum Life\nAdds 8 to 16 Physical Damage to Attacks\nAdds 10 to 17 Cold Damage to Attacks\n+19% to Chaos Resistance\n+14 to Strength\n+14 to Dexterity\n",
+    )
+    .unwrap();
+    let (_, lr) = build_query(&loath, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let enabled = |id: &str| lr.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false);
+    assert!(enabled("explicit.stat_phys"), "flat phys must be enabled on Physical-catalyzed ring");
+    assert!(enabled("explicit.stat_life"), "+137 Life must be enabled");
+    assert!(enabled("explicit.stat_cold"), "Adds 10-17 Cold must be enabled");
+    assert!(!enabled("pseudo.pseudo_total_elemental_resistance"), "30% implicit-only Ele Res must NOT be enabled");
+    assert!(!enabled("pseudo.pseudo_total_attributes"), "+28 Attr must NOT be enabled");
+
+    // Hate Finger: 99% Ele Res, +133 Life, Adds 10-17 Phys, Adds 2-3 Fire, 15% Cast Speed
+    let hate = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nHate Finger\nPrismatic Ring\n--------\nItem Level: 71\n--------\n+11% to all Elemental Resistances (implicit)\n--------\n+33% to Fire Resistance\n+33% to Cold Resistance\n+133 to maximum Life\nAdds 10 to 17 Physical Damage to Attacks\nAdds 2 to 3 Fire Damage to Attacks\n15% increased Cast Speed\n",
+    )
+    .unwrap();
+    let (_, hr) = build_query(&hate, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let h_en = |id: &str| hr.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false);
+    assert!(h_en("pseudo.pseudo_total_elemental_resistance"), "99% Ele Res must be enabled");
+    assert!(h_en("explicit.stat_life"), "+133 Life must be enabled");
+    assert!(h_en("explicit.stat_phys"), "Adds 10-17 Phys must be enabled");
+    assert!(!h_en("explicit.stat_fire"), "Adds 2-3 Fire must NOT be enabled");
+    assert!(!h_en("explicit.stat_cast"), "conflicting Cast Speed must NOT be auto-enabled with flat Phys");
+}
+
+#[test]
+fn filters_loosened_vs_live_detects_uncheck_and_min_drop() {
+    use poe2_price_core::{filters_loosened_vs_live, FilterRow};
+    let live = vec![FilterRow {
+        stat_id: "explicit.stat_life".into(),
+        label: "+# to maximum Life".into(),
+        value: 130.0,
+        min: Some(115.0),
+        max: Some(140.0),
+        option: None,
+        enabled: true,
+        kind: "explicit".into(),
+        affix_tag: None,
+    }];
+    let mut tighter = live.clone();
+    tighter[0].min = Some(125.0);
+    tighter[0].max = Some(135.0);
+    assert!(!filters_loosened_vs_live(&live, &tighter));
+
+    let mut unchecked = live.clone();
+    unchecked[0].enabled = false;
+    assert!(filters_loosened_vs_live(&live, &unchecked));
+
+    let mut lower_min = live.clone();
+    lower_min[0].min = Some(100.0);
+    assert!(filters_loosened_vs_live(&live, &lower_min));
+
+    let mut uncapped_max = live.clone();
+    uncapped_max[0].max = None;
+    assert!(filters_loosened_vs_live(&live, &uncapped_max));
+}
+
+#[test]
+fn format_price_tooltip_shows_ex_chaos_and_divine() {
+    use poe2_price_core::{format_price_tooltip, format_range_tooltip};
+    let tip = format_price_tooltip(290.0, Some(290.0), Some(12.0));
+    assert!(tip.contains("Exalted: 290 ex"), "got: {}", tip);
+    assert!(tip.contains("Chaos: 24.2 c"), "got: {}", tip);
+    assert!(tip.contains("Divine: 1.00 div"), "got: {}", tip);
+
+    let rtip = format_range_tooltip(145.0, 290.0, Some(290.0), Some(12.0));
+    assert!(rtip.contains("Exalted: 145 ex – 290 ex"), "got: {}", rtip);
+    assert!(rtip.contains("Chaos: 12.1 c – 24.2 c"), "got: {}", rtip);
+    assert!(rtip.contains("Divine: 0.50 div – 1.00 div"), "got: {}", rtip);
+
+    assert_eq!(format_price_tooltip(0.0, Some(290.0), Some(12.0)), "");
+}
+
+#[test]
+fn ele_res_selection_distinguishes_implicit_only_vs_explicit_single_res_and_low_tier() {
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"pseudo","entries":[
+                {"id":"pseudo.pseudo_total_elemental_resistance","text":"+#% total Elemental Resistance","type":"pseudo"}
+            ]},
+            {"id":"implicit","entries":[
+                {"id":"implicit.stat_all_ele","text":"+#% to all Elemental Resistances","type":"implicit"}
+            ]},
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_life","text":"+# to maximum Life","type":"explicit"},
+                {"id":"explicit.stat_phys","text":"Adds # to # Physical Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_cold","text":"Adds # to # Cold Damage to Attacks","type":"explicit"},
+                {"id":"explicit.stat_fire_res","text":"+#% to Fire Resistance","type":"explicit"},
+                {"id":"explicit.stat_cold_res","text":"+#% to Cold Resistance","type":"explicit"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+
+    // 1. Iron Ring with explicit T1 +40% Fire Res + Life + Flat Phys -> all 3 enabled.
+    let iron = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nEmber Band\nIron Ring\n--------\nItem Level: 80\n--------\n+110 to maximum Life\nAdds 10 to 18 Physical Damage to Attacks\n+40% to Fire Resistance\n",
+    )
+    .unwrap();
+    let (_, ir) = build_query(&iron, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let en = |rows: &[poe2_price_core::FilterRow], id: &str| {
+        rows.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false)
+    };
+    assert!(en(&ir, "pseudo.pseudo_total_elemental_resistance"), "explicit +40% Fire Res must enable pseudo Ele Res");
+    assert!(en(&ir, "explicit.stat_life"));
+    assert!(en(&ir, "explicit.stat_phys"));
+
+    // 2. Prismatic Ring with ONLY implicit +10% all res (30%) -> pseudo Ele Res disabled.
+    let pris = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nPrism Band\nPrismatic Ring\n--------\nItem Level: 80\n--------\n+10% to all Elemental Resistances (implicit)\n--------\n+137 to maximum Life\nAdds 8 to 16 Physical Damage to Attacks\nAdds 10 to 17 Cold Damage to Attacks\n",
+    )
+    .unwrap();
+    let (_, pr) = build_query(&pris, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    assert!(!en(&pr, "pseudo.pseudo_total_elemental_resistance"), "implicit-only Ele Res must NOT auto-enable");
+
+    // 3. Rare ring with dead T7 +14% Cold Res -> pseudo Ele Res disabled.
+    let low = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nWeak Band\nIron Ring\n--------\nItem Level: 75\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+120 to maximum Life\n{ Prefix Modifier \"Flaring\" (Tier: 1) }\nAdds 10 to 18 Physical Damage to Attacks\n{ Suffix Modifier \"of the Inuit\" (Tier: 7) }\n+14% to Cold Resistance\n",
+    )
+    .unwrap();
+    let (_, lr) = build_query(&low, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    assert!(!en(&lr, "pseudo.pseudo_total_elemental_resistance"), "dead T7 +14% Cold Res must NOT auto-enable");
+}
+
+#[test]
+fn rate_limiter_matches_rules_pads_conservatively_and_resyncs_downward() {
+    use poe2_price_core::{RateLimitStatus, RateLimiter};
+    let lim = RateLimiter::search_default();
+
+    // Reordered rules: server reports 2 hits on the 60s window and 4 hits on the 10s window.
+    lim.update_from_rule_headers(&[("15:60:300,5:10:60", Some("2:60:0,4:10:0"))]);
+    assert_eq!(lim.spare_tokens(), 0);
+    let wait_before = lim.current_wait().expect("should be throttled at 4/5");
+    // Missing server-reported hits are padded conservatively at `now` (no backdating).
+    assert!(
+        wait_before >= std::time::Duration::from_secs(10),
+        "expected conservative wait >= 10s, got {:?}",
+        wait_before
+    );
+
+    // Server later reports the 10s window drained to 1/5 -> re-sync downward clears phantom throttle.
+    lim.update_from_rule_headers(&[("5:10:60,15:60:300", Some("1:10:0,2:60:0"))]);
+    match lim.status() {
+        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+            assert_eq!(max_tokens, 4);
+            assert_eq!(spare_tokens, 3);
+        }
+        other => panic!("expected Ready after downward resync, got {:?}", other),
+    }
+
+    // Small rule with max_hits <= 3 uses full capacity (no -1 subtraction).
+    lim.update_from_rule_headers(&[("2:10:60", Some("1:10:0"))]);
+    match lim.status() {
+        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+            assert_eq!(max_tokens, 2);
+            assert_eq!(spare_tokens, 1);
+        }
+        other => panic!("expected Ready for 1/2 small rule, got {:?}", other),
+    }
+}
+
+#[test]
+fn rate_limiter_persists_active_hits_and_429_across_restart() {
+    use poe2_price_core::{RateLimitStatus, RateLimiter};
+    let lim = RateLimiter::search_default();
+    lim.update_from_rule_headers(&[("5:10:60,15:60:300", Some("2:10:0,5:60:0"))]);
+    lim.mark_rate_limited(120);
+
+    let snap = lim.export_snapshot();
+    let json = serde_json::to_string(&snap).expect("serialize snapshot");
+    let restored_snap: poe2_price_core::RateLimiterSnapshot =
+        serde_json::from_str(&json).expect("deserialize snapshot");
+
+    let lim2 = RateLimiter::search_default();
+    lim2.import_snapshot(&restored_snap);
+    match lim2.status() {
+        RateLimitStatus::RateLimited { retry_after_secs } => {
+            assert!(retry_after_secs >= 115, "expected ~120s lock, got {}", retry_after_secs);
+        }
+        other => panic!("expected RateLimited after import, got {:?}", other),
+    }
+    let summary = lim2.debug_rules_summary();
+    assert!(summary.contains("2/5:10s"), "unexpected summary: {}", summary);
+    assert!(summary.contains("5/15:60s"), "unexpected summary: {}", summary);
+    assert!(summary.contains("429:"), "unexpected summary: {}", summary);
+}
+
+#[test]
+fn rate_limiter_soft_wait_succeeds_while_hard_429_fails_fast() {
+    use poe2_price_core::{RateLimitStatus, RateLimiter, RateRule};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // Soft pacing: 1 hit per 150ms window -> second acquire waits smoothly and succeeds.
+    let soft = RateLimiter::new(
+        "test",
+        vec![RateRule {
+            max_hits: 1,
+            window: std::time::Duration::from_millis(150),
+            penalty: std::time::Duration::from_secs(10),
+        }],
+    );
+    rt.block_on(async {
+        soft.acquire_or_fail_fast(std::time::Duration::from_secs(2))
+            .await
+            .expect("first slot immediate");
+        let t0 = std::time::Instant::now();
+        soft.acquire_or_fail_fast(std::time::Duration::from_secs(2))
+            .await
+            .expect("second slot should wait softly and succeed");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(120),
+            "expected smooth wait"
+        );
+    });
+
+    // Hard 429 fails fast immediately even when max_stall is large.
+    soft.mark_rate_limited(30);
+    assert!(matches!(soft.status(), RateLimitStatus::RateLimited { .. }));
+    let t0 = std::time::Instant::now();
+    let res = rt.block_on(soft.acquire_or_fail_fast(std::time::Duration::from_secs(10)));
+    assert!(res.is_err());
+    assert!(res.unwrap_err() >= 25);
+    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+}
+
+#[test]
+fn trade_client_two_layer_cache_reuses_search_and_listing_ids() {
+    use poe2_price_core::{ItemSummary, Listing, SearchResult, TradeClient};
+    let client = TradeClient::new().expect("trade client");
+    let query = serde_json::json!({ "query": { "type": "Iron Ring" } });
+    let sr = SearchResult {
+        id: "abc123".to_string(),
+        total: 2,
+        ids: vec!["id_1".to_string(), "id_2".to_string()],
+    };
+    client.cache_search_result("TestLeague", &query, sr.clone());
+    let hit = client
+        .get_cached_search("TestLeague", &query)
+        .expect("search cache hit");
+    assert_eq!(hit.id, "abc123");
+    assert!(client.get_cached_search("OtherLeague", &query).is_none());
+
+    let mk_listing = |id: &str, ex: f64| Listing {
+        listing_id: id.to_string(),
+        price_amount: ex,
+        currency: "exalted".to_string(),
+        price_ex: Some(ex),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(ex),
+        indexed: Some(Utc::now()),
+        account: "acc".to_string(),
+        item_summary: ItemSummary {
+            name: "Ring".to_string(),
+            type_line: "Iron Ring".to_string(),
+            ilvl: Some(80),
+            mods: vec![],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: None,
+            pdps: None,
+            edps: None,
+            ar: None,
+            ev: None,
+            es: None,
+            icon: None,
+            quality: None,
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            enchant_mods: vec![],
+            explicit_mods: vec![],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
+        },
+        stat_ids: vec![],
+        stat_values: vec![],
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+    client.cache_listings(&[mk_listing("id_1", 10.0)]);
+    assert_eq!(
+        client.get_cached_listing("id_1").and_then(|l| l.price_ex),
+        Some(10.0)
+    );
+    assert!(client.get_cached_listing("id_2").is_none());
+}
+
+#[test]
+fn item_mod_and_filter_row_carry_prefix_suffix_tier_tags() {
+    let db = StatDb::from_json_str(
+        r#"{
+          "result": [
+            { "id": "pseudo", "entries": [
+              { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance", "type": "pseudo" }
+            ]},
+            { "id": "explicit", "entries": [
+              { "id": "explicit.stat_life", "text": "+# to maximum Life", "type": "explicit" },
+              { "id": "explicit.stat_fire_res", "text": "+#% to Fire Resistance", "type": "explicit" }
+            ]}
+          ]
+        }"#,
+    )
+    .expect("stat db");
+
+    let raw = "Item Class: Rings\nRarity: Rare\nDoom Loop\nIron Ring\n--------\nItem Level: 80\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+130(120-139) to maximum Life\n{ Suffix Modifier \"of the Phoenix\" (Tier: 3) }\n+38(36-40)% to Fire Resistance\n";
+    let item = parse_item_text(raw).unwrap();
+    let tags: Vec<Option<String>> = item.mods.iter().map(|m| m.affix_tier_tag()).collect();
+    assert_eq!(tags, vec![Some("P1".to_string()), Some("S3".to_string())]);
+
+    let mut cfg = SearchConfig::default();
+    cfg.use_pseudo = false;
+    let (_, rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
+    let life_row = rows.iter().find(|r| r.stat_id == "explicit.stat_life").unwrap();
+    let fire_row = rows.iter().find(|r| r.stat_id == "explicit.stat_fire_res").unwrap();
+    assert_eq!(life_row.affix_tag.as_deref(), Some("P1"));
+    assert_eq!(fire_row.affix_tag.as_deref(), Some("S3"));
+}
+
+#[test]
+fn parse_listing_extracts_explicit_and_fractured_tier_tags() {
+    use poe2_price_core::parse_listing_json;
+    let ninja = NinjaPrices::default();
+
+    // v1 format using extended.hashes + extended.mods (including hybrid P1+P3).
+    let v1 = serde_json::json!({
+        "id": "v1_item",
+        "listing": {
+            "price": { "amount": 5, "currency": "divine" },
+            "fee": 100,
+            "account": { "name": "seller" }
+        },
+        "item": {
+            "name": "Soul Grip",
+            "typeLine": "Iron Ring",
+            "ilvl": 82,
+            "fracturedMods": ["+140 to maximum Life"],
+            "explicitMods": [
+                "+120 to Armour and +30% to Fire Resistance",
+                "+40% to Cold Resistance"
+            ],
+            "extended": {
+                "hashes": {
+                    "fractured": [["fractured.stat_life", [0]]],
+                    "explicit": [
+                        ["explicit.stat_hybrid", [0, 1]],
+                        ["explicit.stat_cold", [2]]
+                    ]
+                },
+                "mods": {
+                    "fractured": [{ "tier": "P1" }],
+                    "explicit": [
+                        { "tier": "P1" },
+                        { "tier": "P3" },
+                        { "tier": "S2" }
+                    ]
+                }
+            }
+        }
+    });
+    let l1 = parse_listing_json(&v1, &ninja).expect("v1 listing");
+    assert_eq!(l1.item_summary.fractured_tiers, vec![Some("P1".to_string())]);
+    assert_eq!(
+        l1.item_summary.explicit_tiers,
+        vec![Some("P1+P3".to_string()), Some("S2".to_string())]
+    );
+
+    // v2 format using inline mod objects `{ description, mods: [{ tier }] }`.
+    let v2 = serde_json::json!({
+        "id": "v2_item",
+        "listing": {
+            "price": { "amount": 20, "currency": "exalted" },
+            "fee": 50,
+            "account": { "name": "seller2" }
+        },
+        "item": {
+            "name": "Storm Band",
+            "typeLine": "Ruby Ring",
+            "ilvl": 79,
+            "explicitMods": [
+                { "description": "+41% to Lightning Resistance", "mods": [{ "tier": "S2" }] },
+                { "description": "+90 to maximum Mana", "mods": [{ "tier": "P4" }] }
+            ]
+        }
+    });
+    let l2 = parse_listing_json(&v2, &ninja).expect("v2 listing");
+    assert_eq!(
+        l2.item_summary.explicit_tiers,
+        vec![Some("S2".to_string()), Some("P4".to_string())]
+    );
+}
+
+#[test]
+fn safe_auto_skip_guards_never_skip_chase_mods_t1_or_expensive_uniques() {
+    use poe2_price_core::{is_safe_auto_skip_trash, is_safe_auto_skip_unique, triage_item};
+
+    // Low-tier junk rare -> safe to skip.
+    let junk = parse_item_text(
+        "Item Class: Boots\nRarity: Rare\nDull Boots\nStraw Sandals\n--------\nItem Level: 42\n--------\n{ Prefix Modifier \"Hale\" (Tier: 7) }\n+12 to maximum Life\n{ Suffix Modifier \"of the Fox\" (Tier: 6) }\n+8 to Dexterity\n",
+    )
+    .unwrap();
+    let junk_tr = triage_item(&junk);
+    assert!(is_safe_auto_skip_trash(&junk, &junk_tr, 2.0));
+    // High ML estimate blocks skip.
+    assert!(!is_safe_auto_skip_trash(&junk, &junk_tr, 25.0));
+
+    // Rare with +1 to skills NEVER skips even if triage score were forced low.
+    let skills = parse_item_text(
+        "Item Class: Gloves\nRarity: Rare\nGrip\nRawhide Gloves\n--------\nItem Level: 45\n--------\n+1 to Level of all Melee Skills\n",
+    )
+    .unwrap();
+    let mut forced_trash = triage_item(&skills);
+    forced_trash.badge = poe2_price_core::TriageBadge::Trash;
+    forced_trash.score = 20;
+    assert!(!is_safe_auto_skip_trash(&skills, &forced_trash, 1.0));
+
+    // Rare with T2 mod NEVER skips.
+    let t2 = parse_item_text(
+        "Item Class: Boots\nRarity: Rare\nStep\nStraw Sandals\n--------\nItem Level: 50\n--------\n{ Prefix Modifier \"Tiered\" (Tier: 2) }\n+18 to maximum Life\n",
+    )
+    .unwrap();
+    assert!(!is_safe_auto_skip_trash(&t2, &forced_trash, 1.0));
+
+    // Unique: cheap average roll skips; top-25% roll, 2 sockets, corrupted, or expensive NEVER skip.
+    let avg_u = parse_item_text(
+        "Item Class: Boots\nRarity: Unique\nWanderlust\nWrapped Sandals\n--------\nItem Level: 35\n--------\n17(15-20)% increased Movement Speed\n",
+    )
+    .unwrap();
+    assert!(is_safe_auto_skip_unique(&avg_u, 10.0, Some(280.0)));
+    assert!(!is_safe_auto_skip_unique(&avg_u, 150.0, Some(280.0)));
+
+    let high_u = parse_item_text(
+        "Item Class: Boots\nRarity: Unique\nWanderlust\nWrapped Sandals\n--------\nItem Level: 35\n--------\n20(15-20)% increased Movement Speed\n",
+    )
+    .unwrap();
+    assert!(!is_safe_auto_skip_unique(&high_u, 10.0, Some(280.0)));
+
+    let two_sock_u = parse_item_text(
+        "Item Class: Boots\nRarity: Unique\nWanderlust\nWrapped Sandals\n--------\nSockets: S S\n--------\nItem Level: 35\n--------\n16(15-20)% increased Movement Speed\n",
+    )
+    .unwrap();
+    assert!(!is_safe_auto_skip_unique(&two_sock_u, 10.0, Some(280.0)));
+}
+
+#[test]
+fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
+    use poe2_price_core::{FilterRow, PriceEngine};
+    let ring = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nTest Ring\nIron Ring\n--------\nItem Level: 75\n--------\n+100 to maximum Life\n+40% to Fire Resistance\n+12 to Light Radius\n",
+    )
+    .unwrap();
+    let cur = vec![
+        FilterRow {
+            stat_id: "explicit.stat_life".into(),
+            label: "+# to maximum Life".into(),
+            value: 100.0,
+            min: Some(90.0),
+            max: Some(115.0),
+            option: None,
+            enabled: true,
+            kind: "explicit".into(),
+            affix_tag: Some("P2".into()),
+        },
+        FilterRow {
+            stat_id: "explicit.stat_fire".into(),
+            label: "+#% to Fire Resistance".into(),
+            value: 40.0,
+            min: Some(36.0),
+            max: Some(42.0),
+            option: None,
+            enabled: true,
+            kind: "explicit".into(),
+            affix_tag: Some("S2".into()),
+        },
+        FilterRow {
+            stat_id: "explicit.stat_light".into(),
+            label: "+# to Light Radius".into(),
+            value: 12.0,
+            min: Some(10.0),
+            max: Some(15.0),
+            option: None,
+            enabled: true,
+            kind: "explicit".into(),
+            affix_tag: Some("S4".into()),
+        },
+    ];
+    let relaxed = PriceEngine::build_relaxed_filters(&ring, &cur).expect("should relax");
+    assert!(relaxed[0].max.is_none(), "non-discrete max should be uncapped");
+    assert!(relaxed[0].min.unwrap() < 90.0, "min should widen downward");
+    assert!(!relaxed[2].enabled, "lowest-weight Light Radius mod should drop");
+}
+
+#[test]
+fn trade_client_persists_variable_ttl_cache_across_restart() {
+    use poe2_price_core::{ItemSummary, Listing, SearchResult, TradeClient, CACHE_TTL_LONG};
+    let dir = std::env::temp_dir().join(format!(
+        "poe2_trade_cache_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c1 = TradeClient::with_options(Some(dir.clone()), None).expect("c1");
+    let q = serde_json::json!({ "query": { "type": "Heavy Belt" } });
+    c1.cache_search_result_with_ttl(
+        "TestLeague",
+        &q,
+        SearchResult {
+            id: "s45".into(),
+            total: 1,
+            ids: vec!["lst_45".into()],
+        },
+        CACHE_TTL_LONG,
+    );
+    c1.cache_listings_with_ttl(
+        &[Listing {
+            listing_id: "lst_45".into(),
+            price_amount: 3.0,
+            currency: "divine".into(),
+            price_ex: Some(800.0),
+            socketable_value_ex: 0.0,
+            adjusted_price_ex: Some(800.0),
+            indexed: Some(Utc::now()),
+            account: "seller".into(),
+            item_summary: ItemSummary {
+                name: "".into(),
+                type_line: "Heavy Belt".into(),
+                ilvl: Some(82),
+                mods: vec![],
+                corrupted: false,
+                rarity: Rarity::Normal,
+                dps: None,
+                pdps: None,
+                edps: None,
+                ar: None,
+                ev: None,
+                es: None,
+                icon: None,
+                quality: None,
+                sockets: 0,
+                socketed_items: vec![],
+                implicit_mods: vec![],
+                rune_mods: vec![],
+                fractured_mods: vec![],
+                enchant_mods: vec![],
+                explicit_mods: vec![],
+                fractured_tiers: vec![],
+                explicit_tiers: vec![],
+            },
+            stat_ids: vec![],
+            stat_values: vec![],
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_score: 1.0,
+            diff_summary: None,
+        }],
+        CACHE_TTL_LONG,
+    );
+
+    let c2 = TradeClient::with_options(Some(dir.clone()), None).expect("c2");
+    assert_eq!(
+        c2.get_cached_search("TestLeague", &q).map(|s| s.id),
+        Some("s45".to_string())
+    );
+    assert_eq!(
+        c2.get_cached_listing("lst_45").map(|l| l.price_amount),
+        Some(3.0)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hybrid_fractured_weapon_mod_appears_in_filters_with_tier_tag() {
+    let db = StatDb::from_json_str(
+        r##"{
+          "result": [
+            { "id": "implicit", "entries": [
+              { "id": "implicit.stat_range", "text": "#% increased Melee Strike Range with this weapon", "type": "implicit" }
+            ]},
+            { "id": "explicit", "entries": [
+              { "id": "explicit.stat_phys_pct", "text": "#% increased Physical Damage", "type": "explicit" },
+              { "id": "explicit.stat_acc", "text": "+# to Accuracy Rating", "type": "explicit" },
+              { "id": "explicit.stat_ele_atk", "text": "#% increased Elemental Damage with Attacks", "type": "explicit" },
+              { "id": "explicit.stat_flat_phys", "text": "Adds # to # Physical Damage", "type": "explicit" },
+              { "id": "explicit.stat_mana_kill", "text": "Gain # Mana per enemy killed", "type": "explicit" },
+              { "id": "explicit.stat_melee_lvl", "text": "+# to Level of all Melee Skills", "type": "explicit" },
+              { "id": "explicit.stat_as", "text": "#% increased Attack Speed", "type": "explicit" }
+            ]}
+          ]
+        }"##,
+    )
+    .expect("stat db");
+
+    let raw = r#"Item Class: Two Hand Swords
+Rarity: Rare
+Fate Beak
+Greatsword
+--------
+Quality: +20% (augmented)
+Physical Damage: 196-461 (augmented)
+Critical Hit Chance: 7.50%
+Attacks per Second: 1.10 (augmented)
+--------
+Requires: Level 73, 171 (augmented) Str, 62 (augmented) Dex
+--------
+Sockets: S S 
+--------
+Item Level: 81
+--------
+36% increased Physical Damage (rune)
+--------
+{ Implicit Modifier — Attack }
+25% increased Melee Strike Range with this weapon
+--------
+{ Fractured Prefix Modifier "Conqueror's" (Tier: 3) — Damage, Physical, Attack }
+61(55-64)% increased Physical Damage
++126(124-149) to Accuracy Rating
+{ Prefix Modifier "Devastating" (Tier: 1) — Damage, Elemental, Fire, Cold, Lightning }
+129(120-139)% increased Elemental Damage with Attacks
+{ Desecrated Prefix Modifier "Glinting" (Tier: 9) — Damage, Physical, Attack }
+Adds 2(2-3) to 5(5-7) Physical Damage
+{ Fractured Suffix Modifier "of Assimilation" (Tier: 1) — Mana }
+Gain 37(36-45) Mana per enemy killed
+{ Suffix Modifier "of Conflict" (Tier: 3) — Attack }
++3 to Level of all Melee Skills
+{ Suffix Modifier "of Ease" (Tier: 7) — Attack, Speed }
+10(8-10)% increased Attack Speed
+--------
+Fractured Item"#;
+
+    let item = parse_item_text(raw).unwrap();
+    let (_, rows) = build_query(&item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+
+    let phys = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_phys_pct")
+        .expect("hybrid % increased Physical Damage must appear");
+    assert_eq!(phys.value, 61.0);
+    assert_eq!(phys.affix_tag.as_deref(), Some("P3"));
+
+    let acc = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_acc")
+        .expect("hybrid +Accuracy Rating must appear");
+    assert_eq!(acc.value, 126.0);
+    assert_eq!(acc.affix_tag.as_deref(), Some("P3"));
+
+    for id in [
+        "explicit.stat_ele_atk",
+        "explicit.stat_flat_phys",
+        "explicit.stat_mana_kill",
+        "explicit.stat_melee_lvl",
+        "explicit.stat_as",
+    ] {
+        assert!(rows.iter().any(|r| r.stat_id == id), "missing {}", id);
+    }
+
+    // Pure + hybrid % increased Physical Damage merge into one summed FilterRow with combined tag.
+    let combined_raw = "Item Class: Two Hand Swords\nRarity: Rare\nIron Edge\nGreatsword\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 4) }\n110(110-134)% increased Physical Damage\n{ Fractured Prefix Modifier \"Conqueror's\" (Tier: 3) }\n61(55-64)% increased Physical Damage\n+126(124-149) to Accuracy Rating\n";
+    let c_item = parse_item_text(combined_raw).unwrap();
+    let (_, c_rows) = build_query(&c_item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let c_phys = c_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_phys_pct")
+        .expect("merged phys row");
+    assert_eq!(c_phys.value, 171.0);
+    assert_eq!(c_phys.affix_tag.as_deref(), Some("P4+P3"));
+    assert_eq!(
+        c_rows.iter().filter(|r| r.stat_id == "explicit.stat_phys_pct").count(),
+        1
+    );
 }

@@ -134,6 +134,11 @@ impl NinjaPrices {
         None
     }
 
+    /// Returns 1 Chaos Orb expressed in Exalted Orbs, when available.
+    pub fn chaos_in_ex(&self) -> Option<f64> {
+        self.to_ex(1.0, "chaos").filter(|v| v.is_finite() && *v > 0.0)
+    }
+
     /// Looks up a stackable item's Exalted Orb price by exact item name (case-insensitive).
     pub fn lookup(&self, name: &str) -> Option<f64> {
         let key = name.trim().to_ascii_lowercase();

@@ -1,4 +1,4 @@
-use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, TriageBadge, TriageReport};
+use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, TriageReport};
 use crate::estimate::{estimate, format_price, Confidence, ListingSample, PriceEstimate};
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::ml::{extract_listing_features, extract_slot_features, LocalMlModel};
@@ -9,8 +9,9 @@ use crate::query::{
     build_query, is_discrete_tier_stat, max_useful_ilvl, round_human_breakpoint, FilterRow,
     SearchConfig, SearchMode,
 };
+use crate::ratelimit::RateLimitStatus;
 use crate::stats::StatDb;
-use crate::trade::{Listing, TradeClient};
+use crate::trade::{BuyoutKind, Listing, TradeClient};
 use crate::velocity::{apply_velocity_adjustment, VelocitySignal, VelocityTracker};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,12 @@ pub struct PriceResult {
     pub knn_estimate: Option<(f64, usize)>,
     pub divine_in_ex: Option<f64>,
     pub listings: Vec<Listing>,
+    /// Full normalized fetched listing pool used for 0ms local client-side filtering.
+    pub listing_pool: Vec<Listing>,
+    /// Exact filter snapshot sent to Trade2 that produced `listing_pool`.
+    pub live_filters: Vec<FilterRow>,
+    /// True count of `listing_pool` items matching active filters (before display truncation).
+    pub pool_matched: usize,
     pub filters: Vec<FilterRow>,
     pub query_json: Option<Value>,
     pub trade_url: Option<String>,
@@ -152,6 +159,58 @@ impl PriceEngine {
         self.trade.current_rate_limit_wait()
     }
 
+    pub fn rate_limit_status(&self) -> (RateLimitStatus, RateLimitStatus) {
+        self.trade.rate_limit_status()
+    }
+
+    /// Re-evaluates a price result locally against `base.listing_pool` (0ms, 0 API calls).
+    pub fn re_estimate_local(
+        &self,
+        base: &PriceResult,
+        filters: &[FilterRow],
+        instant_buyout_only: bool,
+    ) -> PriceResult {
+        let mut filtered = filter_listing_pool(&base.listing_pool, filters, instant_buyout_only);
+        let pool_len = base.listing_pool.len();
+        let matched_len = filtered.len();
+        let now = Utc::now();
+        let samples: Vec<ListingSample> = filtered
+            .iter()
+            .map(|l| ListingSample {
+                price_ex: l.adjusted_price_ex.or(l.price_ex),
+                indexed: l.indexed,
+                account: l.account.clone(),
+                buyout_kind: l.buyout_kind,
+                similarity_weight: l.similarity_score as f64,
+            })
+            .collect();
+        let mut est = estimate(&samples, now);
+        apply_velocity_adjustment(&mut est, &base.velocity);
+        if base.socketable_value_ex > 0.0 {
+            est.quick_sell_ex += base.socketable_value_ex;
+            est.fair_low_ex += base.socketable_value_ex;
+            est.list_price_ex += base.socketable_value_ex;
+            est.high_ex += base.socketable_value_ex;
+        }
+        est.notes.insert(
+            0,
+            format!("Local filter: {} / {} comps (0 API calls)", matched_len, pool_len),
+        );
+        let rec = compute_recommendation(&est, base.mode, &self.thresholds, base.divine_in_ex);
+        filtered.truncate(15);
+
+        let mut out = base.clone();
+        out.estimate = est;
+        out.listings = filtered;
+        out.pool_matched = matched_len;
+        out.filters = filters.to_vec();
+        out.recommendation = rec;
+        out.used_thin_market_ml = false;
+        out.source = PriceSource::Trade;
+        out.error = None;
+        out
+    }
+
     pub fn observation_count(&self) -> usize {
         self.knn
             .read()
@@ -160,7 +219,7 @@ impl PriceEngine {
     }
 
     pub async fn refresh_market(&self, force: bool) -> Result<(usize, Option<f64>), String> {
-        let new_stats = StatDb::load_or_refresh(self.trade.http(), &self.cache_dir, force)
+        let new_stats = StatDb::load_or_refresh_with_trade(&self.trade, &self.cache_dir, force)
             .await
             .map_err(|e| format!("Stats refresh failed: {}", e))?;
         let stats_count = new_stats.total_stats;
@@ -251,6 +310,9 @@ impl PriceEngine {
                 knn_estimate: None,
                 divine_in_ex,
                 listings: Vec::new(),
+                listing_pool: Vec::new(),
+                live_filters: Vec::new(),
+                pool_matched: 0,
                 filters,
                 query_json: None,
                 trade_url: None,
@@ -315,6 +377,9 @@ impl PriceEngine {
             knn_estimate: None,
             divine_in_ex,
             listings: Vec::new(),
+            listing_pool: Vec::new(),
+            live_filters: Vec::new(),
+            pool_matched: 0,
             filters,
             query_json: None,
             trade_url: None,
@@ -378,6 +443,9 @@ impl PriceEngine {
             knn_estimate: None,
             divine_in_ex,
             listings: Vec::new(),
+            listing_pool: Vec::new(),
+            live_filters: Vec::new(),
+            pool_matched: 0,
             filters: Vec::new(),
             query_json: None,
             trade_url: None,
@@ -423,287 +491,120 @@ impl PriceEngine {
             }
         }
 
-        let mut best = self
-            .check_trade(item.clone(), mode, overrides.clone(), &ninja_snap, &cfg)
-            .await;
-
-        // Unique two-stage check: surface roll premium if any variable mod rolls in top 20% or 2+ sockets.
-        if triage.route == ItemRoute::Unique
+        // Strict 1-search budget per Alt+E:
+        // For Uniques with top-20% rolls or 2+ sockets and a known poe.ninja floor,
+        // run Narrow directly as the single search; otherwise run the requested mode once.
+        let is_unique_std = triage.route == ItemRoute::Unique
             && mode == SearchMode::Standard
-            && overrides.is_none()
-            && best.error.is_none()
-            && best.estimate.n_used > 0
-            && self.trade.current_rate_limit_wait().is_none()
-        {
-            let has_top_roll = item.mods.iter().any(|m| {
+            && overrides.is_none();
+        let has_top_roll = is_unique_std
+            && item.mods.iter().any(|m| {
                 !m.ranges.is_empty()
                     && m.values
                         .first()
                         .zip(m.ranges.first())
                         .is_some_and(|(&v, &(lo, hi))| hi > lo && (v - lo) / (hi - lo) >= 0.80)
             });
-            if has_top_roll || item.sockets >= 2 {
-                let floor_price = best.estimate.list_price_ex;
-                let roll_res = self
+        let has_extra_sockets = is_unique_std && item.sockets >= 2;
+        if has_top_roll || has_extra_sockets {
+            if let Some((ninja_floor, _)) = ninja_snap.lookup_stash_item(&item) {
+                let mut roll_res = self
                     .check_trade(item.clone(), SearchMode::Narrow, None, &ninja_snap, &cfg)
                     .await;
                 if roll_res.error.is_none()
                     && roll_res.estimate.n_used >= 2
-                    && roll_res.estimate.list_price_ex >= floor_price * 1.25
+                    && roll_res.estimate.list_price_ex >= ninja_floor * 1.25
                 {
-                    let mut premium = roll_res;
-                    premium.estimate.notes.insert(
+                    roll_res.estimate.notes.insert(
                         0,
                         format!(
-                            "Top-20% roll premium (base floor: {})",
-                            format_price(floor_price, ninja_snap.divine_in_ex)
+                            "Top-20% roll premium (poe.ninja floor: {})",
+                            format_price(ninja_floor, ninja_snap.divine_in_ex)
                         ),
                     );
-                    return premium;
                 }
+                return roll_res;
             }
         }
 
-        // Iterative relaxation loop (Step 0 uncap continuous maxes, then relax min/drop/status).
-        if mode == SearchMode::Standard
-            && overrides.is_none()
-            && item.rarity.is_gear()
-            && best.error.is_none()
-            && best.estimate.n_used < 5
+        self.check_trade(item, mode, overrides, &ninja_snap, &cfg)
+            .await
+    }
+
+    /// Computes relaxed filters for an explicit 1-click "Relax & Retry" search (0 API calls).
+    pub fn build_relaxed_filters(
+        item: &ParsedItem,
+        current: &[FilterRow],
+    ) -> Option<Vec<FilterRow>> {
+        let triage = triage_item(item);
+        if triage.route == ItemRoute::CraftingBase
+            && current.iter().any(|f| f.enabled && f.kind != "implicit")
         {
-            // Step 0: Clear upper caps on non-discrete stats while keeping discrete tiers pinned.
-            if self.trade.current_rate_limit_wait().is_none() {
-                let uncapped: Vec<FilterRow> = best
-                    .filters
-                    .iter()
-                    .map(|f| {
-                        let mut c = f.clone();
-                        if c.enabled && !crate::query::is_discrete_tier_stat(&c.label) {
-                            c.max = None;
-                        }
-                        c
-                    })
-                    .collect();
-                if uncapped != best.filters {
-                    let mut r0 = self
-                        .check_trade(
-                            item.clone(),
-                            SearchMode::Standard,
-                            Some(uncapped),
-                            &ninja_snap,
-                            &cfg,
-                        )
-                        .await;
-                    if r0.error.is_none() && r0.estimate.n_used > best.estimate.n_used {
-                        r0.estimate
-                            .notes
-                            .insert(0, "Widened upper roll caps for more comps".to_string());
-                        best = r0;
+            let implicits_only: Vec<FilterRow> = current
+                .iter()
+                .map(|f| {
+                    let mut c = f.clone();
+                    if c.kind != "implicit" && !c.stat_id.contains("empty_") {
+                        c.enabled = false;
                     }
-                }
-            }
-
-            // Step 1: CraftingBase implicits-only OR widen roll mins by -12% snapped to breakpoints.
-            if self.trade.current_rate_limit_wait().is_none() {
-                if triage.route == ItemRoute::CraftingBase
-                    && best.estimate.n_used == 0
-                    && best.filters.iter().any(|f| f.enabled && f.kind != "implicit")
-                {
-                    let implicits_only: Vec<FilterRow> = best
-                        .filters
-                        .iter()
-                        .map(|f| {
-                            let mut c = f.clone();
-                            if c.kind != "implicit" && !c.stat_id.contains("empty_") {
-                                c.enabled = false;
-                            }
-                            c
-                        })
-                        .collect();
-                    let mut base_res = self
-                        .check_trade(
-                            item.clone(),
-                            SearchMode::Standard,
-                            Some(implicits_only),
-                            &ninja_snap,
-                            &cfg,
-                        )
-                        .await;
-                    if base_res.error.is_none() && base_res.estimate.n_used > 0 {
-                        base_res
-                            .estimate
-                            .notes
-                            .insert(0, "Exact affix had 0 listings – showing base price".to_string());
-                        return base_res;
-                    }
-                } else {
-                    let widened: Vec<FilterRow> = best
-                        .filters
-                        .iter()
-                        .map(|f| {
-                            let mut c = f.clone();
-                            if c.enabled {
-                                if let Some(min_v) = c.min {
-                                    let low = c.label.to_ascii_lowercase();
-                                    let exact = low.contains("charm slot")
-                                        || low.contains("empty ")
-                                        || low.contains("to level of ")
-                                        || low.contains("movement speed")
-                                        || min_v <= 5.0;
-                                    if !exact && min_v > 0.0 {
-                                        c.min = Some(round_human_breakpoint(min_v, 88.0, false));
-                                    }
-                                }
-                            }
-                            c
-                        })
-                        .collect();
-                    let changed = widened != best.filters;
-                    if changed {
-                        let mut r1 = self
-                            .check_trade(
-                                item.clone(),
-                                SearchMode::Standard,
-                                Some(widened),
-                                &ninja_snap,
-                                &cfg,
-                            )
-                            .await;
-                        if r1.error.is_none() && r1.estimate.n_used > best.estimate.n_used {
-                            r1.estimate
-                                .notes
-                                .insert(0, "Relaxed roll mins (-12%) for more comps".to_string());
-                            best = r1;
-                        }
-                    }
-                }
-            }
-
-            // Step 2: Drop lowest slot-weighted enabled non-implicit filter.
-            if best.estimate.n_used < 5 && self.trade.current_rate_limit_wait().is_none() {
-                let enabled_non_imp: Vec<usize> = best
-                    .filters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| f.enabled && f.kind != "implicit")
-                    .map(|(i, _)| i)
-                    .collect();
-                if enabled_non_imp.len() >= 2 {
-                    if let Some(&drop_i) = enabled_non_imp.iter().min_by(|&&a, &&b| {
-                        let wa = slot_mod_weight(
-                            &item.item_class,
-                            &best.filters[a].label,
-                            &best.filters[a].stat_id,
-                        );
-                        let wb = slot_mod_weight(
-                            &item.item_class,
-                            &best.filters[b].label,
-                            &best.filters[b].stat_id,
-                        );
-                        wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
-                    }) {
-                        let mut dropped = best.filters.clone();
-                        let dropped_lbl = dropped[drop_i].label.clone();
-                        dropped[drop_i].enabled = false;
-                        let mut r2 = self
-                            .check_trade(
-                                item.clone(),
-                                SearchMode::Standard,
-                                Some(dropped),
-                                &ninja_snap,
-                                &cfg,
-                            )
-                            .await;
-                        if r2.error.is_none() && r2.estimate.n_used > best.estimate.n_used {
-                            r2.estimate
-                                .notes
-                                .insert(0, format!("Dropped lowest mod: {}", dropped_lbl));
-                            best = r2;
-                        }
-                    }
-                }
-            }
-
-            // Step 3: High-value fallback expanding Instant Buyout -> Online + Offline ("any").
-            let div_ex = ninja_snap.divine_in_ex.unwrap_or(200.0);
-            if best.estimate.n_used < 3
-                && cfg.listing_status == "securable"
-                && (triage.badge == TriageBadge::HighPotential
-                    || best.estimate.list_price_ex >= div_ex)
-                && self.trade.current_rate_limit_wait().is_none()
-            {
-                let mut any_cfg = cfg.clone();
-                any_cfg.listing_status = "any".to_string();
-                let mut r3 = self
-                    .check_trade(
-                        item.clone(),
-                        SearchMode::Standard,
-                        None,
-                        &ninja_snap,
-                        &any_cfg,
-                    )
-                    .await;
-                if r3.error.is_none() && r3.estimate.n_used > best.estimate.n_used {
-                    r3.estimate
-                        .notes
-                        .insert(0, "Expanded status to Online+Offline for scarce high-value item".to_string());
-                    best = r3;
-                }
-            }
-
-            // Final fallback: Broad estimate if still zero matches.
-            if best.estimate.n_used == 0 && self.trade.current_rate_limit_wait().is_none() {
-                let mut broad = self
-                    .check_trade(item, SearchMode::Broad, None, &ninja_snap, &cfg)
-                    .await;
-                broad
-                    .estimate
-                    .notes
-                    .insert(0, "No exact matches – showing Broad estimate".to_string());
-                return broad;
-            }
+                    c
+                })
+                .collect();
+            return (implicits_only != current).then_some(implicits_only);
         }
 
-        // Fractured-base floor valuation: protect high-tier fractured mods on weak rares.
-        if mode == SearchMode::Standard
-            && overrides.is_none()
-            && item.is_fractured
-            && !item.corrupted
-            && triage.route == ItemRoute::WearableRare
-            && best.error.is_none()
-            && self.trade.current_rate_limit_wait().is_none()
-        {
-            if let Some(frac_floor) = self.check_fractured_base_floor(&item, &ninja_snap, &cfg).await {
-                if frac_floor.list_price_ex > best.estimate.list_price_ex * 1.15 {
-                    let old_p = format_price(best.estimate.list_price_ex, ninja_snap.divine_in_ex);
-                    let new_p = format_price(frac_floor.list_price_ex, ninja_snap.divine_in_ex);
-                    best.estimate.quick_sell_ex = frac_floor.quick_sell_ex;
-                    best.estimate.fair_low_ex = frac_floor.fair_low_ex;
-                    best.estimate.list_price_ex = frac_floor.list_price_ex;
-                    best.estimate.high_ex = frac_floor.high_ex;
-                    best.estimate.notes.insert(
-                        0,
-                        format!(
-                            "Fractured base value ({}) exceeds wearable comps ({})",
-                            new_p, old_p
-                        ),
-                    );
-                    best.recommendation = compute_recommendation(
-                        &best.estimate,
-                        mode,
-                        &self.thresholds,
-                        ninja_snap.divine_in_ex,
-                    );
-                } else if frac_floor.list_price_ex >= 20.0 {
-                    best.estimate.notes.push(format!(
-                        "Fractured base floor: ~{}",
-                        format_price(frac_floor.list_price_ex, ninja_snap.divine_in_ex)
-                    ));
+        let mut relaxed: Vec<FilterRow> = current
+            .iter()
+            .map(|f| {
+                let mut c = f.clone();
+                if c.enabled {
+                    if !crate::query::is_discrete_tier_stat(&c.label) {
+                        c.max = None;
+                    }
+                    if let Some(min_v) = c.min {
+                        let low = c.label.to_ascii_lowercase();
+                        let exact = low.contains("charm slot")
+                            || low.contains("empty ")
+                            || low.contains("to level of ")
+                            || low.contains("movement speed")
+                            || min_v <= 5.0;
+                        if !exact && min_v > 0.0 {
+                            c.min = Some(round_human_breakpoint(min_v, 85.0, false));
+                        }
+                    }
                 }
+                c
+            })
+            .collect();
+
+        let enabled_non_imp: Vec<usize> = relaxed
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.enabled && f.kind != "implicit")
+            .map(|(i, _)| i)
+            .collect();
+        if enabled_non_imp.len() >= 3 {
+            if let Some(&drop_i) = enabled_non_imp.iter().min_by(|&&a, &&b| {
+                let wa = slot_mod_weight(&item.item_class, &relaxed[a].label, &relaxed[a].stat_id);
+                let wb = slot_mod_weight(&item.item_class, &relaxed[b].label, &relaxed[b].stat_id);
+                wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                relaxed[drop_i].enabled = false;
             }
         }
+        (relaxed != current).then_some(relaxed)
+    }
 
-        best
+    /// Runs an explicit on-demand fractured-base floor check (1 search).
+    pub async fn check_fractured_floor_only(
+        &self,
+        item: ParsedItem,
+        cfg_override: Option<SearchConfig>,
+    ) -> Option<PriceEstimate> {
+        let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = cfg_override.unwrap_or_else(|| self.search_config.clone());
+        self.check_fractured_base_floor(&item, &ninja_snap, &cfg)
+            .await
     }
 
     async fn check_fractured_base_floor(
@@ -813,6 +714,7 @@ impl PriceEngine {
         let triage = triage_item(&item);
 
         let user_norm = normalize_user_item(&item, ninja_snap);
+        let has_overrides = overrides.is_some();
         let (query_json, filters, item_stat_vec, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
             let (q, f) = build_query(&item, &db, mode, cfg, overrides);
@@ -845,15 +747,24 @@ impl PriceEngine {
             None
         };
 
-        // Single-fetch fast path (10 listings) for Standard/Broad; full depth for Narrow.
-        let fetch_limit = match mode {
-            SearchMode::Standard | SearchMode::Broad => self.max_listings.min(10).max(1),
-            SearchMode::Narrow => self.max_listings,
+        // Default to 10 listings (1 single /fetch call) to halve Trade API spend;
+        // same-item listing_pool merges comps across filter tweaks automatically.
+        let _ = has_overrides;
+        let _ = mode;
+        let fetch_limit = 10;
+
+        // Cache crafting bases and uniques longer (45m); rares stay at 5m.
+        let cache_ttl = if !has_overrides
+            && matches!(triage.route, ItemRoute::CraftingBase | ItemRoute::Unique)
+        {
+            crate::trade::CACHE_TTL_LONG
+        } else {
+            Duration::from_secs(300)
         };
 
         match self
             .trade
-            .search_and_fetch(&self.league, &query_json, fetch_limit, ninja_snap)
+            .search_and_fetch_with_ttl(&self.league, &query_json, fetch_limit, ninja_snap, cache_ttl)
             .await
         {
             Ok((search, mut listings)) => {
@@ -1045,6 +956,9 @@ impl PriceEngine {
                     *self.ml.write().unwrap_or_else(|e| e.into_inner()) = retrained;
                 }
 
+                let listing_pool = listings.clone();
+                let pool_matched = listing_pool.len();
+                let live_filters = filters.clone();
                 listings.truncate(15);
 
                 PriceResult {
@@ -1061,6 +975,9 @@ impl PriceEngine {
                     knn_estimate,
                     divine_in_ex,
                     listings,
+                    listing_pool,
+                    live_filters,
+                    pool_matched,
                     filters,
                     query_json: Some(query_json),
                     trade_url,
@@ -1106,6 +1023,9 @@ impl PriceEngine {
                         knn_estimate,
                         divine_in_ex,
                         listings: Vec::new(),
+                        listing_pool: Vec::new(),
+                        live_filters: Vec::new(),
+                        pool_matched: 0,
                         filters,
                         query_json: Some(query_json),
                         trade_url: None,
@@ -1149,6 +1069,9 @@ impl PriceEngine {
                     knn_estimate,
                     divine_in_ex,
                     listings: Vec::new(),
+                    listing_pool: Vec::new(),
+                    live_filters: Vec::new(),
+                    pool_matched: 0,
                     filters,
                     query_json: Some(query_json),
                     trade_url: None,
@@ -1602,4 +1525,210 @@ pub fn rarity_label(r: Rarity) -> &'static str {
         Rarity::Gem => "Gem",
         Rarity::Other => "Other",
     }
+}
+
+fn sum_listing_attr(listing: &Listing, target: &str) -> f64 {
+    let mut total = 0.0;
+    for line in &listing.item_summary.mods {
+        let low = line.to_ascii_lowercase();
+        let val = crate::ml::first_number_pub(line).unwrap_or(0.0);
+        if val <= 0.0 {
+            continue;
+        }
+        if low.contains("to all attributes") {
+            total += if target == "all" { val * 3.0 } else { val };
+        } else if (target == "all" || target == "str") && low.contains("to strength") {
+            total += val;
+        } else if (target == "all" || target == "dex") && low.contains("to dexterity") {
+            total += val;
+        } else if (target == "all" || target == "int") && low.contains("to intelligence") {
+            total += val;
+        }
+    }
+    total
+}
+
+/// Checks whether a cached `Listing` satisfies a single UI `FilterRow` locally (0 API calls).
+pub fn listing_matches_filter(listing: &Listing, row: &FilterRow) -> bool {
+    if !row.enabled {
+        return true;
+    }
+    let sid = row.stat_id.as_str();
+    let val_opt: Option<f64> = if let Some((_, v)) =
+        listing.stat_values.iter().find(|(k, _)| k == sid)
+    {
+        Some(*v)
+    } else if sid == "pseudo.pseudo_total_elemental_resistance" {
+        listing
+            .stat_values
+            .iter()
+            .find(|(k, _)| k == "__ele_res")
+            .map(|(_, v)| *v)
+            .filter(|&v| v > 0.0)
+    } else if sid == "pseudo.pseudo_total_chaos_resistance" {
+        listing
+            .stat_values
+            .iter()
+            .find(|(k, _)| k == "__chaos_res")
+            .map(|(_, v)| *v)
+            .filter(|&v| v > 0.0)
+    } else if sid == "pseudo.pseudo_total_life" {
+        listing
+            .stat_values
+            .iter()
+            .find(|(k, _)| k == "__life")
+            .map(|(_, v)| *v)
+            .filter(|&v| v > 0.0)
+    } else if sid.contains("pseudo_total_attributes") {
+        let v = sum_listing_attr(listing, "all");
+        (v > 0.0).then_some(v)
+    } else if sid.contains("pseudo_total_strength") {
+        let v = sum_listing_attr(listing, "str");
+        (v > 0.0).then_some(v)
+    } else if sid.contains("pseudo_total_dexterity") {
+        let v = sum_listing_attr(listing, "dex");
+        (v > 0.0).then_some(v)
+    } else if sid.contains("pseudo_total_intelligence") {
+        let v = sum_listing_attr(listing, "int");
+        (v > 0.0).then_some(v)
+    } else {
+        let suffix = sid.split_once('.').map(|(_, r)| r).unwrap_or(sid);
+        listing
+            .stat_values
+            .iter()
+            .find(|(k, _)| k.split_once('.').map(|(_, r)| r).unwrap_or(k) == suffix)
+            .map(|(_, v)| *v)
+            .or_else(|| {
+                let low = row.label.to_ascii_lowercase();
+                let canon = if low.contains("movement speed") {
+                    Some("__ms")
+                } else if low.contains("to level of ") {
+                    Some("__skills")
+                } else if low.contains("to spirit") {
+                    Some("__spirit")
+                } else if low.contains("maximum life") {
+                    Some("__life")
+                } else {
+                    None
+                }?;
+                listing
+                    .stat_values
+                    .iter()
+                    .find(|(k, _)| k == canon)
+                    .map(|(_, v)| *v)
+                    .filter(|&v| v > 0.0)
+            })
+            .or_else(|| mod_text_fallback_value(listing, &row.label))
+    };
+
+    let Some(val) = val_opt else {
+        return false;
+    };
+    if let Some(min_v) = row.min {
+        if val + 1e-6 < min_v {
+            return false;
+        }
+    }
+    if let Some(max_v) = row.max {
+        if val - 1e-6 > max_v {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_avg_value(line: &str) -> Option<f64> {
+    let mut nums: Vec<f64> = Vec::new();
+    let mut buf = String::new();
+    for ch in line.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            buf.push(ch);
+        } else if !buf.is_empty() {
+            if let Ok(v) = buf.parse::<f64>() {
+                nums.push(v);
+            }
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        if let Ok(v) = buf.parse::<f64>() {
+            nums.push(v);
+        }
+    }
+    match nums.as_slice() {
+        [] => None,
+        [a] => Some(*a),
+        [a, b, ..] => Some((a + b) / 2.0),
+    }
+}
+
+fn mod_text_fallback_value(listing: &Listing, label: &str) -> Option<f64> {
+    let target = label.to_ascii_lowercase();
+    for line in &listing.item_summary.mods {
+        let low = line.to_ascii_lowercase();
+        let matches = if target.contains("adds ") && target.contains("damage to attacks") {
+            let same_elem = ["physical", "cold", "fire", "lightning", "chaos"]
+                .iter()
+                .any(|el| target.contains(el) && low.contains(el));
+            same_elem && low.contains("adds ") && low.contains("damage to attacks")
+        } else if target.contains("increased cast speed") {
+            low.contains("increased cast speed")
+        } else if target.contains("increased attack speed") {
+            low.contains("increased attack speed")
+        } else if target.contains("rarity of items found") {
+            low.contains("rarity of items found")
+        } else {
+            false
+        };
+        if matches {
+            if let Some(v) = line_avg_value(line) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if any filter enabled in `live` was disabled, given a lower `min`,
+/// or given a higher/uncapped `max` in `current` (so the cached pool may omit valid matches).
+pub fn filters_loosened_vs_live(live: &[FilterRow], current: &[FilterRow]) -> bool {
+    for lf in live {
+        if !lf.enabled {
+            continue;
+        }
+        let Some(cf) = current.iter().find(|c| c.stat_id == lf.stat_id) else {
+            return true;
+        };
+        if !cf.enabled {
+            return true;
+        }
+        if let Some(lmin) = lf.min {
+            match cf.min {
+                Some(cmin) if cmin + 1e-6 < lmin => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        if let Some(lmax) = lf.max {
+            match cf.max {
+                Some(cmax) if cmax - 1e-6 > lmax => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Filters a fetched `Listing` pool locally by buyout flag and all enabled UI filters.
+pub fn filter_listing_pool(
+    pool: &[Listing],
+    filters: &[FilterRow],
+    instant_buyout_only: bool,
+) -> Vec<Listing> {
+    pool.iter()
+        .filter(|l| !instant_buyout_only || l.buyout_kind == BuyoutKind::InstantBuyout)
+        .filter(|l| filters.iter().all(|f| listing_matches_filter(l, f)))
+        .cloned()
+        .collect()
 }

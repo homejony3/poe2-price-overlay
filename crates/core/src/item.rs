@@ -88,6 +88,20 @@ pub struct ItemMod {
     pub ranges: Vec<(f64, f64)>,
 }
 
+impl ItemMod {
+    /// Returns compact prefix/suffix tier label like `"P1"`, `"S2"`, `"P"`, `"S"`, or `"T1"`.
+    pub fn affix_tier_tag(&self) -> Option<String> {
+        match (self.affix, self.tier) {
+            (Some(AffixType::Prefix), Some(t)) => Some(format!("P{}", t)),
+            (Some(AffixType::Suffix), Some(t)) => Some(format!("S{}", t)),
+            (Some(AffixType::Prefix), None) => Some("P".to_string()),
+            (Some(AffixType::Suffix), None) => Some("S".to_string()),
+            (None, Some(t)) => Some(format!("T{}", t)),
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Requirements {
     pub level: Option<u32>,

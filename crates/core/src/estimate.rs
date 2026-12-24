@@ -435,3 +435,64 @@ pub fn format_price_short(ex: f64, divine_in_ex: Option<f64>) -> String {
         _ => format!("{} ex", ex.round() as i64),
     }
 }
+
+fn fmt_cur_val(val: f64, unit: &str) -> String {
+    if val >= 100.0 {
+        format!("{} {}", val.round() as i64, unit)
+    } else if val >= 10.0 {
+        format!("{:.1} {}", val, unit)
+    } else {
+        format!("{:.2} {}", val, unit)
+    }
+}
+
+/// Multi-line hover tooltip showing Exalted, Chaos, and Divine equivalents.
+pub fn format_price_tooltip(
+    ex: f64,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> String {
+    if !ex.is_finite() || ex <= 0.0 {
+        return String::new();
+    }
+    let mut lines = vec![format!("Exalted: {}", fmt_cur_val(ex, "ex"))];
+    if let Some(c_ex) = chaos_in_ex.filter(|c| c.is_finite() && *c > 0.0) {
+        lines.push(format!("Chaos: {}", fmt_cur_val(ex / c_ex, "c")));
+    }
+    if let Some(d_ex) = divine_in_ex.filter(|d| d.is_finite() && *d > 0.0) {
+        lines.push(format!("Divine: {}", fmt_cur_val(ex / d_ex, "div")));
+    }
+    lines.join("\n")
+}
+
+/// Multi-line hover tooltip showing a price range in Exalted, Chaos, and Divine equivalents.
+pub fn format_range_tooltip(
+    lo_ex: f64,
+    hi_ex: f64,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> String {
+    if !lo_ex.is_finite() || lo_ex <= 0.0 || !hi_ex.is_finite() || hi_ex <= lo_ex {
+        return format_price_tooltip(lo_ex, divine_in_ex, chaos_in_ex);
+    }
+    let mut lines = vec![format!(
+        "Exalted: {} – {}",
+        fmt_cur_val(lo_ex, "ex"),
+        fmt_cur_val(hi_ex, "ex")
+    )];
+    if let Some(c_ex) = chaos_in_ex.filter(|c| c.is_finite() && *c > 0.0) {
+        lines.push(format!(
+            "Chaos: {} – {}",
+            fmt_cur_val(lo_ex / c_ex, "c"),
+            fmt_cur_val(hi_ex / c_ex, "c")
+        ));
+    }
+    if let Some(d_ex) = divine_in_ex.filter(|d| d.is_finite() && *d > 0.0) {
+        lines.push(format!(
+            "Divine: {} – {}",
+            fmt_cur_val(lo_ex / d_ex, "div"),
+            fmt_cur_val(hi_ex / d_ex, "div")
+        ));
+    }
+    lines.join("\n")
+}

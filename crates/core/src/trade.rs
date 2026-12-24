@@ -1,7 +1,7 @@
 use crate::item::Rarity;
 use crate::ninja::NinjaPrices;
 use crate::parser::strip_markup;
-use crate::ratelimit::RateLimiter;
+use crate::ratelimit::{RateLimitStatus, RateLimiter, RateLimiterSnapshot};
 use crate::stats::DEFAULT_USER_AGENT;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
@@ -9,14 +9,21 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const TRADE_BASE: &str = "https://www.pathofexile.com/api/trade2";
 const LEAGUES_URL: &str = "https://www.pathofexile.com/api/trade2/data/leagues";
 const CACHE_TTL: Duration = Duration::from_secs(300);
-const MAX_CACHE_ENTRIES: usize = 64;
+pub const CACHE_TTL_LONG: Duration = Duration::from_secs(45 * 60);
+const MAX_SEARCH_CACHE: usize = 128;
+const MAX_LISTING_CACHE: usize = 1024;
+const MAX_PERSIST_SEARCHES: usize = 64;
+const MAX_PERSIST_LISTINGS: usize = 300;
+const SOFT_PACE_MAX: Duration = Duration::from_secs(10);
+const LEAGUES_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 static RE_STAT_NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
 
@@ -79,6 +86,10 @@ pub struct ItemSummary {
     pub enchant_mods: Vec<String>,
     #[serde(default)]
     pub explicit_mods: Vec<String>,
+    #[serde(default)]
+    pub fractured_tiers: Vec<Option<String>>,
+    #[serde(default)]
+    pub explicit_tiers: Vec<Option<String>>,
 }
 
 fn default_rare() -> Rarity {
@@ -141,21 +152,59 @@ pub struct Listing {
 }
 
 #[derive(Debug, Clone)]
-struct CacheEntry {
-    at: Instant,
+struct SearchCacheEntry {
+    expires_at: Instant,
     search: SearchResult,
-    listings: Vec<Listing>,
+}
+
+#[derive(Debug, Clone)]
+struct ListingCacheEntry {
+    expires_at: Instant,
+    listing: Listing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTradeCache {
+    searches: Vec<(String, u64, SearchResult)>,
+    listings: Vec<(String, u64, Listing)>,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRateLimits {
+    search: RateLimiterSnapshot,
+    fetch: RateLimiterSnapshot,
 }
 
 pub struct TradeClient {
     http: reqwest::Client,
     pub search_limiter: Arc<RateLimiter>,
     pub fetch_limiter: Arc<RateLimiter>,
-    cache: Mutex<HashMap<String, CacheEntry>>,
+    search_cache: Mutex<HashMap<String, SearchCacheEntry>>,
+    listing_cache: Mutex<HashMap<String, ListingCacheEntry>>,
+    state_path: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    poesessid: RwLock<Option<String>>,
 }
 
 impl TradeClient {
     pub fn new() -> Result<Self, TradeError> {
+        Self::with_options(None, None)
+    }
+
+    /// Creates a `TradeClient` that persists rate-limit state under `cache_dir/ratelimit_state.json`,
+    /// persists search/listing cache under `cache_dir/trade_cache.json`,
+    /// and optionally sends `Cookie: POESESSID=...` for higher account-scoped rate limits.
+    pub fn with_options(
+        cache_dir: Option<PathBuf>,
+        poesessid: Option<String>,
+    ) -> Result<Self, TradeError> {
         let http = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .gzip(true)
@@ -163,21 +212,281 @@ impl TradeClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .timeout(Duration::from_secs(20))
             .build()?;
+        let search_limiter = Arc::new(RateLimiter::search_default());
+        let fetch_limiter = Arc::new(RateLimiter::fetch_default());
+        let state_path = cache_dir.as_ref().map(|d| d.join("ratelimit_state.json"));
+        let cache_path = cache_dir.as_ref().map(|d| d.join("trade_cache.json"));
+        if let Some(ref p) = state_path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(saved) = serde_json::from_str::<PersistedRateLimits>(&raw) {
+                    search_limiter.import_snapshot(&saved.search);
+                    fetch_limiter.import_snapshot(&saved.fetch);
+                }
+            }
+        }
+        let mut init_searches = HashMap::new();
+        let mut init_listings = HashMap::new();
+        if let Some(ref p) = cache_path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(saved) = serde_json::from_str::<PersistedTradeCache>(&raw) {
+                    let now = Instant::now();
+                    let unix_ms = now_unix_ms();
+                    for (k, exp_ms, sr) in saved.searches {
+                        if exp_ms > unix_ms {
+                            init_searches.insert(
+                                k,
+                                SearchCacheEntry {
+                                    expires_at: now + Duration::from_millis(exp_ms - unix_ms),
+                                    search: sr,
+                                },
+                            );
+                        }
+                    }
+                    for (k, exp_ms, lst) in saved.listings {
+                        if exp_ms > unix_ms {
+                            init_listings.insert(
+                                k,
+                                ListingCacheEntry {
+                                    expires_at: now + Duration::from_millis(exp_ms - unix_ms),
+                                    listing: lst,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let sid = poesessid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             http,
-            search_limiter: Arc::new(RateLimiter::search_default()),
-            fetch_limiter: Arc::new(RateLimiter::fetch_default()),
-            cache: Mutex::new(HashMap::new()),
+            search_limiter,
+            fetch_limiter,
+            search_cache: Mutex::new(init_searches),
+            listing_cache: Mutex::new(init_listings),
+            state_path,
+            cache_path,
+            poesessid: RwLock::new(sid),
         })
+    }
+
+    fn persist_trade_cache(&self) {
+        let Some(ref path) = self.cache_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let now = Instant::now();
+        let unix_ms = now_unix_ms();
+        let min_rem = Duration::from_secs(30);
+
+        let mut searches: Vec<(String, u64, SearchResult)> = {
+            let c = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.iter()
+                .filter_map(|(k, v)| {
+                    let rem = v.expires_at.checked_duration_since(now)?;
+                    (rem > min_rem).then(|| (k.clone(), unix_ms + rem.as_millis() as u64, v.search.clone()))
+                })
+                .collect()
+        };
+        searches.sort_by(|a, b| b.1.cmp(&a.1));
+        searches.truncate(MAX_PERSIST_SEARCHES);
+
+        let mut listings: Vec<(String, u64, Listing)> = {
+            let c = self.listing_cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.iter()
+                .filter_map(|(k, v)| {
+                    let rem = v.expires_at.checked_duration_since(now)?;
+                    (rem > min_rem).then(|| (k.clone(), unix_ms + rem.as_millis() as u64, v.listing.clone()))
+                })
+                .collect()
+        };
+        listings.sort_by(|a, b| b.1.cmp(&a.1));
+        listings.truncate(MAX_PERSIST_LISTINGS);
+
+        let payload = PersistedTradeCache { searches, listings };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn set_poesessid(&self, sid: Option<String>) {
+        let cleaned = sid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.poesessid.write().unwrap_or_else(|e| e.into_inner()) = cleaned;
+    }
+
+    fn current_cookie(&self) -> Option<String> {
+        self.poesessid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| format!("POESESSID={}", s))
+    }
+
+    fn apply_auth_cookie(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(cookie) = self.current_cookie() {
+            req.header(reqwest::header::COOKIE, cookie)
+        } else {
+            req
+        }
+    }
+
+    fn persist_rate_limits(&self) {
+        let Some(ref path) = self.state_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = PersistedRateLimits {
+            search: self.search_limiter.export_snapshot(),
+            fetch: self.fetch_limiter.export_snapshot(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn rate_limit_debug_summary(&self) -> (String, String) {
+        (
+            self.search_limiter.debug_rules_summary(),
+            self.fetch_limiter.debug_rules_summary(),
+        )
     }
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
 
-    /// Lightweight HEAD request to keep the TLS socket to pathofexile.com warm.
-    pub async fn warm_connection(&self) {
-        let _ = self.http.head(LEAGUES_URL).send().await;
+    /// Inserts a `SearchResult` into the in-memory query cache with the default 5m TTL.
+    pub fn cache_search_result(&self, league: &str, query_json: &Value, search: SearchResult) {
+        self.cache_search_result_with_ttl(league, query_json, search, CACHE_TTL);
+    }
+
+    /// Inserts a `SearchResult` into the query cache with a custom TTL and persists to disk.
+    pub fn cache_search_result_with_ttl(
+        &self,
+        league: &str,
+        query_json: &Value,
+        search: SearchResult,
+        ttl: Duration,
+    ) {
+        let key = format!("{}::{}", league, query_json);
+        let now = Instant::now();
+        {
+            let mut cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, v| v.expires_at > now);
+            if cache.len() >= MAX_SEARCH_CACHE {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                key,
+                SearchCacheEntry {
+                    expires_at: now + ttl,
+                    search,
+                },
+            );
+        }
+        self.persist_trade_cache();
+    }
+
+    /// Looks up a fresh cached `SearchResult` for `(league, query_json)`.
+    pub fn get_cached_search(&self, league: &str, query_json: &Value) -> Option<SearchResult> {
+        let key = format!("{}::{}", league, query_json);
+        let now = Instant::now();
+        let cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&key)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.search.clone())
+    }
+
+    /// Inserts listings into the per-`listing_id` cache with the default 5m TTL.
+    pub fn cache_listings(&self, listings: &[Listing]) {
+        self.cache_listings_with_ttl(listings, CACHE_TTL);
+    }
+
+    /// Inserts listings into the per-`listing_id` cache with a custom TTL and persists to disk.
+    pub fn cache_listings_with_ttl(&self, listings: &[Listing], ttl: Duration) {
+        if listings.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut cache = self.listing_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, v| v.expires_at > now);
+            for l in listings {
+                if l.listing_id.is_empty() {
+                    continue;
+                }
+                if cache.len() >= MAX_LISTING_CACHE && !cache.contains_key(&l.listing_id) {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.expires_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    l.listing_id.clone(),
+                    ListingCacheEntry {
+                        expires_at: now + ttl,
+                        listing: l.clone(),
+                    },
+                );
+            }
+        }
+        self.persist_trade_cache();
+    }
+
+    /// Looks up a fresh cached `Listing` by `listing_id`.
+    pub fn get_cached_listing(&self, listing_id: &str) -> Option<Listing> {
+        let now = Instant::now();
+        let cache = self.listing_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(listing_id)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.listing.clone())
+    }
+
+    /// Protected GET for GGG static trade2 data endpoints (`/api/trade2/data/*`).
+    /// Respects active 429 locks, attaches `POESESSID`, and propagates any 429 Retry-After to both limiters.
+    pub async fn fetch_static_json(&self, url: &str) -> Result<String, TradeError> {
+        for status in [self.search_limiter.status(), self.fetch_limiter.status()] {
+            if let RateLimitStatus::RateLimited { retry_after_secs } = status {
+                return Err(TradeError::RateLimited(retry_after_secs));
+            }
+        }
+        let resp = self.apply_auth_cookie(self.http.get(url)).send().await?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            let retry_after = header_str(&resp, "retry-after")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(60);
+            self.search_limiter.mark_rate_limited(retry_after);
+            self.fetch_limiter.mark_rate_limited(retry_after);
+            self.persist_rate_limits();
+            return Err(TradeError::RateLimited(retry_after));
+        }
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(TradeError::Api {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(text)
     }
 
     /// Maximum wait currently enforced by either the search or fetch limiter.
@@ -193,6 +502,14 @@ impl TradeClient {
         }
     }
 
+    pub fn rate_limit_status(&self) -> (RateLimitStatus, RateLimitStatus) {
+        (self.search_limiter.status(), self.fetch_limiter.status())
+    }
+
+    pub fn search_spare_tokens(&self) -> usize {
+        self.search_limiter.spare_tokens()
+    }
+
     pub fn trade_url(league: &str, search_id: &str) -> String {
         format!(
             "https://www.pathofexile.com/trade2/search/poe2/{}/{}",
@@ -202,8 +519,25 @@ impl TradeClient {
     }
 
     pub async fn fetch_leagues(&self) -> Result<Vec<String>, TradeError> {
-        let resp = self.http.get(LEAGUES_URL).send().await?;
+        for status in [self.search_limiter.status(), self.fetch_limiter.status()] {
+            if let RateLimitStatus::RateLimited { retry_after_secs } = status {
+                return Err(TradeError::RateLimited(retry_after_secs));
+            }
+        }
+        let resp = self
+            .apply_auth_cookie(self.http.get(LEAGUES_URL))
+            .send()
+            .await?;
         let status = resp.status();
+        if status.as_u16() == 429 {
+            let retry_after = header_str(&resp, "retry-after")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(60);
+            self.search_limiter.mark_rate_limited(retry_after);
+            self.fetch_limiter.mark_rate_limited(retry_after);
+            self.persist_rate_limits();
+            return Err(TradeError::RateLimited(retry_after));
+        }
         let text = resp.text().await?;
         if !status.is_success() {
             return Err(TradeError::Api {
@@ -223,7 +557,49 @@ impl TradeClient {
         Ok(out)
     }
 
-    /// Runs a trade2 search, returning cached `(SearchResult, Vec<Listing>)` if queried within 10 minutes.
+    /// Returns cached league IDs if `leagues.json` is under 6 hours old; otherwise fetches and caches.
+    pub async fn fetch_leagues_cached(
+        &self,
+        cache_dir: &std::path::Path,
+    ) -> Result<Vec<String>, TradeError> {
+        let path = cache_dir.join("leagues.json");
+        let cached = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .filter(|v| !v.is_empty());
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < LEAGUES_CACHE_TTL);
+
+        if fresh {
+            if let Some(v) = cached {
+                return Ok(v);
+            }
+        }
+
+        match self.fetch_leagues().await {
+            Ok(v) => {
+                if !v.is_empty() {
+                    let _ = std::fs::create_dir_all(cache_dir);
+                    if let Ok(json) = serde_json::to_string(&v) {
+                        let _ = std::fs::write(&path, json);
+                    }
+                }
+                Ok(v)
+            }
+            Err(err) => {
+                if let Some(v) = cached {
+                    Ok(v)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Runs a trade2 search with a two-layer persistent cache (default 5m TTL).
     pub async fn search_and_fetch(
         &self,
         league: &str,
@@ -231,57 +607,69 @@ impl TradeClient {
         max_listings: usize,
         ninja: &NinjaPrices,
     ) -> Result<(SearchResult, Vec<Listing>), TradeError> {
-        let cache_key = format!("{}::{}::{}", league, max_listings, query_json);
-        if let Some(entry) = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            .cloned()
-        {
-            if entry.at.elapsed() < CACHE_TTL {
-                return Ok((entry.search, entry.listings));
-            }
-        }
+        self.search_and_fetch_with_ttl(league, query_json, max_listings, ninja, CACHE_TTL)
+            .await
+    }
 
-        let search = self.search(league, query_json).await?;
-        let limit = max_listings.clamp(1, 50);
-        let listings = if search.ids.is_empty() {
-            Vec::new()
+    /// Runs a trade2 search with a two-layer persistent cache and custom TTL
+    /// (e.g. 45m for crafting bases / uniques, 5m for rares).
+    pub async fn search_and_fetch_with_ttl(
+        &self,
+        league: &str,
+        query_json: &Value,
+        max_listings: usize,
+        ninja: &NinjaPrices,
+        ttl: Duration,
+    ) -> Result<(SearchResult, Vec<Listing>), TradeError> {
+        let search = if let Some(hit) = self.get_cached_search(league, query_json) {
+            hit
         } else {
-            self.fetch(&search.ids, limit, &search.id, ninja).await?
+            let s = self.search(league, query_json).await?;
+            self.cache_search_result_with_ttl(league, query_json, s.clone(), ttl);
+            s
         };
 
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|_, v| v.at.elapsed() < CACHE_TTL);
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            if let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, v)| v.at)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest_key);
+        let limit = max_listings.clamp(1, 50);
+        if search.ids.is_empty() {
+            return Ok((search, Vec::new()));
+        }
+
+        let target_ids = &search.ids[..search.ids.len().min(limit)];
+        let missing_ids: Vec<String> = target_ids
+            .iter()
+            .filter(|id| self.get_cached_listing(id).is_none())
+            .cloned()
+            .collect();
+
+        if !missing_ids.is_empty() {
+            let fetched = self
+                .fetch(&missing_ids, missing_ids.len(), &search.id, ninja)
+                .await?;
+            self.cache_listings_with_ttl(&fetched, ttl);
+        }
+
+        let mut listings = Vec::with_capacity(target_ids.len());
+        for id in target_ids {
+            if let Some(mut l) = self.get_cached_listing(id) {
+                l.price_ex = ninja.to_ex(l.price_amount, &l.currency);
+                l.adjusted_price_ex = l.price_ex.map(|p| (p - l.socketable_value_ex).max(0.0));
+                listings.push(l);
             }
         }
-        cache.insert(
-            cache_key,
-            CacheEntry {
-                at: Instant::now(),
-                search: search.clone(),
-                listings: listings.clone(),
-            },
-        );
 
         Ok((search, listings))
     }
 
     pub async fn search(&self, league: &str, query_json: &Value) -> Result<SearchResult, TradeError> {
         self.search_limiter
-            .acquire_or_fail_fast(Duration::from_secs(2))
+            .acquire_or_fail_fast(SOFT_PACE_MAX)
             .await
             .map_err(TradeError::RateLimited)?;
         let url = format!("{}/search/poe2/{}", TRADE_BASE, urlencoding::encode(league));
-        let resp = self.http.post(&url).json(query_json).send().await?;
+        let resp = self
+            .apply_auth_cookie(self.http.post(&url).json(query_json))
+            .send()
+            .await?;
 
         update_limiter_from_resp(&self.search_limiter, &resp);
 
@@ -291,8 +679,13 @@ impl TradeClient {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(60);
             self.search_limiter.mark_rate_limited(retry_after);
+            if retry_after >= 60 {
+                self.fetch_limiter.mark_rate_limited(retry_after);
+            }
+            self.persist_rate_limits();
             return Err(TradeError::RateLimited(retry_after));
         }
+        self.persist_rate_limits();
 
         let text = resp.text().await?;
         if !status.is_success() {
@@ -335,33 +728,38 @@ impl TradeClient {
         }
 
         let chunks: Vec<Vec<String>> = ids[..take_n].chunks(10).map(|c| c.to_vec()).collect();
-        if chunks.len() == 1 {
-            return fetch_chunk(&self.http, &self.fetch_limiter, &chunks[0], search_id, ninja).await;
-        }
-
-        // Run multiple fetch chunks concurrently to cut Narrow fetch time roughly in half.
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let http = self.http.clone();
-            let limiter = self.fetch_limiter.clone();
-            let sid = search_id.to_string();
-            let ninja_c = ninja.clone();
-            handles.push(tokio::spawn(async move {
-                fetch_chunk(&http, &limiter, &chunk, &sid, &ninja_c).await
-            }));
-        }
-
+        let cookie = self.current_cookie();
         let mut out = Vec::new();
         let mut first_err: Option<TradeError> = None;
-        for h in handles {
-            match h.await {
-                Ok(Ok(listings)) => out.extend(listings),
-                Ok(Err(e)) => {
+        // Always fetch sequentially (no parallel same-millisecond bursts).
+        for chunk in chunks {
+            if out.len() >= 10 && self.fetch_limiter.spare_tokens() < 2 {
+                break;
+            }
+            match fetch_chunk(
+                &self.http,
+                &self.fetch_limiter,
+                &self.search_limiter,
+                &chunk,
+                search_id,
+                ninja,
+                cookie.as_deref(),
+            )
+            .await
+            {
+                Ok(listings) => {
+                    self.persist_rate_limits();
+                    out.extend(listings);
+                }
+                Err(e) => {
+                    self.persist_rate_limits();
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
+                    if out.len() >= 10 {
+                        break;
+                    }
                 }
-                Err(_) => {}
             }
         }
         if out.is_empty() {
@@ -376,12 +774,14 @@ impl TradeClient {
 async fn fetch_chunk(
     http: &reqwest::Client,
     limiter: &RateLimiter,
+    sibling_limiter: &RateLimiter,
     chunk: &[String],
     search_id: &str,
     ninja: &NinjaPrices,
+    cookie_hdr: Option<&str>,
 ) -> Result<Vec<Listing>, TradeError> {
     limiter
-        .acquire_or_fail_fast(Duration::from_secs(2))
+        .acquire_or_fail_fast(SOFT_PACE_MAX)
         .await
         .map_err(TradeError::RateLimited)?;
     let joined = chunk.join(",");
@@ -391,7 +791,11 @@ async fn fetch_chunk(
         joined,
         urlencoding::encode(search_id)
     );
-    let resp = http.get(&url).send().await?;
+    let mut req = http.get(&url);
+    if let Some(cookie) = cookie_hdr {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req.send().await?;
 
     update_limiter_from_resp(limiter, &resp);
 
@@ -401,6 +805,9 @@ async fn fetch_chunk(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(30);
         limiter.mark_rate_limited(retry_after);
+        if retry_after >= 60 {
+            sibling_limiter.mark_rate_limited(retry_after);
+        }
         return Err(TradeError::RateLimited(retry_after));
     }
 
@@ -433,26 +840,22 @@ fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
 
 fn update_limiter_from_resp(limiter: &RateLimiter, resp: &reqwest::Response) {
     if let Some(rules_hdr) = header_str(resp, "x-rate-limit-rules") {
-        let mut limits = Vec::new();
-        let mut states = Vec::new();
+        let mut owned_pairs: Vec<(String, Option<String>)> = Vec::new();
         for rule in rules_hdr.split(',').map(|s| s.trim().to_ascii_lowercase()) {
             if rule.is_empty() {
                 continue;
             }
             if let Some(lim) = header_str(resp, &format!("x-rate-limit-{}", rule)) {
-                limits.push(lim);
-                if let Some(st) = header_str(resp, &format!("x-rate-limit-{}-state", rule)) {
-                    states.push(st);
-                }
+                let st = header_str(resp, &format!("x-rate-limit-{}-state", rule));
+                owned_pairs.push((lim, st));
             }
         }
-        if !limits.is_empty() {
-            let joined_lim = limits.join(",");
-            let joined_st = states.join(",");
-            limiter.update_from_headers(
-                Some(&joined_lim),
-                (!joined_st.is_empty()).then_some(joined_st.as_str()),
-            );
+        if !owned_pairs.is_empty() {
+            let refs: Vec<(&str, Option<&str>)> = owned_pairs
+                .iter()
+                .map(|(l, s)| (l.as_str(), s.as_deref()))
+                .collect();
+            limiter.update_from_rule_headers(&refs);
             return;
         }
     }
@@ -470,6 +873,11 @@ fn parse_item_rarity(v: Option<&Value>) -> Rarity {
         Some("gem") => Rarity::Gem,
         _ => Rarity::Rare,
     }
+}
+
+fn json_as_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
 fn extract_stat_value(desc: &str) -> Option<f64> {
@@ -616,11 +1024,60 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let ev = get_ext_f64("ev");
     let es = get_ext_f64("es");
 
+    let extract_mod_tier = |group: &str, display_idx: usize, mod_val: &Value| -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        // v2 object format: `{ description, mods: [{ tier: "S2" }] }`
+        if let Some(arr) = mod_val.get("mods").and_then(|v| v.as_array()) {
+            for mobj in arr {
+                if let Some(t) = mobj
+                    .get("tier")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(t.to_string());
+                }
+            }
+            if !parts.is_empty() {
+                return Some(parts.join("+"));
+            }
+        }
+        // v1 format: `extended.hashes.<group>[display_idx][1]` -> `extended.mods.<group>[mod_idx].tier`
+        let mod_indices = ext
+            .and_then(|e| e.get("hashes"))
+            .and_then(|h| h.get(group))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(display_idx))
+            .and_then(|entry| entry.as_array())
+            .and_then(|pair| pair.get(1))
+            .and_then(|v| v.as_array())?;
+        let ext_mods = ext
+            .and_then(|e| e.get("mods"))
+            .and_then(|m| m.get(group))
+            .and_then(|v| v.as_array())?;
+        for idx_v in mod_indices {
+            if let Some(mi) = idx_v.as_u64() {
+                if let Some(t) = ext_mods
+                    .get(mi as usize)
+                    .and_then(|mobj| mobj.get("tier"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(t.to_string());
+                }
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("+"))
+    };
+
     let mut mods = Vec::new();
     let mut implicit_mods = Vec::new();
     let mut rune_mods = Vec::new();
     let mut fractured_mods = Vec::new();
+    let mut fractured_tiers = Vec::new();
     let mut explicit_mods = Vec::new();
+    let mut explicit_tiers = Vec::new();
     let mut desecrated_mods = Vec::new();
     let mut crafted_mods = Vec::new();
     let mut enchant_mods = Vec::new();
@@ -635,7 +1092,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         "enchantMods",
     ] {
         if let Some(arr) = item.and_then(|i| i.get(key)).and_then(|v| v.as_array()) {
-            for m in arr {
+            for (idx, m) in arr.iter().enumerate() {
                 let txt = if let Some(s) = m.as_str() {
                     Some(strip_markup(s))
                 } else {
@@ -648,19 +1105,27 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                         match key {
                             "implicitMods" => implicit_mods.push(t.clone()),
                             "runeMods" => rune_mods.push(t.clone()),
-                            "fracturedMods" => fractured_mods.push(t.clone()),
+                            "fracturedMods" => {
+                                fractured_mods.push(t.clone());
+                                fractured_tiers.push(extract_mod_tier("fractured", idx, m));
+                            }
                             "desecratedMods" => {
                                 desecrated_mods.push(t.clone());
                                 explicit_mods.push(t.clone());
+                                explicit_tiers.push(extract_mod_tier("desecrated", idx, m));
                             }
                             "craftedMods" => {
                                 crafted_mods.push(t.clone());
                                 explicit_mods.push(t.clone());
+                                explicit_tiers.push(extract_mod_tier("crafted", idx, m));
                             }
                             "enchantMods" => {
                                 enchant_mods.push(t.clone());
                             }
-                            "explicitMods" => explicit_mods.push(t.clone()),
+                            "explicitMods" => {
+                                explicit_mods.push(t.clone());
+                                explicit_tiers.push(extract_mod_tier("explicit", idx, m));
+                            }
                             _ => {}
                         }
                         mods.push(t);
@@ -793,8 +1258,44 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         stat_values.push(("__ilvl".to_string(), l as f64));
     }
 
-    // Extract canonical mod hashes + numeric values from `extended.hashes`.
+    // Extract exact (hash, avg_val) from `extended.mods.<group>[].magnitudes[]` first
+    // because `item.<group>Mods` line order does NOT match `extended.hashes` indices.
     let mut stat_ids = Vec::new();
+    let mut mag_totals: HashMap<String, f64> = HashMap::new();
+    if let Some(emods) = ext.and_then(|e| e.get("mods")).and_then(|v| v.as_object()) {
+        for (_group, list) in emods {
+            if let Some(arr) = list.as_array() {
+                for mobj in arr {
+                    if let Some(mags) = mobj.get("magnitudes").and_then(|v| v.as_array()) {
+                        for mag in mags {
+                            let Some(hash) = mag.get("hash").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let min_v = mag.get("min").and_then(json_as_f64);
+                            let max_v = mag.get("max").and_then(json_as_f64);
+                            let val = match (min_v, max_v) {
+                                (Some(a), Some(b)) => (a + b) / 2.0,
+                                (Some(a), None) => a,
+                                (None, Some(b)) => b,
+                                (None, None) => continue,
+                            };
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            *mag_totals.entry(hash.to_string()).or_insert(0.0) += val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_mag_hash: std::collections::HashSet<String> = mag_totals.keys().cloned().collect();
+    for (hash, total) in mag_totals {
+        stat_ids.push(hash.clone());
+        stat_values.push((hash, total));
+    }
+
+    // Fallback: extract hashes/values from `extended.hashes` only for IDs not covered by `magnitudes`.
     if let Some(hashes) = ext
         .and_then(|e| e.get("hashes"))
         .and_then(|v| v.as_object())
@@ -809,6 +1310,9 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                     let Some(id) = pair_arr.first().and_then(|x| x.as_str()) else {
                         continue;
                     };
+                    if has_mag_hash.contains(id) {
+                        continue;
+                    }
                     stat_ids.push(id.to_string());
                     if let Some(indices) = pair_arr.get(1).and_then(|x| x.as_array()) {
                         for idx_v in indices {
@@ -885,6 +1389,8 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             fractured_mods,
             enchant_mods,
             explicit_mods,
+            fractured_tiers,
+            explicit_tiers,
         },
         stat_ids,
         stat_values,

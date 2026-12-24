@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub compare_width: f32,
     pub ui_scale: f32,
     pub show_history_panel: bool,
+    pub poesessid: String,
 }
 
 impl Default for AppConfig {
@@ -57,6 +58,7 @@ impl Default for AppConfig {
             compare_width: 480.0,
             ui_scale: 1.0,
             show_history_panel: true,
+            poesessid: String::new(),
         }
     }
 }
