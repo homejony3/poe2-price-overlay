@@ -2,7 +2,7 @@ use crate::categories::trade_category_for_item_class;
 use crate::classifier::{
     catalyst_matches_mod, classify_item, detect_item_archetype, has_exceptional_sockets,
     is_off_archetype_mod, mod_offensive_side, normal_max_sockets, slot_mod_weight_scored,
-    ItemArchetype, ItemRoute,
+    slot_mod_weight_with_meta, ItemArchetype, ItemRoute, MetaWeightContext,
 };
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::stats::{PseudoGroup, StatDb};
@@ -177,19 +177,30 @@ fn is_exact_min_stat(label: &str, _stat_id: &str, value: f64) -> bool {
     value > 0.0 && value <= 5.0 && (value - value.round()).abs() < f64::EPSILON
 }
 
-fn is_redundant_local_weapon_mod(stat_text: &str) -> bool {
+fn is_redundant_local_weapon_mod(
+    stat_text: &str,
+    emitted_pdps: bool,
+    emitted_edps: bool,
+    emitted_dps: bool,
+    tier: Option<u8>,
+    value: f64,
+) -> bool {
     let l = stat_text.trim().trim_start_matches('+').to_ascii_lowercase();
     let stripped = l.trim_end_matches(" (local)").trim();
-    matches!(
-        stripped,
-        "#% increased physical damage"
-            | "#% increased attack speed"
-            | "adds # to # physical damage"
-            | "adds # to # fire damage"
-            | "adds # to # cold damage"
-            | "adds # to # lightning damage"
-            | "adds # to # chaos damage"
-    )
+    match stripped {
+        "#% increased physical damage" | "adds # to # physical damage" => {
+            emitted_pdps || emitted_dps
+        }
+        "adds # to # fire damage"
+        | "adds # to # cold damage"
+        | "adds # to # lightning damage"
+        | "adds # to # chaos damage" => emitted_edps || emitted_dps,
+        "#% increased attack speed" => {
+            let high_tier_as = tier.is_some_and(|t| t <= 2) || (tier.is_none() && value >= 18.0);
+            (emitted_pdps || emitted_edps || emitted_dps) && !high_tier_as
+        }
+        _ => false,
+    }
 }
 
 fn is_redundant_local_armour_mod(stat_text: &str) -> bool {
@@ -210,11 +221,24 @@ fn is_redundant_local_armour_mod(stat_text: &str) -> bool {
     )
 }
 
-fn has_standard_weapon_dps_filter(item: &ParsedItem) -> bool {
-    item.weapon_props
-        .as_ref()
-        .and_then(|w| w.dps())
-        .is_some_and(|d| d >= 25.0)
+fn is_caster_weapon(item: &ParsedItem) -> bool {
+    matches!(
+        item.item_class.trim().to_ascii_lowercase().as_str(),
+        "wands" | "wand" | "sceptres" | "sceptre" | "staves" | "staff"
+    )
+}
+
+fn has_weapon_dps_filter(item: &ParsedItem) -> bool {
+    let Some(wp) = item.weapon_props.as_ref() else {
+        return false;
+    };
+    let pdps = wp.q20_pdps(item.quality, item.corrupted).unwrap_or(0.0);
+    let edps = wp.edps().unwrap_or(0.0);
+    let dps = wp.q20_dps(item.quality, item.corrupted).unwrap_or(0.0);
+    if is_caster_weapon(item) && pdps < 60.0 {
+        return false;
+    }
+    dps >= 25.0 || pdps >= 20.0 || edps >= 20.0
 }
 
 fn has_standard_armour_def_filter(item: &ParsedItem) -> bool {
@@ -291,7 +315,9 @@ pub fn enforce_complexity_budget(rows: &mut [FilterRow], item_class: &str) {
     const MAX_COMPLEXITY: usize = 90;
     let base_cost = 15usize;
     let row_cost = |r: &FilterRow| -> usize {
-        if r.kind == "pseudo" {
+        if r.kind == "equip" {
+            0
+        } else if r.kind == "pseudo" {
             15
         } else {
             10
@@ -310,7 +336,7 @@ pub fn enforce_complexity_budget(rows: &mut [FilterRow], item_class: &str) {
         let drop_idx = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.enabled && r.kind != "implicit")
+            .filter(|(_, r)| r.enabled && r.kind != "implicit" && r.kind != "equip")
             .min_by(|(_, a), (_, b)| {
                 let wa = slot_mod_weight_scored(item_class, &a.label, &a.stat_id, a.value, None, None);
                 let wb = slot_mod_weight_scored(item_class, &b.label, &b.stat_id, b.value, None, None);
@@ -352,6 +378,18 @@ pub fn build_query(
     cfg: &SearchConfig,
     overrides: Option<Vec<FilterRow>>,
 ) -> (Value, Vec<FilterRow>) {
+    build_query_with_meta(item, stats, mode, cfg, overrides, None)
+}
+
+/// Builds a trade2 search JSON body with optional live meta & empirical price-lift weights.
+pub fn build_query_with_meta(
+    item: &ParsedItem,
+    stats: &StatDb,
+    mode: SearchMode,
+    cfg: &SearchConfig,
+    overrides: Option<Vec<FilterRow>>,
+    meta: Option<&MetaWeightContext>,
+) -> (Value, Vec<FilterRow>) {
     let pct = match mode {
         SearchMode::Broad => cfg.broad_pct,
         SearchMode::Standard => cfg.standard_pct,
@@ -359,7 +397,7 @@ pub fn build_query(
     };
 
     let mut rows = overrides
-        .unwrap_or_else(|| build_default_rows(item, stats, mode, pct, cfg.use_pseudo));
+        .unwrap_or_else(|| build_default_rows(item, stats, mode, pct, cfg.use_pseudo, meta));
     enforce_complexity_budget(&mut rows, &item.item_class);
 
     let mut query = Map::new();
@@ -475,24 +513,6 @@ pub fn build_query(
             }
 
             if mode == SearchMode::Standard && !crafting_base {
-                if let Some(ref wp) = item.weapon_props {
-                    if let Some(dps) = wp.dps() {
-                        let pdps = wp.pdps().unwrap_or(0.0);
-                        let edps = wp.edps().unwrap_or(0.0);
-                        let mut set_split = false;
-                        if pdps >= 20.0 && pdps >= 0.45 * dps {
-                            equip_f.insert("pdps".to_string(), json!({ "min": (pdps * pct / 100.0).floor() }));
-                            set_split = true;
-                        }
-                        if edps >= 20.0 && edps >= 0.45 * dps {
-                            equip_f.insert("edps".to_string(), json!({ "min": (edps * pct / 100.0).floor() }));
-                            set_split = true;
-                        }
-                        if !set_split && dps >= 25.0 {
-                            equip_f.insert("dps".to_string(), json!({ "min": (dps * pct / 100.0).floor() }));
-                        }
-                    }
-                }
                 if let Some(ref ap) = item.armour_props {
                     if let Some(ar) = ap.armour {
                         if ar >= 50.0 {
@@ -526,23 +546,6 @@ pub fn build_query(
                 if item.sockets > 0 {
                     equip_f.insert("rune_sockets".to_string(), json!({ "min": item.sockets }));
                 }
-                if let Some(ref wp) = item.weapon_props {
-                    if let Some(pdps) = wp.pdps() {
-                        if pdps >= 10.0 {
-                            equip_f.insert("pdps".to_string(), json!({ "min": (pdps * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(edps) = wp.edps() {
-                        if edps >= 10.0 {
-                            equip_f.insert("edps".to_string(), json!({ "min": (edps * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(dps) = wp.dps() {
-                        if dps >= 10.0 {
-                            equip_f.insert("dps".to_string(), json!({ "min": (dps * pct / 100.0).floor() }));
-                        }
-                    }
-                }
                 if let Some(ref ap) = item.armour_props {
                     if let Some(ar) = ap.armour {
                         if ar >= 10.0 {
@@ -561,6 +564,26 @@ pub fn build_query(
                     }
                 }
             }
+        }
+    }
+
+    // Serialize editable weapon DPS rows directly into equipment_filters.
+    for r in rows.iter().filter(|r| r.enabled && r.kind == "equip") {
+        let key = match r.stat_id.as_str() {
+            "__pdps" => "pdps",
+            "__edps" => "edps",
+            "__dps" => "dps",
+            _ => continue,
+        };
+        let mut vo = Map::new();
+        if let Some(min) = r.min {
+            vo.insert("min".to_string(), json!(min));
+        }
+        if let Some(max) = r.max {
+            vo.insert("max".to_string(), json!(max));
+        }
+        if !vo.is_empty() {
+            equip_f.insert(key.to_string(), Value::Object(vo));
         }
     }
 
@@ -583,10 +606,10 @@ pub fn build_query(
         query.insert("filters".to_string(), Value::Object(filters));
     }
 
-    // Stat filters (emit primary + any unified hybrid component stats).
+    // Stat filters (emit primary + any unified hybrid component stats; skip equipment rows).
     let active_filters: Vec<Value> = rows
         .iter()
-        .filter(|r| r.enabled)
+        .filter(|r| r.enabled && r.kind != "equip")
         .flat_map(|r| {
             let mut out = Vec::with_capacity(1 + r.extra_stats.len());
             let mut val_obj = Map::new();
@@ -663,6 +686,7 @@ fn build_default_rows(
     mode: SearchMode,
     pct: f64,
     allow_pseudo: bool,
+    meta: Option<&MetaWeightContext>,
 ) -> Vec<FilterRow> {
     if matches!(item.rarity, Rarity::Currency | Rarity::Gem) {
         return Vec::new();
@@ -762,6 +786,72 @@ fn build_default_rows(
                     mod_name: None,
                 });
                 row_tiers.push(None);
+            }
+        }
+    }
+
+    // Editable, Q20-normalized weapon DPS rows (exempting pure caster weapons).
+    let (mut emitted_pdps, mut emitted_edps, mut emitted_dps) = (false, false, false);
+    if !crafting_base && has_weapon_dps_filter(item) {
+        let wp = item.weapon_props.as_ref().unwrap();
+        let q20_pdps = wp.q20_pdps(item.quality, item.corrupted).unwrap_or(0.0);
+        let edps = wp.edps().unwrap_or(0.0);
+        let q20_dps = wp.q20_dps(item.quality, item.corrupted).unwrap_or(0.0);
+        let q_tag = if !item.corrupted && item.quality.unwrap_or(0) < 20 {
+            " (Q20)"
+        } else {
+            ""
+        };
+        let mut push_dps = |stat_id: &str, label: String, val: f64| {
+            let min = Some(round_human_breakpoint(val, pct, mode == SearchMode::Narrow));
+            let max = match mode {
+                SearchMode::Standard => Some(round_up_breakpoint(val, 130.0)),
+                SearchMode::Narrow => Some(round_up_breakpoint(val, 120.0)),
+                SearchMode::Broad => None,
+            };
+            rows.push(FilterRow {
+                stat_id: stat_id.to_string(),
+                label,
+                value: val.round(),
+                min,
+                max,
+                option: None,
+                enabled: true,
+                kind: "equip".to_string(),
+                affix_tag: None,
+                extra_stats: Vec::new(),
+                mod_name: None,
+            });
+            row_tiers.push(None);
+        };
+        if mode == SearchMode::Narrow {
+            if q20_pdps >= 10.0 {
+                push_dps("__pdps", format!("Physical DPS{}", q_tag), q20_pdps);
+                emitted_pdps = true;
+            }
+            if edps >= 10.0 {
+                push_dps("__edps", "Elemental DPS".to_string(), edps);
+                emitted_edps = true;
+            }
+            if q20_dps >= 10.0 {
+                push_dps("__dps", format!("Total DPS{}", q_tag), q20_dps);
+                emitted_dps = true;
+            }
+        } else {
+            let mut emitted_split = false;
+            if q20_pdps >= 20.0 && q20_pdps >= 0.45 * q20_dps {
+                push_dps("__pdps", format!("Physical DPS{}", q_tag), q20_pdps);
+                emitted_pdps = true;
+                emitted_split = true;
+            }
+            if edps >= 20.0 && edps >= 0.45 * q20_dps {
+                push_dps("__edps", "Elemental DPS".to_string(), edps);
+                emitted_edps = true;
+                emitted_split = true;
+            }
+            if !emitted_split && q20_dps >= 25.0 {
+                push_dps("__dps", format!("Total DPS{}", q_tag), q20_dps);
+                emitted_dps = true;
             }
         }
     }
@@ -897,11 +987,17 @@ fn build_default_rows(
             let has_range = !line_ranges.is_empty()
                 && !line_ranges.iter().all(|(lo, hi)| (lo - hi).abs() < f64::EPSILON);
             let fixed_implicit = m.kind == ModKind::Implicit && !has_range && !is_charm_slot;
-            let skip_local_weapon = mode == SearchMode::Standard
+            let skip_local_weapon = matches!(mode, SearchMode::Standard | SearchMode::Broad)
                 && !crafting_base
                 && m.kind != ModKind::Implicit
-                && has_standard_weapon_dps_filter(item)
-                && is_redundant_local_weapon_mod(&sm.text);
+                && is_redundant_local_weapon_mod(
+                    &sm.text,
+                    emitted_pdps,
+                    emitted_edps,
+                    emitted_dps,
+                    m.tier,
+                    val,
+                );
             let skip_local_armour = mode == SearchMode::Standard
                 && !crafting_base
                 && m.kind != ModKind::Implicit
@@ -939,7 +1035,9 @@ fn build_default_rows(
                             && !skip_local_weapon
                             && !skip_local_armour
                     }
-                    SearchMode::Broad => !junk && !off_archetype && m.kind != ModKind::Implicit,
+                    SearchMode::Broad => {
+                        !junk && !off_archetype && !skip_local_weapon && m.kind != ModKind::Implicit
+                    }
                 }
             };
             let discrete = is_discrete_tier_stat(&line_text) || is_discrete_tier_stat(&sm.text);
@@ -1163,13 +1261,14 @@ fn build_default_rows(
             {
                 return 25.0;
             }
-            slot_mod_weight_scored(
+            slot_mod_weight_with_meta(
                 &item.item_class,
                 &r.label,
                 &r.stat_id,
                 r.value,
                 row_tiers.get(idx).copied().flatten(),
                 cat,
+                meta,
             )
         };
         let slot_low = item.item_class.to_ascii_lowercase();
@@ -1223,7 +1322,7 @@ fn build_default_rows(
         let mut ranked: Vec<(usize, f64)> = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.enabled)
+            .filter(|(_, r)| r.enabled && r.kind != "equip")
             .map(|(idx, r)| (idx, score_row(idx, r)))
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

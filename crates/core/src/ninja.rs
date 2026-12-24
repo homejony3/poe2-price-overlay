@@ -7,8 +7,9 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
-pub const NINJA_SCHEMA_VERSION: u32 = 2;
+pub const NINJA_SCHEMA_VERSION: u32 = 3;
 
+const NINJA_BUILD_INDEX_URL: &str = "https://poe.ninja/poe2/api/data/build-index-state";
 const NINJA_OVERVIEW_URL: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
 const NINJA_CATEGORIES: &[&str] = &[
     "Currency",
@@ -54,6 +55,13 @@ pub enum NinjaError {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildMetaSnapshot {
+    pub total_characters: u64,
+    /// Lowercase ascendancy name -> ladder percentage (0..100).
+    pub ascendancy_shares: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NinjaPrices {
     #[serde(default)]
     pub schema_version: u32,
@@ -78,6 +86,9 @@ pub struct NinjaPrices {
     /// Lowercase item id -> poe.ninja image URL.
     #[serde(default)]
     pub images_by_id: HashMap<String, String>,
+    /// Public ladder ascendancy share snapshot from `/poe2/api/data/build-index-state`.
+    #[serde(default)]
+    pub build_meta: Option<BuildMetaSnapshot>,
 }
 
 impl NinjaPrices {
@@ -98,6 +109,7 @@ impl NinjaPrices {
             stash_change: HashMap::new(),
             images_by_name: HashMap::new(),
             images_by_id: HashMap::new(),
+            build_meta: None,
         }
     }
 
@@ -308,6 +320,22 @@ impl NinjaPrices {
                 fetch_ninja_stash_category(&client_owned, &league_owned, cat).await
             }));
         }
+
+        let build_meta_handle = {
+            let client_owned = client.clone();
+            let league_owned = league.to_string();
+            tokio::spawn(async move {
+                let resp = client_owned
+                    .get(NINJA_BUILD_INDEX_URL)
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?;
+                let json = resp.json::<Value>().await.ok()?;
+                parse_build_index_state(&json, &league_owned)
+            })
+        };
 
         let mut ok_count = 0usize;
         let mut divine_in_ex: Option<f64> = None;
@@ -613,11 +641,81 @@ impl NinjaPrices {
             }
         }
 
+        if let Ok(Some(meta)) = build_meta_handle.await {
+            out.build_meta = Some(meta);
+        }
+
         if ok_count > 0 {
             out.schema_version = NINJA_SCHEMA_VERSION;
             out.last_fetched_utc = Some(Utc::now());
         }
         Ok(out)
+    }
+}
+
+/// Parses poe.ninja's public `/poe2/api/data/build-index-state` JSON into ascendancy ladder shares.
+pub fn parse_build_index_state(json: &Value, league: &str) -> Option<BuildMetaSnapshot> {
+    let builds = json.get("leagueBuilds")?.as_array()?;
+    let target_name = league.trim().to_ascii_lowercase();
+    let target_slug: String = target_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+
+    let entry = builds
+        .iter()
+        .find(|b| {
+            let ln = b
+                .get("leagueName")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let lu = b
+                .get("leagueUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            ln == target_name || (!target_slug.is_empty() && lu == target_slug)
+        })
+        .or_else(|| {
+            builds.iter().find(|b| {
+                !b.get("hardcore").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && !b.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && b.get("total").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+            })
+        })?;
+
+    let total_characters = entry.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let stats = entry.get("statistics")?.as_array()?;
+    let mut ascendancy_shares = HashMap::new();
+    for s in stats {
+        let Some(cls) = s
+            .get("class")
+            .and_then(|v| v.as_str())
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+        else {
+            continue;
+        };
+        let Some(pct) = s
+            .get("percentage")
+            .and_then(|v| v.as_f64())
+            .filter(|p| p.is_finite() && *p > 0.0)
+        else {
+            continue;
+        };
+        ascendancy_shares.insert(cls, pct);
+    }
+
+    if ascendancy_shares.is_empty() {
+        None
+    } else {
+        Some(BuildMetaSnapshot {
+            total_characters,
+            ascendancy_shares,
+        })
     }
 }
 

@@ -18,8 +18,8 @@ pub use categories::trade_category_for_item_class;
 pub use classifier::{
     catalyst_matches_mod, classify_item, detect_item_archetype, has_exceptional_sockets,
     is_off_archetype_mod, is_safe_auto_skip_trash, is_safe_auto_skip_unique, mod_offensive_side,
-    normal_max_sockets, slot_mod_weight, slot_mod_weight_scored, triage_item, ItemArchetype,
-    ItemRoute, TriageBadge, TriageReport,
+    normal_max_sockets, slot_mod_weight, slot_mod_weight_scored, slot_mod_weight_with_meta,
+    triage_item, ItemArchetype, ItemRoute, MetaWeightContext, TriageBadge, TriageReport,
 };
 pub use estimate::{
     estimate, format_price, format_price_short, format_price_tooltip, format_range_tooltip,
@@ -27,7 +27,7 @@ pub use estimate::{
 };
 pub use item::{AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps};
 pub use ml::{extract_listing_features, extract_slot_features, summarize_mod_lines, LocalMlModel, SlotGbdtModel, SlotGroup, FEATURE_DIM};
-pub use ninja::NinjaPrices;
+pub use ninja::{parse_build_index_state, BuildMetaSnapshot, NinjaPrices};
 pub use normalizer::{lookup_socketable, normalize_listing_price, normalize_user_item, NormalizedItemSummary, SocketableSpec, SOCKETABLE_TABLE};
 pub use observations::{ClassTrend, KnnPredictor, MarketModel, Observation, StatTrend, UniquePriceEntry};
 pub use parser::{parse_item_text, parse_item_text_with_bases, strip_markup, ParseError};
@@ -36,7 +36,10 @@ pub use pricing::{
     filters_loosened_vs_live, listing_matches_filter, rarity_label, score_listing_similarity,
     PriceEngine, PriceResult, PriceSource, PriceThresholds,
 };
-pub use query::{build_query, is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, HybridStatPart, SearchConfig, SearchMode};
+pub use query::{
+    build_query, build_query_with_meta, is_junk_stat, is_magic_or_normal_crafting_base,
+    max_useful_ilvl, FilterRow, HybridStatPart, SearchConfig, SearchMode,
+};
 pub use ratelimit::{RateLimitStatus, RateLimiter, RateLimiterSnapshot, RateRule};
 pub use stats::{app_data_dir, PseudoIds, StatDb, StatMatch, DEFAULT_USER_AGENT};
 pub use trade::{

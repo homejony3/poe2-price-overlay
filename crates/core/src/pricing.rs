@@ -1,4 +1,4 @@
-use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, TriageReport};
+use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, MetaWeightContext, TriageReport};
 use crate::estimate::{estimate, format_price, Confidence, ListingSample, PriceEstimate};
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::ml::{extract_listing_features, extract_slot_features, LocalMlModel};
@@ -6,8 +6,8 @@ use crate::ninja::NinjaPrices;
 use crate::normalizer::{normalize_listing_price, normalize_user_item};
 use crate::observations::{KnnPredictor, Observation};
 use crate::query::{
-    build_query, is_discrete_tier_stat, max_useful_ilvl, round_human_breakpoint, FilterRow,
-    SearchConfig, SearchMode,
+    build_query_with_meta, is_discrete_tier_stat, max_useful_ilvl, round_human_breakpoint,
+    FilterRow, SearchConfig, SearchMode,
 };
 use crate::ratelimit::RateLimitStatus;
 use crate::stats::StatDb;
@@ -262,9 +262,10 @@ impl PriceEngine {
 
         let cfg = cfg_override.unwrap_or(&self.search_config);
         let user_norm = normalize_user_item(item, &ninja_snap);
+        let meta = self.meta_context_for(item, &ninja_snap);
         let (filters, item_stat_vec, pseudos, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
-            let (_q, f) = build_query(item, &db, mode, cfg, None);
+            let (_q, f) = build_query_with_meta(item, &db, mode, cfg, None, Some(&meta));
             let (sv, ps) = extract_item_features(item, &db);
             let (sl, ft) = extract_slot_features(item, &user_norm, &ps, &db);
             (f, sv, ps, sl, ft)
@@ -590,7 +591,7 @@ impl PriceEngine {
         let enabled_non_imp: Vec<usize> = relaxed
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.enabled && f.kind != "implicit")
+            .filter(|(_, f)| f.enabled && f.kind != "implicit" && f.kind != "equip")
             .map(|(i, _)| i)
             .collect();
         if enabled_non_imp.len() >= 3 {
@@ -724,10 +725,11 @@ impl PriceEngine {
         let triage = triage_item(&item);
 
         let user_norm = normalize_user_item(&item, ninja_snap);
+        let meta = self.meta_context_for(&item, ninja_snap);
         let has_overrides = overrides.is_some();
         let (query_json, filters, item_stat_vec, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
-            let (q, f) = build_query(&item, &db, mode, cfg, overrides);
+            let (q, f) = build_query_with_meta(&item, &db, mode, cfg, overrides, Some(&meta));
             let (sv, ps) = extract_item_features(&item, &db);
             let (sl, ft) = extract_slot_features(&item, &user_norm, &ps, &db);
             (q, f, sv, sl, ft)
@@ -1243,6 +1245,12 @@ impl PriceEngine {
                 if spare_tokens >= 2 || (max_tokens == 1 && spare_tokens >= 1)
         );
         search_ok && fetch_ok
+    }
+
+    fn meta_context_for(&self, item: &ParsedItem, ninja_snap: &NinjaPrices) -> MetaWeightContext {
+        let knn = self.knn.read().unwrap_or_else(|e| e.into_inner());
+        let ct = knn.class_trend(&self.league, &item.item_class);
+        MetaWeightContext::from_sources(ninja_snap.build_meta.as_ref(), ct)
     }
 
     /// Politely harvests a single 10-listing Instant Buyout slice (yielding immediately to user activity).

@@ -1,6 +1,9 @@
 use crate::item::{ModKind, ParsedItem, Rarity};
+use crate::ninja::BuildMetaSnapshot;
+use crate::observations::ClassTrend;
 use crate::query::{is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// 4-way item routing pipeline matching the Frontier PoE2 engine spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,6 +776,249 @@ pub fn slot_mod_weight_scored(
     }
 
     score.max(0.0)
+}
+
+/// Live meta modifier adjustments combining poe.ninja ladder ascendancy shares
+/// and empirical Trade2 log-price Ridge weights from local observations.
+#[derive(Debug, Clone, Default)]
+pub struct MetaWeightContext {
+    /// Archetype/stat tag bonuses derived from poe.ninja ladder ascendancy shares, bounded in [-4.0, +12.0].
+    pub tag_bonuses: HashMap<&'static str, f64>,
+    /// Empirical Trade2 log-price Ridge weight boosts per stat_id for this item's class, bounded in [-8.0, +14.0].
+    pub stat_price_lift: HashMap<String, f64>,
+}
+
+impl MetaWeightContext {
+    pub fn from_sources(
+        build_meta: Option<&BuildMetaSnapshot>,
+        class_trend: Option<&ClassTrend>,
+    ) -> Self {
+        let mut tag_bonuses = HashMap::new();
+        if let Some(meta) = build_meta.filter(|m| !m.ascendancy_shares.is_empty()) {
+            const GROUPS: &[(&str, f64, &[&str])] = &[
+                (
+                    "melee",
+                    25.0,
+                    &[
+                        "master at arms",
+                        "titan",
+                        "warbringer",
+                        "smith of kitava",
+                        "knight",
+                        "invoker",
+                        "acolyte of chayula",
+                        "amazon",
+                        "ritualist",
+                    ],
+                ),
+                (
+                    "bow_proj",
+                    15.0,
+                    &[
+                        "deadeye",
+                        "pathfinder",
+                        "tactician",
+                        "witchhunter",
+                        "gemling legionnaire",
+                    ],
+                ),
+                (
+                    "caster",
+                    15.0,
+                    &[
+                        "stormweaver",
+                        "chronomancer",
+                        "blood mage",
+                        "lich",
+                        "infernalist",
+                        "oracle",
+                    ],
+                ),
+                ("minion", 10.0, &["infernalist", "lich", "tactician"]),
+                (
+                    "chaos",
+                    15.0,
+                    &[
+                        "acolyte of chayula",
+                        "lich",
+                        "assassin",
+                        "infiltrator",
+                        "pathfinder",
+                    ],
+                ),
+                (
+                    "crit",
+                    15.0,
+                    &[
+                        "deadeye",
+                        "invoker",
+                        "assassin",
+                        "infiltrator",
+                        "amazon",
+                        "blood mage",
+                    ],
+                ),
+                (
+                    "es",
+                    25.0,
+                    &[
+                        "stormweaver",
+                        "chronomancer",
+                        "lich",
+                        "infernalist",
+                        "acolyte of chayula",
+                        "invoker",
+                        "infiltrator",
+                    ],
+                ),
+                (
+                    "evasion",
+                    25.0,
+                    &[
+                        "deadeye",
+                        "pathfinder",
+                        "amazon",
+                        "acolyte of chayula",
+                        "infiltrator",
+                        "assassin",
+                        "invoker",
+                    ],
+                ),
+                (
+                    "armour",
+                    25.0,
+                    &[
+                        "master at arms",
+                        "titan",
+                        "warbringer",
+                        "smith of kitava",
+                        "knight",
+                    ],
+                ),
+                (
+                    "attributes",
+                    10.0,
+                    &["gemling legionnaire", "ritualist", "invoker"],
+                ),
+                (
+                    "spirit",
+                    10.0,
+                    &["infernalist", "invoker", "lich", "tactician"],
+                ),
+            ];
+            for &(tag, baseline, classes) in GROUPS {
+                let share: f64 = classes
+                    .iter()
+                    .filter_map(|c| meta.ascendancy_shares.get(*c))
+                    .sum();
+                let bonus = ((share - baseline) * 0.25).clamp(-4.0, 12.0);
+                tag_bonuses.insert(tag, bonus);
+            }
+        }
+
+        let mut stat_price_lift = HashMap::new();
+        if let Some(ct) = class_trend.filter(|c| c.sample_count >= 25) {
+            for (stat_id, &w) in &ct.feature_weights {
+                if !stat_id.starts_with("__") && w.is_finite() {
+                    stat_price_lift.insert(stat_id.clone(), (w * 15.0).clamp(-8.0, 14.0));
+                }
+            }
+        }
+
+        Self {
+            tag_bonuses,
+            stat_price_lift,
+        }
+    }
+
+    pub fn mod_bonus(&self, item_class: &str, label: &str, stat_id: &str) -> f64 {
+        let l = label.to_ascii_lowercase();
+        let slot = item_class.to_ascii_lowercase();
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        let mut add_tag = |tag: &str| {
+            if let Some(&b) = self.tag_bonuses.get(tag) {
+                sum += b;
+                n += 1;
+            }
+        };
+
+        if l.contains("melee")
+            || l.contains("attack speed")
+            || (l.contains("attack") && (l.contains("adds ") || l.contains("damage")))
+            || l.contains("physical damage")
+        {
+            add_tag("melee");
+        }
+        if l.contains("bow")
+            || l.contains("projectile")
+            || l.contains("arrow")
+            || slot.contains("bow")
+            || slot.contains("quiver")
+        {
+            add_tag("bow_proj");
+        }
+        if l.contains("spell") || l.contains("cast speed") || l.contains("mana regeneration") {
+            add_tag("caster");
+        }
+        if l.contains("minion") || l.contains("ally") || l.contains("allies") {
+            add_tag("minion");
+        }
+        if l.contains("chaos") {
+            add_tag("chaos");
+        }
+        if l.contains("critical") || l.contains("crit ") {
+            add_tag("crit");
+        }
+        if l.contains("energy shield") {
+            add_tag("es");
+        }
+        if l.contains("evasion") {
+            add_tag("evasion");
+        }
+        if l.contains("armour") {
+            add_tag("armour");
+        }
+        if l.contains("attribute")
+            || l.contains("strength")
+            || l.contains("dexterity")
+            || l.contains("intelligence")
+        {
+            add_tag("attributes");
+        }
+        if l.contains("spirit") {
+            add_tag("spirit");
+        }
+
+        let ladder_bonus = if n > 0 {
+            (sum / n as f64).clamp(-4.0, 12.0)
+        } else {
+            0.0
+        };
+        let emp_bonus = self.stat_price_lift.get(stat_id).copied().unwrap_or(0.0);
+        (ladder_bonus + emp_bonus).clamp(-10.0, 18.0)
+    }
+}
+
+/// Slot/value/tier/catalyst scorer adjusted by live poe.ninja ladder meta and empirical price lift.
+/// Junk/filler mods (`base <= 25.0`) are never boosted into auto-selection.
+pub fn slot_mod_weight_with_meta(
+    item_class: &str,
+    label: &str,
+    stat_id: &str,
+    value: f64,
+    tier: Option<u8>,
+    catalyst_type: Option<&str>,
+    meta: Option<&MetaWeightContext>,
+) -> f64 {
+    let base = slot_mod_weight_scored(item_class, label, stat_id, value, tier, catalyst_type);
+    if base <= 25.0 {
+        return base;
+    }
+    match meta {
+        Some(m) => (base + m.mod_bonus(item_class, label, stat_id)).clamp(0.0, 115.0),
+        None => base,
+    }
 }
 
 /// Zero-API instant local pre-triage score (`0..=100`) computed before any HTTP call.

@@ -1818,6 +1818,41 @@ impl OverlayApp {
                                         };
                                         theme::meta_pill(ui, &q_lbl, theme::TEXT_SECONDARY);
                                     }
+                                    if let Some(wp) = &item.weapon_props {
+                                        let caster_slot = matches!(
+                                            item.item_class.trim().to_ascii_lowercase().as_str(),
+                                            "wands" | "wand" | "sceptres" | "sceptre" | "staves" | "staff"
+                                        );
+                                        let q20_pdps = wp.q20_pdps(item.quality, item.corrupted).unwrap_or(0.0);
+                                        let edps = wp.edps().unwrap_or(0.0);
+                                        let q20_dps = wp.q20_dps(item.quality, item.corrupted).unwrap_or(0.0);
+                                        if q20_dps >= 25.0 && (!caster_slot || q20_pdps >= 60.0) {
+                                            let dps_lbl = if q20_pdps >= 0.70 * q20_dps {
+                                                format!("pDPS {:.0}", q20_pdps)
+                                            } else if edps >= 0.70 * q20_dps {
+                                                format!("eDPS {:.0}", edps)
+                                            } else {
+                                                format!("DPS {:.0}", q20_dps)
+                                            };
+                                            let q_note = if !item.corrupted && item.quality.unwrap_or(0) < 20 {
+                                                format!(
+                                                    " (normalized to 20% quality; raw pDPS {:.0})",
+                                                    wp.pdps().unwrap_or(0.0)
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            let tip = format!(
+                                                "Total DPS: {:.0}{}\nPhysical DPS: {:.0}\nElemental DPS: {:.0}\n(Auto-applied to Trade2 search)",
+                                                q20_dps, q_note, q20_pdps, edps
+                                            );
+                                            ui.horizontal(|ui| {
+                                                theme::meta_pill(ui, &dps_lbl, theme::STATUS_GOOD);
+                                            })
+                                            .response
+                                            .on_hover_text(tip);
+                                        }
+                                    }
                                     if item.sanctified {
                                         theme::meta_pill(ui, "Sanctified", theme::GOLD);
                                     }
@@ -2342,7 +2377,7 @@ impl OverlayApp {
                         ui.add_space(8.0);
 
                         // Filters card.
-                        if !self.editable_filters.is_empty() {
+                        if self.editable_filters.iter().any(|r| r.kind != "equip") {
                             let mut filter_changed = false;
                             let pool_count = res.listing_pool.len();
                             let local_matched = res.pool_matched;
@@ -2404,6 +2439,9 @@ impl OverlayApp {
                                                 ui.end_row();
 
                                                 for row in &mut self.editable_filters {
+                                                    if row.kind == "equip" {
+                                                        continue;
+                                                    }
                                                     if ui.checkbox(&mut row.enabled, "").changed() {
                                                         filter_changed = true;
                                                     }

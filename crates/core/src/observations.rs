@@ -528,6 +528,15 @@ impl KnnPredictor {
         }
     }
 
+    pub fn class_trend(&self, league: &str, item_class: &str) -> Option<&ClassTrend> {
+        let key = format!(
+            "{}::{}",
+            league.trim().to_ascii_lowercase(),
+            item_class.trim().to_ascii_lowercase()
+        );
+        self.model.class_baselines.get(&key)
+    }
+
     /// Secondary k-NN estimate shown alongside live Trade results (>= 8 neighbors, sim >= 0.6).
     pub fn predict(
         &self,

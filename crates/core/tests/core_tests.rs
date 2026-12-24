@@ -214,11 +214,12 @@ fn query_builder_three_modes() {
     assert_eq!(nar_q["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
     assert!(nar_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64().is_some());
 
-    // Broad: category instead of exact type, "count" group with max(1, n-1) and <= 4 enabled.
+    // Broad: category instead of exact type, "count" group with max(1, n-1) and <= 4 stat rows enabled, plus DPS filter.
     let (brd_q, brd_rows) = build_query(&item, &db, SearchMode::Broad, &cfg, None);
     assert!(brd_q["query"].get("type").is_none());
     assert_eq!(brd_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.bow");
-    let enabled_count = brd_rows.iter().filter(|r| r.enabled).count();
+    assert!(brd_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64().is_some());
+    let enabled_count = brd_rows.iter().filter(|r| r.enabled && r.kind != "equip").count();
     assert!(enabled_count <= 4 && enabled_count >= 1);
     if enabled_count >= 2 {
         assert_eq!(brd_q["query"]["stats"][0]["type"], "count");
@@ -975,6 +976,49 @@ fn essence_crafted_attack_skills_and_split_ele_weapon_dps() {
         .find(|r| r.stat_id == "explicit.stat_1509134228")
         .expect("fractured phys % mapped to explicit");
     assert!(!phys.enabled, "local phys % should be skipped when pdps filter is set");
+
+    let light = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_3336890334")
+        .expect("lightning flat damage row");
+    assert!(light.enabled, "T2 lightning prefix must stay enabled when only pdps is filtered");
+
+    let aspd = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_210067635")
+        .expect("attack speed row");
+    assert!(aspd.enabled, "T2 25% attack speed must stay enabled alongside pdps");
+
+    // Low-tier Attack Speed (T6 8%) should still be skipped when pdps is filtered.
+    let low_as = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nSlow Blade\nGreatsword\n--------\nPhysical Damage: 250-500\nAttacks per Second: 1.10\n--------\nItem Level: 79\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 4) }\n110% increased Physical Damage\n{ Suffix Modifier \"of Skill\" (Tier: 6) }\n8% increased Attack Speed\n",
+    )
+    .unwrap();
+    let (_lq, l_rows) = build_query(&low_as, &db, SearchMode::Standard, &cfg, None);
+    assert!(
+        !l_rows
+            .iter()
+            .find(|r| r.stat_id == "explicit.stat_210067635")
+            .unwrap()
+            .enabled,
+        "low-tier T6 attack speed should stay skipped under pdps"
+    );
+
+    // Pure elemental weapon (edps emitted) skips local flat Lightning.
+    let ele_wpn = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nStorm Blade\nGreatsword\n--------\nPhysical Damage: 40-80\nLightning Damage: 100-400\nAttacks per Second: 1.25\n--------\nItem Level: 79\n--------\n{ Prefix Modifier \"Electrocuting\" (Tier: 2) }\nAdds 100 to 400 Lightning Damage\n",
+    )
+    .unwrap();
+    let (_eq, e_rows) = build_query(&ele_wpn, &db, SearchMode::Standard, &cfg, None);
+    assert!(e_rows.iter().any(|r| r.stat_id == "__edps" && r.enabled));
+    assert!(
+        !e_rows
+            .iter()
+            .find(|r| r.stat_id == "explicit.stat_3336890334")
+            .unwrap()
+            .enabled,
+        "local flat lightning should be skipped when edps filter is emitted"
+    );
 }
 
 #[test]
@@ -2588,4 +2632,346 @@ fn can_background_harvest_gates_on_poesessid_activity_and_tokens() {
         "active user session must pause background harvesting"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_build_index_state_extracts_league_ascendancy_shares() {
+    use poe2_price_core::parse_build_index_state;
+    let json: serde_json::Value = serde_json::from_str(
+        r#"{
+            "leagueBuilds": [
+                {
+                    "leagueName": "HC Conquerors of Wraeclast",
+                    "leagueUrl": "conquerorsofwraeclasthc",
+                    "total": 4500,
+                    "hardcore": true,
+                    "frozen": false,
+                    "statistics": [{ "class": "Titan", "percentage": 50.0, "trend": 1 }]
+                },
+                {
+                    "leagueName": "Conquerors of Wraeclast",
+                    "leagueUrl": "conquerorsofwraeclast",
+                    "total": 124030,
+                    "hardcore": false,
+                    "frozen": false,
+                    "statistics": [
+                        { "class": "Master at Arms", "percentage": 23.14, "trend": -1 },
+                        { "class": "Acolyte of Chayula", "percentage": 14.01, "trend": -1 },
+                        { "class": "Infiltrator", "percentage": 8.51, "trend": -1 },
+                        { "class": "Infernalist", "percentage": 5.41, "trend": -1 }
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let meta = parse_build_index_state(&json, "Conquerors of Wraeclast").expect("matched league");
+    assert_eq!(meta.total_characters, 124_030);
+    assert!((meta.ascendancy_shares["master at arms"] - 23.14).abs() < 0.01);
+    assert!((meta.ascendancy_shares["acolyte of chayula"] - 14.01).abs() < 0.01);
+    assert!((meta.ascendancy_shares["infiltrator"] - 8.51).abs() < 0.01);
+
+    // Unknown league falls back to first non-hardcore, non-frozen league.
+    let fb = parse_build_index_state(&json, "Unknown League").expect("fallback league");
+    assert_eq!(fb.total_characters, 124_030);
+}
+
+#[test]
+fn meta_weight_context_boosts_ladder_meta_and_empirical_price_lift_without_boosting_junk() {
+    use poe2_price_core::{
+        slot_mod_weight_scored, slot_mod_weight_with_meta, BuildMetaSnapshot, ClassTrend,
+        MetaWeightContext,
+    };
+
+    let mut shares = std::collections::HashMap::new();
+    shares.insert("master at arms".into(), 30.0);
+    shares.insert("titan".into(), 18.0);
+    shares.insert("acolyte of chayula".into(), 22.0);
+    shares.insert("infiltrator".into(), 10.0);
+    shares.insert("stormweaver".into(), 2.0);
+    let build_meta = BuildMetaSnapshot {
+        total_characters: 100_000,
+        ascendancy_shares: shares,
+    };
+
+    let mut weights = std::collections::HashMap::new();
+    weights.insert("explicit.stat_chaos_res".to_string(), 0.65);
+    weights.insert("explicit.stat_thorns".to_string(), 0.90);
+
+    // Low sample_count (< 25) must be ignored.
+    let small_ct = ClassTrend {
+        sample_count: 10,
+        feature_weights: weights.clone(),
+        ..Default::default()
+    };
+    let ctx_small = MetaWeightContext::from_sources(Some(&build_meta), Some(&small_ct));
+    assert!(ctx_small.stat_price_lift.is_empty());
+
+    // Sufficient sample_count (>= 25) applies empirical lift.
+    let big_ct = ClassTrend {
+        sample_count: 80,
+        feature_weights: weights,
+        ..Default::default()
+    };
+    let ctx = MetaWeightContext::from_sources(Some(&build_meta), Some(&big_ct));
+    assert!(ctx.tag_bonuses["melee"] > 0.0);
+    assert!(ctx.tag_bonuses["chaos"] > 0.0);
+    assert!(ctx.tag_bonuses["caster"] < 0.0);
+
+    let chaos_base = slot_mod_weight_scored(
+        "Rings",
+        "+25% to Chaos Resistance",
+        "explicit.stat_chaos_res",
+        25.0,
+        None,
+        None,
+    );
+    let chaos_meta = slot_mod_weight_with_meta(
+        "Rings",
+        "+25% to Chaos Resistance",
+        "explicit.stat_chaos_res",
+        25.0,
+        None,
+        None,
+        Some(&ctx),
+    );
+    assert!(chaos_meta > chaos_base + 5.0, "chaos res should be boosted");
+
+    // Junk mod (base <= 25.0) must NEVER be boosted into auto-selection.
+    let thorns_base = slot_mod_weight_scored(
+        "Body Armours",
+        "139 to 214 Physical Thorns damage",
+        "explicit.stat_thorns",
+        176.0,
+        None,
+        None,
+    );
+    let thorns_meta = slot_mod_weight_with_meta(
+        "Body Armours",
+        "139 to 214 Physical Thorns damage",
+        "explicit.stat_thorns",
+        176.0,
+        None,
+        None,
+        Some(&ctx),
+    );
+    assert!(thorns_base <= 25.0);
+    assert_eq!(thorns_meta, thorns_base, "junk mod must never get meta boost");
+}
+
+#[test]
+fn build_query_with_meta_shifts_borderline_mod_selection_toward_live_meta() {
+    use poe2_price_core::{build_query_with_meta, ClassTrend, MetaWeightContext};
+    let db = StatDb::from_json_str(
+        r##"{
+            "result": [
+                { "label": "Explicit", "entries": [
+                    { "id": "explicit.stat_life", "text": "+# to maximum Life", "type": "explicit" },
+                    { "id": "explicit.stat_fire_res", "text": "+#% to Fire Resistance", "type": "explicit" },
+                    { "id": "explicit.stat_chaos_res", "text": "+#% to Chaos Resistance", "type": "explicit" },
+                    { "id": "explicit.stat_rarity", "text": "#% increased Rarity of Items found", "type": "explicit" },
+                    { "id": "explicit.stat_flat_cold", "text": "Adds # to # Cold damage to Attacks", "type": "explicit" },
+                    { "id": "explicit.stat_flat_fire", "text": "Adds # to # Fire damage to Attacks", "type": "explicit" }
+                ] },
+                { "label": "Implicit", "entries": [
+                    { "id": "implicit.stat_fire_res", "text": "+#% to Fire Resistance", "type": "implicit" }
+                ] },
+                { "label": "Pseudo", "entries": [
+                    { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance", "type": "pseudo" },
+                    { "id": "pseudo.pseudo_total_chaos_resistance", "text": "+#% total to Chaos Resistance", "type": "pseudo" }
+                ] }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    // Implicit +25% Fire Res + explicit +38% Fire Res => pseudo +63% Ele Res (base 88).
+    // Flat Cold avg 15 => base 84 + T2 8 = 92 (enabled with None meta), downgraded -8 => 84 < 88 with meta.
+    let ring = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nMeta Band\nRuby Ring\n--------\nItem Level: 79\n--------\n{ Implicit Modifier — Elemental, Fire, Resistance }\n+25% to Fire Resistance (implicit)\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 2) }\n+110 to maximum Life\n{ Prefix Modifier \"Glacial\" (Tier: 2) }\nAdds 12 to 18 Cold damage to Attacks\n{ Prefix Modifier \"Incinerating\" (Tier: 2) }\nAdds 15 to 25 Fire damage to Attacks\n{ Suffix Modifier \"of the Phoenix\" (Tier: 2) }\n+38% to Fire Resistance\n{ Suffix Modifier \"of Banishing\" (Tier: 2) }\n+26% to Chaos Resistance\n{ Suffix Modifier \"of Excavation\" (Tier: 2) }\n+18% increased Rarity of Items found\n",
+    )
+    .unwrap();
+
+    let (_qb, base_rows) = build_query_with_meta(
+        &ring,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+        None,
+    );
+    assert!(
+        base_rows
+            .iter()
+            .find(|r| r.stat_id == "explicit.stat_flat_cold")
+            .map(|r| r.enabled)
+            .unwrap_or(false),
+        "without meta penalty, Cold damage (92.0) should stay enabled"
+    );
+
+    let mut fw = std::collections::HashMap::new();
+    fw.insert("explicit.stat_rarity".to_string(), 0.9);
+    fw.insert("explicit.stat_flat_cold".to_string(), -0.6);
+    let ct = ClassTrend {
+        sample_count: 100,
+        feature_weights: fw,
+        ..Default::default()
+    };
+    let meta = MetaWeightContext::from_sources(None, Some(&ct));
+
+    let (_q, rows) = build_query_with_meta(
+        &ring,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+        Some(&meta),
+    );
+    let rarity_on = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_rarity")
+        .map(|r| r.enabled)
+        .unwrap_or(false);
+    let cold_on = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_flat_cold")
+        .map(|r| r.enabled)
+        .unwrap_or(false);
+    assert!(rarity_on, "empirically boosted Rarity should be enabled");
+    assert!(!cold_on, "empirically downgraded Cold damage should lose the borderline slot");
+}
+
+#[test]
+fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
+    use poe2_price_core::{listing_matches_filter, ItemSummary, Listing};
+    let db = StatDb::from_json_str(
+        r##"{
+            "result": [
+                { "label": "Explicit", "entries": [
+                    { "id": "explicit.stat_phys_pct", "text": "#% increased Physical Damage", "type": "explicit" },
+                    { "id": "explicit.stat_skills", "text": "+# to Level of all Melee Skills", "type": "explicit" }
+                ] }
+            ]
+        }"##,
+    )
+    .unwrap();
+    let cfg = SearchConfig::default();
+
+    // 1. 0%-quality uncorrupted Rare Two Hand Sword: raw pDPS = 375, Q20 pDPS = 450.
+    let sword = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nAsh Blade\nGreatsword\n--------\nPhysical Damage: 200-400\nCritical Hit Chance: 7.50%\nAttacks per Second: 1.25\n--------\nItem Level: 80\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 3) }\n110% increased Physical Damage\n{ Suffix Modifier \"of Conflict\" (Tier: 3) }\n+3 to Level of all Melee Skills\n",
+    )
+    .unwrap();
+    let (std_q, std_rows) = build_query(&sword, &db, SearchMode::Standard, &cfg, None);
+    let dps_row = std_rows
+        .iter()
+        .find(|r| r.stat_id == "__pdps")
+        .expect("standard should expose __pdps row");
+    assert_eq!(dps_row.kind, "equip");
+    assert_eq!(dps_row.label, "Physical DPS (Q20)");
+    assert_eq!(dps_row.value, 450.0);
+    assert_eq!(dps_row.min, Some(380.0));
+    assert_eq!(dps_row.max, Some(590.0));
+    assert_eq!(
+        std_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64(),
+        Some(380.0)
+    );
+    assert_eq!(
+        std_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["max"].as_f64(),
+        Some(590.0)
+    );
+    // Must NOT leak "__pdps" into query.stats.
+    let stats_str = std_q.pointer("/query/stats").map(|v| v.to_string()).unwrap_or_default();
+    assert!(!stats_str.contains("__pdps"));
+
+    // Unticking __pdps removes equipment_filters.filters.pdps.
+    let mut unchecked = std_rows.clone();
+    unchecked.iter_mut().find(|r| r.stat_id == "__pdps").unwrap().enabled = false;
+    let (q_off, _) = build_query(&sword, &db, SearchMode::Standard, &cfg, Some(unchecked));
+    assert!(q_off.pointer("/query/filters/equipment_filters/filters/pdps").is_none());
+
+    // Editing min updates query JSON and filters cached listings locally.
+    let mut edited = std_rows.clone();
+    let e_row = edited.iter_mut().find(|r| r.stat_id == "__pdps").unwrap();
+    e_row.min = Some(420.0);
+    let e_clone = e_row.clone();
+    let (q_ed, _) = build_query(&sword, &db, SearchMode::Standard, &cfg, Some(edited));
+    assert_eq!(
+        q_ed["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64(),
+        Some(420.0)
+    );
+    let mk_listing = |pdps: f64| Listing {
+        listing_id: "l".into(),
+        price_amount: 10.0,
+        currency: "exalted".into(),
+        price_ex: Some(10.0),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(10.0),
+        indexed: None,
+        account: "a".into(),
+        item_summary: ItemSummary {
+            name: "s".into(),
+            type_line: "Greatsword".into(),
+            ilvl: Some(80),
+            mods: vec![],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: Some(pdps),
+            pdps: Some(pdps),
+            edps: None,
+            ar: None,
+            ev: None,
+            es: None,
+            icon: None,
+            quality: Some(20),
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            enchant_mods: vec![],
+            explicit_mods: vec![],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
+        },
+        stat_ids: vec![],
+        stat_values: vec![("__pdps".into(), pdps)],
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+    assert!(listing_matches_filter(&mk_listing(450.0), &e_clone));
+    assert!(!listing_matches_filter(&mk_listing(390.0), &e_clone));
+
+    // Broad mode also includes Q20 pDPS (70% -> 310, max=None) and skips local phys %.
+    let (_bq, brd_rows) = build_query(&sword, &db, SearchMode::Broad, &cfg, None);
+    let b_dps = brd_rows.iter().find(|r| r.stat_id == "__pdps").expect("broad __pdps");
+    assert_eq!(b_dps.min, Some(310.0));
+    assert_eq!(b_dps.max, None);
+    let b_phys = brd_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_phys_pct")
+        .expect("broad local phys row");
+    assert!(!b_phys.enabled, "broad mode should not double-filter local phys %");
+
+    // 2. Corrupted 0%-quality Sword preserves raw pDPS = 375.
+    let corr = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nAsh Blade\nGreatsword\n--------\nPhysical Damage: 200-400\nCritical Hit Chance: 7.50%\nAttacks per Second: 1.25\n--------\nItem Level: 80\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 3) }\n110% increased Physical Damage\n--------\nCorrupted\n",
+    )
+    .unwrap();
+    let (_cq, c_rows) = build_query(&corr, &db, SearchMode::Standard, &cfg, None);
+    let c_dps = c_rows.iter().find(|r| r.stat_id == "__pdps").expect("corrupted __pdps");
+    assert_eq!(c_dps.label, "Physical DPS");
+    assert_eq!(c_dps.value, 375.0);
+
+    // 3. Pure Caster Wand emits NO equip DPS row or equipment_filters DPS filter.
+    let wand = parse_item_text(
+        "Item Class: Wands\nRarity: Rare\nSpell Twig\nAttuned Wand\n--------\nPhysical Damage: 12-22\nLightning Damage: 10-30\nCritical Hit Chance: 7.00%\nAttacks per Second: 1.40\n--------\nItem Level: 80\n",
+    )
+    .unwrap();
+    let (wq, w_rows) = build_query(&wand, &db, SearchMode::Standard, &cfg, None);
+    assert!(!w_rows.iter().any(|r| r.kind == "equip"));
+    assert!(wq.pointer("/query/filters/equipment_filters/filters/pdps").is_none());
+    assert!(wq.pointer("/query/filters/equipment_filters/filters/dps").is_none());
 }
