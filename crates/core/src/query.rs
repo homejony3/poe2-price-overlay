@@ -1,7 +1,7 @@
 use crate::categories::trade_category_for_item_class;
 use crate::classifier::{
     classify_item, detect_item_archetype, has_exceptional_sockets, is_off_archetype_mod,
-    slot_mod_weight, ItemRoute,
+    normal_max_sockets, slot_mod_weight, ItemRoute,
 };
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::stats::{PseudoGroup, StatDb};
@@ -93,6 +93,9 @@ pub fn max_useful_ilvl(item_class: &str) -> u32 {
 
 /// Returns true when a Normal/Magic item should be priced as a crafting base (EE2 exact preset).
 pub fn is_magic_or_normal_crafting_base(item: &ParsedItem) -> bool {
+    if item.sanctified {
+        return false;
+    }
     let c = item.item_class.to_ascii_lowercase();
     if c.contains("flask")
         || c.contains("charm")
@@ -372,6 +375,16 @@ pub fn build_query(
             type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
             if item.corrupted {
                 misc_f.insert("corrupted".to_string(), json!({ "option": "true" }));
+                if mode != SearchMode::Broad {
+                    let norm_sock = normal_max_sockets(&item.item_class);
+                    if norm_sock > 0 {
+                        if item.sockets >= norm_sock {
+                            equip_f.insert("rune_sockets".to_string(), json!({ "min": item.sockets }));
+                        } else {
+                            equip_f.insert("rune_sockets".to_string(), json!({ "max": item.sockets }));
+                        }
+                    }
+                }
             } else {
                 misc_f.insert("corrupted".to_string(), json!({ "option": "false" }));
             }
@@ -613,23 +626,40 @@ fn build_default_rows(
         return Vec::new();
     }
 
-    // Uniques: Standard/Broad add no stat filters; Narrow adds variable mods at 90%.
+    // Uniques: auto-enable variant/option stats (e.g. Prism of Belief, Megalomaniac, From Nothing)
+    // in all modes; expose Anoints as toggleable; Narrow also enables variable numeric mods at 90%.
     if item.rarity == Rarity::Unique {
-        if mode != SearchMode::Narrow {
-            return Vec::new();
-        }
         let mut rows = Vec::new();
         for m in &item.mods {
             if let Some(sm) = stats.match_mod(m, &item.item_class) {
+                let is_anoint =
+                    m.kind == ModKind::Enchant && m.text.to_ascii_lowercase().starts_with("allocates ");
+                let is_variant = (sm.id.contains('|') || sm.option.is_some()) && m.kind != ModKind::Enchant;
+                if mode != SearchMode::Narrow && !is_variant && !is_anoint {
+                    continue;
+                }
                 let avg = primary_value(&sm.values);
                 let has_range = !m.ranges.is_empty();
-                let enabled = has_range && avg > 0.0;
+                let enabled = if is_variant {
+                    true
+                } else if is_anoint {
+                    false
+                } else {
+                    has_range && avg > 0.0
+                };
+                let (min, max) = if sm.option.is_some() || avg <= 0.0 {
+                    (None, None)
+                } else if is_variant && is_discrete_tier_stat(&m.text) {
+                    (Some(avg.floor()), Some(avg.ceil()))
+                } else {
+                    (Some(round_human_breakpoint(avg, pct, true)), None)
+                };
                 rows.push(FilterRow {
                     stat_id: sm.id,
                     label: m.text.replace('\n', " / "),
                     value: avg,
-                    min: (avg > 0.0).then(|| round_human_breakpoint(avg, pct, true)),
-                    max: None,
+                    min,
+                    max,
                     option: sm.option,
                     enabled,
                     kind: m.kind.label().to_string(),
@@ -745,14 +775,18 @@ fn build_default_rows(
     let is_boots = item.item_class.to_ascii_lowercase().contains("boot");
 
     for m in &item.mods {
-        if !matches!(
-            m.kind,
-            ModKind::Explicit
-                | ModKind::Implicit
-                | ModKind::Fractured
-                | ModKind::Desecrated
-                | ModKind::Crafted
-        ) {
+        let is_anoint =
+            m.kind == ModKind::Enchant && m.text.to_ascii_lowercase().starts_with("allocates ");
+        if !is_anoint
+            && !matches!(
+                m.kind,
+                ModKind::Explicit
+                    | ModKind::Implicit
+                    | ModKind::Fractured
+                    | ModKind::Desecrated
+                    | ModKind::Crafted
+            )
+        {
             continue;
         }
 
@@ -791,7 +825,9 @@ fn build_default_rows(
                 && has_standard_armour_def_filter(item)
                 && is_redundant_local_armour_mod(&sm.text);
             let off_archetype = is_off_archetype_mod(archetype, &m.text);
-            let enabled = if crafting_base {
+            let enabled = if is_anoint {
+                false
+            } else if crafting_base {
                 match mode {
                     SearchMode::Narrow => true,
                     SearchMode::Standard => match m.kind {
@@ -846,11 +882,25 @@ fn build_default_rows(
             } else if discrete {
                 (Some(val.floor()), Some(val.ceil()))
             } else {
-                let mut min_v = round_human_breakpoint(val, eff_pct, tight);
+                // De-scale catalyzed roll values in Standard so catalyzed jewelry compares against raw tiers.
+                let cat_q = item.quality.unwrap_or(0);
+                let eff_val = if mode == SearchMode::Standard
+                    && !crafting_base
+                    && cat_q > 0
+                    && item
+                        .catalyst_type
+                        .as_deref()
+                        .is_some_and(|cat| catalyst_matches_mod(cat, &m.text))
+                {
+                    val / (1.0 + cat_q as f64 / 100.0)
+                } else {
+                    val
+                };
+                let mut min_v = round_human_breakpoint(eff_val, eff_pct, tight);
                 if !crafting_base && mode == SearchMode::Standard && m.ranges.len() == 1 {
                     let lo = m.ranges[0].0;
                     let lo_bp = round_human_breakpoint(lo, 100.0, false);
-                    if lo_bp > min_v && lo_bp <= val {
+                    if lo_bp > min_v && lo_bp <= eff_val {
                         min_v = lo_bp;
                     }
                 }
@@ -900,6 +950,40 @@ fn build_default_rows(
     }
 
     rows
+}
+
+fn catalyst_matches_mod(catalyst: &str, mod_text: &str) -> bool {
+    let c = catalyst.to_ascii_lowercase();
+    let m = mod_text.to_ascii_lowercase();
+    if c.contains("life") {
+        m.contains("life")
+    } else if c.contains("mana") {
+        m.contains("mana")
+    } else if c.contains("defence") || c.contains("carapace") {
+        m.contains("armour") || m.contains("evasion") || m.contains("energy shield")
+    } else if c.contains("attribute") || c.contains("adaptive") {
+        m.contains("strength") || m.contains("dexterity") || m.contains("intelligence") || m.contains("all attributes")
+    } else if c.contains("resistance") {
+        m.contains("resistance")
+    } else if c.contains("fire") {
+        m.contains("fire")
+    } else if c.contains("cold") {
+        m.contains("cold")
+    } else if c.contains("lightning") {
+        m.contains("lightning")
+    } else if c.contains("chaos") {
+        m.contains("chaos")
+    } else if c.contains("physical") {
+        m.contains("physical")
+    } else if c.contains("speed") {
+        m.contains("attack speed") || m.contains("cast speed") || m.contains("movement speed")
+    } else if c.contains("caster") {
+        m.contains("spell") || m.contains("cast speed")
+    } else if c.contains("attack") {
+        m.contains("attack") || m.contains("accuracy")
+    } else {
+        false
+    }
 }
 
 fn primary_value(values: &[f64]) -> f64 {

@@ -62,7 +62,7 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
         return ItemRoute::CraftingBase;
     }
     // 3-4 mod high-ilvl Rare with T1/T2 mod and open prefix or suffix -> CraftingBase.
-    if item.rarity == Rarity::Rare && !item.corrupted && !item.mirrored {
+    if item.rarity == Rarity::Rare && !item.corrupted && !item.mirrored && !item.sanctified {
         let explicit_count = item
             .mods
             .iter()

@@ -76,6 +76,8 @@ pub struct ItemSummary {
     #[serde(default)]
     pub fractured_mods: Vec<String>,
     #[serde(default)]
+    pub enchant_mods: Vec<String>,
+    #[serde(default)]
     pub explicit_mods: Vec<String>,
 }
 
@@ -484,6 +486,11 @@ fn extract_stat_value(desc: &str) -> Option<f64> {
     }
 }
 
+/// Exposed helper for parsing a single GGG Trade2 fetch item JSON entry.
+pub fn parse_listing_json(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
+    parse_listing(entry, ninja)
+}
+
 fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let price_obj = entry.pointer("/listing/price")?;
     let price_amount = price_obj.get("amount").and_then(|v| v.as_f64())?;
@@ -559,7 +566,9 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .and_then(|props| {
             props.iter().find_map(|p| {
                 let p_name = p.get("name").and_then(|x| x.as_str())?;
-                if p_name.eq_ignore_ascii_case("quality") {
+                if p_name.eq_ignore_ascii_case("quality")
+                    || p_name.to_ascii_lowercase().starts_with("quality (")
+                {
                     let s = p
                         .get("values")
                         .and_then(|vals| vals.as_array())
@@ -612,6 +621,9 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let mut rune_mods = Vec::new();
     let mut fractured_mods = Vec::new();
     let mut explicit_mods = Vec::new();
+    let mut desecrated_mods = Vec::new();
+    let mut crafted_mods = Vec::new();
+    let mut enchant_mods = Vec::new();
     let mut stat_values = Vec::new();
     for key in [
         "implicitMods",
@@ -619,6 +631,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         "explicitMods",
         "fracturedMods",
         "desecratedMods",
+        "craftedMods",
         "enchantMods",
     ] {
         if let Some(arr) = item.and_then(|i| i.get(key)).and_then(|v| v.as_array()) {
@@ -632,19 +645,22 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                 };
                 if let Some(t) = txt {
                     if !t.is_empty() {
-                        if let Some(hash) = m.get("hash").and_then(|h| h.as_str()) {
-                            let id = hash.strip_prefix("stat.").unwrap_or(hash);
-                            if let Some(val) = extract_stat_value(&t) {
-                                stat_values.push((id.to_string(), val));
-                            }
-                        }
                         match key {
                             "implicitMods" => implicit_mods.push(t.clone()),
                             "runeMods" => rune_mods.push(t.clone()),
                             "fracturedMods" => fractured_mods.push(t.clone()),
-                            "explicitMods" | "desecratedMods" | "enchantMods" => {
-                                explicit_mods.push(t.clone())
+                            "desecratedMods" => {
+                                desecrated_mods.push(t.clone());
+                                explicit_mods.push(t.clone());
                             }
+                            "craftedMods" => {
+                                crafted_mods.push(t.clone());
+                                explicit_mods.push(t.clone());
+                            }
+                            "enchantMods" => {
+                                enchant_mods.push(t.clone());
+                            }
+                            "explicitMods" => explicit_mods.push(t.clone()),
                             _ => {}
                         }
                         mods.push(t);
@@ -652,6 +668,107 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                 }
             }
         }
+    }
+
+    // Read raw per-group arrays aligned with `extended.hashes` indices.
+    let raw_group_lines = |group: &str| -> Vec<String> {
+        let field = match group {
+            "explicit" => "explicitMods",
+            "implicit" => "implicitMods",
+            "fractured" => "fracturedMods",
+            "desecrated" => "desecratedMods",
+            "rune" => "runeMods",
+            "enchant" => "enchantMods",
+            "crafted" => "craftedMods",
+            _ => return Vec::new(),
+        };
+        item.and_then(|i| i.get(field))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| {
+                        m.as_str()
+                            .map(strip_markup)
+                            .or_else(|| {
+                                m.get("description")
+                                    .and_then(|d| d.as_str())
+                                    .map(strip_markup)
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Extract crit chance & APS from item properties when present.
+    let get_prop_f64 = |needle: &str| -> Option<f64> {
+        item.and_then(|i| i.get("properties"))
+            .and_then(|v| v.as_array())
+            .and_then(|props| {
+                props.iter().find_map(|p| {
+                    let pname = p.get("name").and_then(|x| x.as_str())?.to_ascii_lowercase();
+                    if pname.contains(needle) {
+                        let s = p
+                            .get("values")
+                            .and_then(|vals| vals.as_array())
+                            .and_then(|vals| vals.first())
+                            .and_then(|pair| pair.as_array())
+                            .and_then(|pair| pair.first())
+                            .and_then(|x| x.as_str())?;
+                        extract_stat_value(s)
+                    } else {
+                        None
+                    }
+                })
+            })
+    };
+    let crit = get_prop_f64("critical hit chance");
+    let aps = get_prop_f64("attacks per second");
+
+    // Extract real prefix/suffix counts from `extended.mods` (tiers like "P1", "S2").
+    let mut prefix_cnt: u32 = 0;
+    let mut suffix_cnt: u32 = 0;
+    let mut saw_ext_mods = false;
+    if let Some(emods) = ext.and_then(|e| e.get("mods")).and_then(|v| v.as_object()) {
+        for g in ["explicit", "fractured", "desecrated", "crafted"] {
+            if let Some(arr) = emods.get(g).and_then(|v| v.as_array()) {
+                for mobj in arr {
+                    if let Some(tier) = mobj.get("tier").and_then(|v| v.as_str()) {
+                        let first = tier.chars().next().unwrap_or(' ');
+                        if first.eq_ignore_ascii_case(&'P') {
+                            prefix_cnt += 1;
+                            saw_ext_mods = true;
+                        } else if first.eq_ignore_ascii_case(&'S') {
+                            suffix_cnt += 1;
+                            saw_ext_mods = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let max_per_side: u32 = if type_line.to_ascii_lowercase().contains("jewel") {
+        2
+    } else {
+        3
+    };
+    if saw_ext_mods {
+        stat_values.push(("__open_p".to_string(), max_per_side.saturating_sub(prefix_cnt) as f64));
+        stat_values.push(("__open_s".to_string(), max_per_side.saturating_sub(suffix_cnt) as f64));
+    }
+    if !fractured_mods.is_empty() {
+        stat_values.push(("__fractured".to_string(), 1.0));
+    }
+    stat_values.push(("__sockets".to_string(), sockets as f64));
+    if let Some(q) = quality {
+        stat_values.push(("__quality".to_string(), q as f64));
+    }
+    if let Some(v) = crit {
+        stat_values.push(("__crit".to_string(), v));
+    }
+    if let Some(v) = aps {
+        stat_values.push(("__aps".to_string(), v));
     }
 
     if let Some(v) = dps {
@@ -676,24 +793,65 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         stat_values.push(("__ilvl".to_string(), l as f64));
     }
 
+    // Extract canonical mod hashes + numeric values from `extended.hashes`.
     let mut stat_ids = Vec::new();
     if let Some(hashes) = ext
         .and_then(|e| e.get("hashes"))
         .and_then(|v| v.as_object())
     {
-        for (_group, list) in hashes {
+        for (group, list) in hashes {
+            let lines = raw_group_lines(group);
             if let Some(arr) = list.as_array() {
                 for pair in arr {
-                    if let Some(id) = pair
-                        .as_array()
-                        .and_then(|p| p.first())
-                        .and_then(|x| x.as_str())
-                    {
-                        stat_ids.push(id.to_string());
+                    let Some(pair_arr) = pair.as_array() else {
+                        continue;
+                    };
+                    let Some(id) = pair_arr.first().and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    stat_ids.push(id.to_string());
+                    if let Some(indices) = pair_arr.get(1).and_then(|x| x.as_array()) {
+                        for idx_v in indices {
+                            if let Some(idx) = idx_v.as_u64() {
+                                if let Some(line) = lines.get(idx as usize) {
+                                    if let Some(val) = extract_stat_value(line) {
+                                        stat_values.push((id.to_string(), val));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Compute canonical summary chase stats so ML training matches inference identically.
+    let (ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase) =
+        crate::ml::summarize_mod_lines(&mods, sockets);
+    if ele_res > 0.0 {
+        stat_values.push(("__ele_res".to_string(), ele_res));
+    }
+    if chaos_res > 0.0 {
+        stat_values.push(("__chaos_res".to_string(), chaos_res));
+    }
+    if life > 0.0 {
+        stat_values.push(("__life".to_string(), life));
+    }
+    if ms > 0.0 {
+        stat_values.push(("__ms".to_string(), ms));
+    }
+    if skills > 0.0 {
+        stat_values.push(("__skills".to_string(), skills));
+    }
+    if spirit > 0.0 {
+        stat_values.push(("__spirit".to_string(), spirit));
+    }
+    if rarity_iir > 0.0 {
+        stat_values.push(("__rarity".to_string(), rarity_iir));
+    }
+    if chase > 0.0 {
+        stat_values.push(("__chase".to_string(), chase));
     }
 
     Some(Listing {
@@ -725,6 +883,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             implicit_mods,
             rune_mods,
             fractured_mods,
+            enchant_mods,
             explicit_mods,
         },
         stat_ids,

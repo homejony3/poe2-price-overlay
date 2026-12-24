@@ -1,7 +1,7 @@
 use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, TriageBadge, TriageReport};
 use crate::estimate::{estimate, format_price, Confidence, ListingSample, PriceEstimate};
 use crate::item::{ModKind, ParsedItem, Rarity};
-use crate::ml::{extract_slot_features, LocalMlModel};
+use crate::ml::{extract_listing_features, extract_slot_features, LocalMlModel};
 use crate::ninja::NinjaPrices;
 use crate::normalizer::{normalize_listing_price, normalize_user_item};
 use crate::observations::{KnnPredictor, Observation};
@@ -802,7 +802,7 @@ impl PriceEngine {
                     l.diff_summary = diff;
                 }
 
-                let samples: Vec<ListingSample> = listings
+                let mut samples: Vec<ListingSample> = listings
                     .iter()
                     .map(|l| ListingSample {
                         price_ex: l.adjusted_price_ex.or(l.price_ex),
@@ -813,7 +813,57 @@ impl PriceEngine {
                     })
                     .collect();
 
+                // Hedonic Residual Comps: adjust each fetched comp by log(g(x_user)) - log(g(x_comp)).
+                let mut hedonic_note: Option<String> = None;
+                if item.rarity.is_gear() && item.rarity != Rarity::Unique && !listings.is_empty() {
+                    let ml_guard = self.ml.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some((g_user, n_ml)) = ml_guard.predict_log(&self.league, slot, &feat) {
+                        if n_ml >= 40 {
+                            let raw_prices: Vec<f64> = {
+                                let mut v: Vec<f64> = samples
+                                    .iter()
+                                    .filter_map(|s| s.price_ex.filter(|p| p.is_finite() && *p > 0.0))
+                                    .collect();
+                                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                                v
+                            };
+                            let raw_med = if raw_prices.is_empty() {
+                                0.0
+                            } else {
+                                raw_prices[raw_prices.len() / 2]
+                            };
+                            let mut adj_samples = samples.clone();
+                            for (l, s) in listings.iter().zip(adj_samples.iter_mut()) {
+                                if let Some(p) = s.price_ex.filter(|v| v.is_finite() && *v > 0.0) {
+                                    let (_, feat_l) = extract_listing_features(&item.item_class, l);
+                                    if let Some((g_l, _)) = ml_guard.predict_log(&self.league, slot, &feat_l) {
+                                        let delta = (g_user - g_l).clamp(-0.30, 0.30);
+                                        s.price_ex = Some((p * delta.exp()).max(0.1));
+                                    }
+                                }
+                            }
+                            if raw_med > 0.0 {
+                                samples = adj_samples;
+                                hedonic_note = Some(format!("{:.4}", raw_med));
+                            }
+                        }
+                    }
+                }
+
                 let mut est = estimate(&samples, now);
+                if let Some(raw_str) = hedonic_note {
+                    if let Ok(raw_med) = raw_str.parse::<f64>() {
+                        if raw_med > 0.0 {
+                            let pct_shift = ((est.list_price_ex - raw_med) / raw_med) * 100.0;
+                            if pct_shift.abs() >= 8.0 {
+                                est.notes.push(format!(
+                                    "Hedonic comp-adjusted ({:+.0}% vs raw comps)",
+                                    pct_shift
+                                ));
+                            }
+                        }
+                    }
+                }
                 let mut used_thin_market_ml = false;
                 if est.n_used < 3 {
                     if let Some((q25, q50, q75, n)) = ml_estimate.filter(|m| m.3 >= 15) {

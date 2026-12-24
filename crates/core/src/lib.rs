@@ -22,7 +22,7 @@ pub use classifier::{
 };
 pub use estimate::{estimate, format_price, format_price_short, Confidence, ListingSample, PriceEstimate};
 pub use item::{AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps};
-pub use ml::{extract_slot_features, LocalMlModel, SlotGbdtModel, SlotGroup, FEATURE_DIM};
+pub use ml::{extract_listing_features, extract_slot_features, summarize_mod_lines, LocalMlModel, SlotGbdtModel, SlotGroup, FEATURE_DIM};
 pub use ninja::NinjaPrices;
 pub use normalizer::{lookup_socketable, normalize_listing_price, normalize_user_item, NormalizedItemSummary, SocketableSpec, SOCKETABLE_TABLE};
 pub use observations::{ClassTrend, KnnPredictor, MarketModel, Observation, StatTrend, UniquePriceEntry};
@@ -31,5 +31,5 @@ pub use pricing::{compute_recommendation, extract_item_features, rarity_label, s
 pub use query::{build_query, is_junk_stat, is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, SearchConfig, SearchMode};
 pub use ratelimit::{RateLimiter, RateRule};
 pub use stats::{app_data_dir, PseudoIds, StatDb, StatMatch, DEFAULT_USER_AGENT};
-pub use trade::{BuyoutKind, ItemSummary, Listing, SearchResult, TradeClient, TradeError};
+pub use trade::{parse_listing_json, BuyoutKind, ItemSummary, Listing, SearchResult, TradeClient, TradeError};
 pub use velocity::{apply_velocity_adjustment, ActiveListingRecord, ClearanceKind, ClearedSale, VelocitySignal, VelocityTracker};

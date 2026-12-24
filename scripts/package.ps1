@@ -29,7 +29,7 @@ try {
 
     Write-Output "Building WiX .msi installer..."
     $wixObj = Join-Path $dist "poe2-price-overlay.wixobj"
-    $msiOut = Join-Path $dist "PoE2-Price-Overlay-0.1.1-x64.msi"
+    $msiOut = Join-Path $dist "PoE2-Price-Overlay-0.1.2-x64.msi"
     & $candle -nologo -arch x64 -out $wixObj "poe2-price-overlay.wxs"
     if ($LASTEXITCODE -ne 0) { throw "WiX candle failed with exit code $LASTEXITCODE" }
 
@@ -37,7 +37,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "WiX light failed with exit code $LASTEXITCODE" }
 
     Remove-Item -Force -ErrorAction SilentlyContinue $wixObj
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $dist "PoE2-Price-Overlay-0.1.1-x64.wixpdb")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $dist "PoE2-Price-Overlay-0.1.2-x64.wixpdb")
 } finally {
     Pop-Location
 }

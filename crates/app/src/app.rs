@@ -7,8 +7,9 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use global_hotkey::GlobalHotKeyManager;
 use poe2_price_core::{
     app_data_dir, format_price, format_price_short, is_magic_or_normal_crafting_base,
-    parse_item_text_with_bases, triage_item, BuyoutKind, Confidence, FilterRow, ParsedItem,
-    PriceEngine, PriceResult, PriceSource, Rarity, SearchMode, TradeClient, TriageBadge,
+    parse_item_text_with_bases, rarity_label, triage_item, BuyoutKind, Confidence, FilterRow,
+    ParsedItem, PriceEngine, PriceResult, PriceSource, Rarity, SearchMode, TradeClient,
+    TriageBadge,
 };
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -784,11 +785,14 @@ impl OverlayApp {
                         }
                     });
                 });
-                ui.add_space(4.0);
+                theme::gothic_divider(ui);
+                let cmp_w = (ui.available_width() - 6.0).max(200.0);
                 egui::ScrollArea::vertical()
                     .id_salt("compare_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_width(cmp_w);
+                        ui.set_max_width(cmp_w);
                         render_compare_columns(
                             ui,
                             user,
@@ -1012,7 +1016,7 @@ impl OverlayApp {
                         });
                     }
                 });
-                ui.add_space(6.0);
+                theme::gothic_divider(ui);
 
                 egui::ScrollArea::vertical()
                     .id_salt("history_scroll")
@@ -1230,11 +1234,14 @@ impl OverlayApp {
             .as_ref()
             .and_then(|it| self.resolve_item_icon(it, live_icon_url.as_deref(), ctx));
 
+        let content_w = (ui.available_width() - 12.0).max(240.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
                 if let Some(wait) = self.current_engine().current_rate_limit_wait() {
-                    theme::card_frame().show(ui, |ui| {
+                    theme::gothic_card(ui, theme::STATUS_WARN, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
@@ -1251,7 +1258,7 @@ impl OverlayApp {
                 if let Some(item) = item_opt {
                     let r_col = theme::rarity_color(item.rarity);
                     // Item header card with real game icon slot.
-                    theme::card_frame().show(ui, |ui| {
+                    theme::gothic_card(ui, r_col.gamma_multiply(0.85), |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             icons::draw_item_icon(
@@ -1266,6 +1273,7 @@ impl OverlayApp {
                                 let has_listings = res_opt
                                     .as_ref()
                                     .is_some_and(|r| !r.listings.is_empty());
+                                let title = item.display_name();
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     if has_listings {
@@ -1281,12 +1289,16 @@ impl OverlayApp {
                                             };
                                         }
                                     }
-                                    ui.label(
-                                        RichText::new(item.display_name())
-                                            .size(16.5)
-                                            .strong()
-                                            .color(r_col),
-                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title)
+                                                .size(15.5)
+                                                .strong()
+                                                .color(r_col),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&title);
                                 });
                                 ui.label(
                                     RichText::new(&item.item_class)
@@ -1303,11 +1315,14 @@ impl OverlayApp {
                                         );
                                     }
                                     if let Some(q) = item.quality {
-                                        theme::meta_pill(
-                                            ui,
-                                            &format!("Q+{}%", q),
-                                            theme::TEXT_SECONDARY,
-                                        );
+                                        let q_lbl = match &item.catalyst_type {
+                                            Some(cat) => format!("Q+{}% {}", q, cat),
+                                            None => format!("Q+{}%", q),
+                                        };
+                                        theme::meta_pill(ui, &q_lbl, theme::TEXT_SECONDARY);
+                                    }
+                                    if item.sanctified {
+                                        theme::meta_pill(ui, "Sanctified", theme::GOLD);
                                     }
                                     if item.corrupted {
                                         theme::meta_pill(ui, "Corrupted", theme::STATUS_BAD);
@@ -1348,7 +1363,7 @@ impl OverlayApp {
                         let hero_orb = if is_div { divine_icon } else { exalt_icon };
 
                         // Hero price card.
-                        theme::card_frame().show(ui, |ui| {
+                        theme::gothic_card(ui, theme::GOTHIC_FILIGREE, |ui| {
                             ui.set_width(ui.available_width());
                             if let Some(err) = &res.error {
                                 ui.label(
@@ -1709,7 +1724,7 @@ impl OverlayApp {
 
                         // Filters card.
                         if !self.editable_filters.is_empty() {
-                            theme::card_frame().show(ui, |ui| {
+                            theme::gothic_card(ui, theme::GOTHIC_LINE, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(RichText::new("Filters").strong().color(theme::GOLD));
                                 ui.add_space(3.0);
@@ -1743,7 +1758,7 @@ impl OverlayApp {
 
                                         for row in &mut self.editable_filters {
                                             ui.checkbox(&mut row.enabled, "");
-                                            let label_short = truncate_str(&row.label, 34);
+                                            let label_short = truncate_str(&row.label, 25);
                                             ui.horizontal(|ui| {
                                                 let kind_col = if row.kind == "pseudo" {
                                                     theme::GOLD
@@ -1812,7 +1827,7 @@ impl OverlayApp {
 
                         // Listings card.
                         if !res.listings.is_empty() {
-                            theme::card_frame().show(ui, |ui| {
+                            theme::gothic_card(ui, theme::GOTHIC_LINE, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Listings").strong().color(theme::GOLD));
@@ -1864,9 +1879,9 @@ impl OverlayApp {
                                                 s.type_line.clone()
                                             };
                                             let short_title = if !s.name.is_empty() {
-                                                truncate_str(&s.name, 20)
+                                                truncate_str(&s.name, 17)
                                             } else {
-                                                truncate_str(&s.type_line, 20)
+                                                truncate_str(&s.type_line, 17)
                                             };
                                             let mkt_col = theme::rarity_color(s.rarity);
                                             let match_pct = (l.similarity_score * 100.0).round() as u32;
@@ -2586,6 +2601,7 @@ impl egui_software_backend::App for OverlayApp {
                     Tab::Settings => self.render_settings_tab(ui, ctx),
                 }
             });
+        theme::paint_gothic_window_frame(ctx);
     }
 
     fn on_exit(&mut self, _ctx: &egui::Context) {
@@ -2666,6 +2682,177 @@ fn draw_eye_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     resp
 }
 
+fn format_compact_meta(
+    ilvl: Option<u32>,
+    ilvl_delta: Option<i32>,
+    quality: Option<u32>,
+    sockets: u32,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let ilvl_val = ilvl.unwrap_or(0);
+    match ilvl_delta {
+        Some(d) if d != 0 => parts.push(format!("iLvl {} ({:+})", ilvl_val, d)),
+        _ => parts.push(format!("iLvl {}", ilvl_val)),
+    }
+    if let Some(q) = quality.filter(|&v| v > 0) {
+        parts.push(format!("Q+{}%", q));
+    }
+    if sockets > 0 {
+        parts.push(format!("{} sock", sockets));
+    }
+    parts.join(" · ")
+}
+
+#[derive(Debug, Clone)]
+struct CompareMod {
+    text: String,
+    color: Color32,
+    template: String,
+    family: &'static str,
+    val: Option<f64>,
+}
+
+fn mod_template_and_val(text: &str) -> (String, Option<f64>) {
+    let mut tpl = String::with_capacity(text.len());
+    let mut nums = Vec::new();
+    let mut in_num = false;
+    let mut buf = String::new();
+    for ch in text.trim().trim_start_matches('+').chars() {
+        if ch.is_ascii_digit() || (in_num && ch == '.') {
+            in_num = true;
+            buf.push(ch);
+        } else {
+            if in_num {
+                if let Ok(v) = buf.parse::<f64>() {
+                    nums.push(v);
+                }
+                buf.clear();
+                tpl.push('#');
+                in_num = false;
+            }
+            tpl.push(ch.to_ascii_lowercase());
+        }
+    }
+    if in_num {
+        if let Ok(v) = buf.parse::<f64>() {
+            nums.push(v);
+        }
+        tpl.push('#');
+    }
+    let val = if tpl.starts_with("adds ") && nums.len() >= 2 {
+        Some((nums[0] + nums[1]) / 2.0)
+    } else {
+        nums.first().copied()
+    };
+    (tpl, val)
+}
+
+fn mod_family(tpl: &str) -> &'static str {
+    if tpl.contains("chaos resistance") {
+        "chaos_res"
+    } else if tpl.contains("elemental resistance")
+        || tpl.contains("fire resistance")
+        || tpl.contains("cold resistance")
+        || tpl.contains("lightning resistance")
+    {
+        "ele_res"
+    } else if tpl.contains("to maximum life") {
+        "life"
+    } else if tpl.contains("to maximum mana") {
+        "mana"
+    } else if tpl.contains("energy shield") {
+        "es"
+    } else if tpl.contains("to armour") || tpl.contains("to evasion rating") || tpl.contains("increased armour") || tpl.contains("increased evasion") {
+        "armour_ev"
+    } else if tpl.contains("damage to attacks") {
+        "flat_atk"
+    } else if tpl.starts_with("adds ") {
+        "flat_dmg"
+    } else if tpl.contains("movement speed") || tpl.contains("attack speed") || tpl.contains("cast speed") {
+        "speed"
+    } else if tpl.contains("critical") {
+        "crit"
+    } else if tpl.contains("to strength") || tpl.contains("to dexterity") || tpl.contains("to intelligence") || tpl.contains("to all attributes") {
+        "attr"
+    } else if tpl.contains("to level of ") {
+        "skills"
+    } else if tpl.contains("spirit") {
+        "spirit"
+    } else if tpl.contains("rarity of items found") {
+        "rarity"
+    } else {
+        ""
+    }
+}
+
+fn mk_compare_mod(text: String, color: Color32) -> CompareMod {
+    let (template, val) = mod_template_and_val(&text);
+    let family = mod_family(&template);
+    CompareMod {
+        text,
+        color,
+        template,
+        family,
+        val,
+    }
+}
+
+fn align_compare_mods(
+    left: Vec<CompareMod>,
+    right: Vec<CompareMod>,
+) -> Vec<(Option<CompareMod>, Option<CompareMod>, bool)> {
+    let mut r_used = vec![false; right.len()];
+    let mut l_paired: Vec<Option<(usize, bool)>> = vec![None; left.len()];
+
+    // Pass 1: exact normalized template match.
+    for (li, lm) in left.iter().enumerate() {
+        if let Some(ri) = right
+            .iter()
+            .enumerate()
+            .position(|(i, rm)| !r_used[i] && rm.template == lm.template)
+        {
+            r_used[ri] = true;
+            l_paired[li] = Some((ri, true));
+        }
+    }
+    // Pass 2: same stat family (e.g. Cold Res paired with Lightning Res).
+    for (li, lm) in left.iter().enumerate() {
+        if l_paired[li].is_some() || lm.family.is_empty() {
+            continue;
+        }
+        if let Some(ri) = right
+            .iter()
+            .enumerate()
+            .position(|(i, rm)| !r_used[i] && rm.family == lm.family)
+        {
+            r_used[ri] = true;
+            l_paired[li] = Some((ri, false));
+        }
+    }
+
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let mut r_slots: Vec<Option<CompareMod>> = right.into_iter().map(Some).collect();
+    for (li, lm) in left.into_iter().enumerate() {
+        if let Some((ri, exact)) = l_paired[li] {
+            out.push((Some(lm), r_slots[ri].take(), exact));
+        } else {
+            out.push((Some(lm), None, false));
+        }
+    }
+    for rm in r_slots.into_iter().flatten() {
+        out.push((None, Some(rm), false));
+    }
+    out
+}
+
+fn format_mod_delta(diff: f64) -> String {
+    if (diff - diff.round()).abs() < 0.05 {
+        format!("{:+.0}", diff)
+    } else {
+        format!("{:+.1}", diff)
+    }
+}
+
 fn render_compare_columns(
     ui: &mut egui::Ui,
     user: &ParsedItem,
@@ -2677,43 +2864,71 @@ fn render_compare_columns(
     let s = &listing.item_summary;
     let user_col = theme::rarity_color(user.rarity);
     let mkt_col = theme::rarity_color(s.rarity);
+    let user_title = user.display_name();
     let mkt_title = if !s.name.is_empty() && s.name != s.type_line {
         format!("{} — {}", s.name, s.type_line)
     } else {
         s.type_line.clone()
     };
 
+    ui.spacing_mut().item_spacing.x = 8.0;
     ui.columns(2, |cols| {
         // Left: User item.
-        egui::Frame::new()
+        let left_max = cols[0].available_width();
+        cols[0].set_max_width(left_max);
+        let left_card = egui::Frame::new()
             .fill(theme::BG_DARK)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(CornerRadius::same(5))
+            .stroke(Stroke::new(1.0_f32, theme::GOTHIC_LINE))
+            .corner_radius(CornerRadius::same(2))
             .inner_margin(Margin::same(8))
             .show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("YOUR ITEM")
-                        .size(9.5)
-                        .strong()
-                        .color(theme::TEXT_MUTED),
-                );
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                    ui.label(
+                        RichText::new("YOUR ITEM")
+                            .size(9.5)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    theme::meta_pill(ui, rarity_label(user.rarity), user_col);
+                });
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    icons::draw_item_icon(ui, user_tex, 32.0, user_col.gamma_multiply(0.5), &user.base_type);
+                    icons::draw_item_icon(
+                        ui,
+                        user_tex,
+                        34.0,
+                        user_col.gamma_multiply(0.5),
+                        &user.base_type,
+                    );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(truncate_str(&user.display_name(), 20)).strong().color(user_col));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&user_title)
+                                    .size(theme::FONT_SM)
+                                    .strong()
+                                    .color(user_col),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&user_title);
                         ui.label(
-                            RichText::new(format!(
-                                "iLvl {} · Q+{}% · {} sock",
-                                user.ilvl.unwrap_or(0),
-                                user.quality.unwrap_or(0),
-                                user.sockets
+                            RichText::new(format_compact_meta(
+                                user.ilvl,
+                                None,
+                                user.quality,
+                                user.sockets,
                             ))
                             .size(theme::FONT_XS)
                             .color(theme::TEXT_SECONDARY),
                         );
                     });
                 });
+                theme::gothic_divider(ui);
                 if let Some(ref wp) = user.weapon_props {
                     if let Some(dps) = wp.dps() {
                         ui.label(
@@ -2747,28 +2962,30 @@ fn render_compare_columns(
                         );
                     }
                 }
-                ui.add_space(4.0);
-                for m in &user.mods {
-                    let c = match m.kind {
-                        poe2_price_core::ModKind::Rune => Color32::from_rgb(138, 198, 224),
-                        poe2_price_core::ModKind::Implicit => theme::TEXT_SECONDARY,
-                        _ => theme::TEXT_PRIMARY,
-                    };
-                    ui.label(RichText::new(m.text.replace('\n', " / ")).size(theme::FONT_XS).color(c));
-                }
             });
+        theme::paint_gothic_card_ornaments(
+            cols[0].painter(),
+            left_card.response.rect,
+            theme::GOTHIC_LINE,
+        );
 
         // Right: Market listing.
-        egui::Frame::new()
+        let right_max = cols[1].available_width();
+        cols[1].set_max_width(right_max);
+        let right_card = egui::Frame::new()
             .fill(theme::BG_DARK)
             .stroke(Stroke::new(1.0_f32, theme::GOLD_DIM))
-            .corner_radius(CornerRadius::same(5))
+            .corner_radius(CornerRadius::same(2))
             .inner_margin(Margin::same(8))
             .show(&mut cols[1], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                     ui.label(
-                        RichText::new("MARKET LISTING")
+                        RichText::new("MARKET")
                             .size(9.5)
                             .strong()
                             .color(theme::GOLD),
@@ -2784,10 +3001,27 @@ fn render_compare_columns(
                     };
                     theme::meta_pill(ui, &format!("Match {}%", mp), mc);
                 });
+                ui.add_space(2.0);
+                let ilvl_delta = s.ilvl.unwrap_or(0) as i32 - user.ilvl.unwrap_or(0) as i32;
                 ui.horizontal(|ui| {
-                    icons::draw_item_icon(ui, listing_tex, 32.0, mkt_col.gamma_multiply(0.5), &s.type_line);
+                    icons::draw_item_icon(
+                        ui,
+                        listing_tex,
+                        34.0,
+                        mkt_col.gamma_multiply(0.5),
+                        &s.type_line,
+                    );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(truncate_str(&mkt_title, 20)).strong().color(mkt_col));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&mkt_title)
+                                    .size(theme::FONT_SM)
+                                    .strong()
+                                    .color(mkt_col),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&mkt_title);
                         ui.label(
                             RichText::new(format!(
                                 "{} {} ({})",
@@ -2798,6 +3032,16 @@ fn render_compare_columns(
                             .size(theme::FONT_XS)
                             .color(theme::GOLD),
                         );
+                        ui.label(
+                            RichText::new(format_compact_meta(
+                                s.ilvl,
+                                Some(ilvl_delta),
+                                s.quality,
+                                s.sockets,
+                            ))
+                            .size(theme::FONT_XS)
+                            .color(theme::TEXT_SECONDARY),
+                        );
                         if let Some(ref diff) = listing.diff_summary {
                             ui.label(
                                 RichText::new(format!("Diff: {}", diff))
@@ -2807,23 +3051,7 @@ fn render_compare_columns(
                         }
                     });
                 });
-                let ilvl_delta = s.ilvl.unwrap_or(0) as i32 - user.ilvl.unwrap_or(0) as i32;
-                let delta_str = if ilvl_delta == 0 {
-                    String::new()
-                } else {
-                    format!(" ({:+})", ilvl_delta)
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "iLvl {}{} · Q+{}% · {} sock",
-                        s.ilvl.unwrap_or(0),
-                        delta_str,
-                        s.quality.unwrap_or(0),
-                        s.sockets
-                    ))
-                    .size(theme::FONT_XS)
-                    .color(theme::TEXT_SECONDARY),
-                );
+                theme::gothic_divider(ui);
                 if listing.socketable_value_ex >= 0.5 {
                     ui.label(
                         RichText::new(format!(
@@ -2838,7 +3066,13 @@ fn render_compare_columns(
                 if let Some(dps) = s.dps {
                     let u_dps = user.weapon_props.as_ref().and_then(|w| w.dps()).unwrap_or(0.0);
                     let diff = dps - u_dps;
-                    let dc = if diff > 0.5 { theme::STATUS_GOOD } else if diff < -0.5 { theme::STATUS_BAD } else { theme::GOLD };
+                    let dc = if diff > 0.5 {
+                        theme::STATUS_GOOD
+                    } else if diff < -0.5 {
+                        theme::STATUS_BAD
+                    } else {
+                        theme::GOLD
+                    };
                     ui.label(
                         RichText::new(format!(
                             "DPS {:.0} ({:+.0}) (p {:.0} / e {:.0})",
@@ -2861,7 +3095,12 @@ fn render_compare_columns(
                     def_parts.push(format!("EV {:.0} ({:+.0})", v, d));
                 }
                 if let Some(v) = s.es {
-                    let d = v - user.armour_props.as_ref().and_then(|a| a.energy_shield).unwrap_or(0.0);
+                    let d = v
+                        - user
+                            .armour_props
+                            .as_ref()
+                            .and_then(|a| a.energy_shield)
+                            .unwrap_or(0.0);
                     def_parts.push(format!("ES {:.0} ({:+.0})", v, d));
                 }
                 if !def_parts.is_empty() {
@@ -2871,44 +3110,199 @@ fn render_compare_columns(
                             .color(theme::GOLD),
                     );
                 }
-                ui.add_space(4.0);
-                let user_mod_lower: Vec<String> = user
-                    .mods
-                    .iter()
-                    .map(|m| m.text.to_ascii_lowercase())
-                    .collect();
-                let render_mod_line = |ui: &mut egui::Ui, txt: &str, base_col: Color32| {
-                    let low = txt.to_ascii_lowercase();
-                    let shared = user_mod_lower.iter().any(|u| {
-                        u.split_whitespace()
-                            .filter(|w| w.len() >= 5 && w.chars().all(|c| c.is_ascii_alphabetic()))
-                            .any(|w| low.contains(w))
-                    });
-                    let col = if shared { theme::TEXT_PRIMARY } else { base_col };
-                    ui.label(RichText::new(txt).size(theme::FONT_XS).color(col));
-                };
-                for m in &s.implicit_mods {
-                    render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                }
-                for m in &s.rune_mods {
-                    render_mod_line(ui, m, Color32::from_rgb(138, 198, 224));
-                }
-                for m in &s.fractured_mods {
-                    render_mod_line(ui, m, theme::GOLD);
-                }
-                for m in &s.explicit_mods {
-                    render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                }
-                if s.implicit_mods.is_empty()
-                    && s.rune_mods.is_empty()
-                    && s.fractured_mods.is_empty()
-                    && s.explicit_mods.is_empty()
-                {
-                    for m in &s.mods {
-                        render_mod_line(ui, m, theme::TEXT_SECONDARY);
-                    }
-                }
             });
+        theme::paint_gothic_card_ornaments(
+            cols[1].painter(),
+            right_card.response.rect,
+            theme::GOTHIC_FILIGREE,
+        );
+    });
+
+    // Build separated top (implicit/enchant/rune) and body (explicit/fractured/crafted) lists.
+    let mut left_top = Vec::new();
+    let mut left_body = Vec::new();
+    for m in &user.mods {
+        let txt = m.text.replace('\n', " / ");
+        match m.kind {
+            poe2_price_core::ModKind::Implicit => {
+                left_top.push(mk_compare_mod(txt, theme::TEXT_SECONDARY));
+            }
+            poe2_price_core::ModKind::Enchant => {
+                left_top.push(mk_compare_mod(txt, theme::GOLD));
+            }
+            poe2_price_core::ModKind::Rune => {
+                left_top.push(mk_compare_mod(txt, Color32::from_rgb(138, 198, 224)));
+            }
+            _ => left_body.push(mk_compare_mod(txt, theme::TEXT_PRIMARY)),
+        }
+    }
+
+    let mut right_top = Vec::new();
+    let mut right_body = Vec::new();
+    let has_struct_top =
+        !s.implicit_mods.is_empty() || !s.enchant_mods.is_empty() || !s.rune_mods.is_empty();
+    let has_struct_body = !s.fractured_mods.is_empty() || !s.explicit_mods.is_empty();
+    for m in &s.implicit_mods {
+        right_top.push(mk_compare_mod(m.clone(), theme::TEXT_SECONDARY));
+    }
+    for m in &s.enchant_mods {
+        right_top.push(mk_compare_mod(m.clone(), theme::GOLD));
+    }
+    for m in &s.rune_mods {
+        right_top.push(mk_compare_mod(m.clone(), Color32::from_rgb(138, 198, 224)));
+    }
+    for m in &s.fractured_mods {
+        right_body.push(mk_compare_mod(m.clone(), theme::GOLD));
+    }
+    for m in &s.explicit_mods {
+        right_body.push(mk_compare_mod(m.clone(), theme::TEXT_SECONDARY));
+    }
+    if !has_struct_top && !has_struct_body {
+        for m in &s.mods {
+            right_body.push(mk_compare_mod(m.clone(), theme::TEXT_SECONDARY));
+        }
+    }
+
+    let top_rows = align_compare_mods(left_top, right_top);
+    let body_rows = align_compare_mods(left_body, right_body);
+    if top_rows.is_empty() && body_rows.is_empty() {
+        return;
+    }
+
+    ui.add_space(6.0);
+    theme::gothic_card(ui, theme::GOTHIC_LINE, |ui| {
+        let inner_w = ui.available_width();
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+        let col_w = ((inner_w - 10.0) * 0.5).max(80.0);
+
+        let render_rows =
+            |ui: &mut egui::Ui, id: &str, rows: &[(Option<CompareMod>, Option<CompareMod>, bool)]| {
+                egui::Grid::new(id)
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        for (lo, ro, exact) in rows {
+                            let l_col = match (lo, ro, *exact) {
+                                (Some(_), Some(_), true) => theme::TEXT_PRIMARY,
+                                (Some(l), Some(_), false) => l.color,
+                                (Some(l), None, _) => l.color.gamma_multiply(0.85),
+                                _ => theme::TEXT_MUTED,
+                            };
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_max_width(col_w);
+                                    if let Some(l) = lo {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&l.text)
+                                                    .size(theme::FONT_XS)
+                                                    .color(l_col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("—")
+                                                .size(theme::FONT_XS)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                },
+                            );
+
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_max_width(col_w);
+                                    if let Some(r) = ro {
+                                        let delta = if *exact {
+                                            lo.as_ref()
+                                                .and_then(|l| l.val.zip(r.val))
+                                                .map(|(lv, rv)| rv - lv)
+                                                .filter(|d| d.abs() >= 0.5)
+                                        } else {
+                                            None
+                                        };
+                                        let r_col = if *exact {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            r.color
+                                        };
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.wrap.max_width = col_w;
+                                        job.append(
+                                            &r.text,
+                                            0.0,
+                                            egui::TextFormat::simple(
+                                                egui::FontId::proportional(theme::FONT_XS),
+                                                r_col,
+                                            ),
+                                        );
+                                        if let Some(d) = delta {
+                                            let dc = if d > 0.0 {
+                                                theme::STATUS_GOOD
+                                            } else {
+                                                theme::STATUS_BAD
+                                            };
+                                            job.append(
+                                                &format!("  {}", format_mod_delta(d)),
+                                                0.0,
+                                                egui::TextFormat::simple(
+                                                    egui::FontId::proportional(theme::FONT_XS),
+                                                    dc,
+                                                ),
+                                            );
+                                        }
+                                        ui.label(job);
+                                    } else {
+                                        ui.label(
+                                            RichText::new("—")
+                                                .size(theme::FONT_XS)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                },
+                            );
+                            ui.end_row();
+                        }
+                    });
+            };
+
+        // Header row matching the two cards above.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.allocate_ui(egui::vec2(col_w, 12.0), |ui| {
+                ui.label(
+                    RichText::new("YOUR MODS")
+                        .size(9.0)
+                        .strong()
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            ui.allocate_ui(egui::vec2(col_w, 12.0), |ui| {
+                ui.label(
+                    RichText::new("MARKET MODS")
+                        .size(9.0)
+                        .strong()
+                        .color(theme::GOLD),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        if !top_rows.is_empty() {
+            render_rows(ui, "cmp_top_mods", &top_rows);
+        }
+        if !top_rows.is_empty() && !body_rows.is_empty() {
+            theme::gothic_divider(ui);
+        }
+        if !body_rows.is_empty() {
+            render_rows(ui, "cmp_body_mods", &body_rows);
+        }
     });
 }
 
@@ -2968,5 +3362,56 @@ fn csv_escape(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_compare_mods_pairs_exact_and_family_mods() {
+        let left = vec![
+            mk_compare_mod("Adds 10 to 17 Physical Damage to Attacks".into(), theme::TEXT_PRIMARY),
+            mk_compare_mod("+133 to maximum Life".into(), theme::TEXT_PRIMARY),
+            mk_compare_mod("Adds 2 to 3 Fire damage to Attacks".into(), theme::TEXT_PRIMARY),
+            mk_compare_mod("+40% to Cold Resistance".into(), theme::TEXT_PRIMARY),
+            mk_compare_mod("+32% to Fire Resistance".into(), theme::TEXT_PRIMARY),
+            mk_compare_mod("15% increased Cast Speed".into(), theme::TEXT_PRIMARY),
+        ];
+        let right = vec![
+            mk_compare_mod("Adds 7 to 17 Physical Damage to Attacks".into(), theme::TEXT_SECONDARY),
+            mk_compare_mod("+149 to Evasion Rating".into(), theme::TEXT_SECONDARY),
+            mk_compare_mod("+139 to maximum Life".into(), theme::TEXT_SECONDARY),
+            mk_compare_mod("16% increased Cast Speed".into(), theme::TEXT_SECONDARY),
+            mk_compare_mod("+38% to Fire Resistance".into(), theme::TEXT_SECONDARY),
+            mk_compare_mod("+31% to Lightning Resistance".into(), theme::TEXT_SECONDARY),
+        ];
+        let rows = align_compare_mods(left, right);
+        let find_left = |needle: &str| {
+            rows.iter()
+                .find(|(l, _, _)| l.as_ref().is_some_and(|m| m.text.contains(needle)))
+                .unwrap()
+        };
+
+        let (l_phys, r_phys, ex_phys) = find_left("Physical Damage");
+        assert!(*ex_phys);
+        assert!(r_phys.as_ref().unwrap().text.contains("7 to 17"));
+        assert!((r_phys.as_ref().unwrap().val.unwrap() - l_phys.as_ref().unwrap().val.unwrap() + 1.5).abs() < 1e-6);
+
+        assert!(find_left("maximum Life").2);
+        assert!(find_left("Cast Speed").2);
+        assert!(find_left("Fire Resistance").2);
+
+        let (_, r_cold, ex_cold) = find_left("Cold Resistance");
+        assert!(!ex_cold);
+        assert!(r_cold.as_ref().unwrap().text.contains("Lightning Resistance"));
+
+        assert!(find_left("Fire damage to Attacks").1.is_none());
+        let ev_row = rows
+            .iter()
+            .find(|(_, r, _)| r.as_ref().is_some_and(|m| m.text.contains("Evasion Rating")))
+            .unwrap();
+        assert!(ev_row.0.is_none());
     }
 }

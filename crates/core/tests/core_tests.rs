@@ -729,6 +729,7 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
             implicit_mods: Vec::new(),
             rune_mods: Vec::new(),
             fractured_mods: Vec::new(),
+            enchant_mods: Vec::new(),
             explicit_mods: Vec::new(),
         },
         stat_ids: Vec::new(),
@@ -780,6 +781,7 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
             implicit_mods: Vec::new(),
             rune_mods: Vec::new(),
             fractured_mods: Vec::new(),
+            enchant_mods: Vec::new(),
             explicit_mods: Vec::new(),
         },
         stat_ids: Vec::new(),
@@ -1062,6 +1064,7 @@ fn post_fetch_similarity_and_stale_market_discount() {
             implicit_mods: vec![],
             rune_mods: vec![],
             fractured_mods: vec![],
+            enchant_mods: vec![],
             explicit_mods: vec![
                 "+65 to maximum Life".into(),
                 "+15% increased Attack Speed".into(),
@@ -1107,4 +1110,275 @@ fn post_fetch_similarity_and_stale_market_discount() {
     );
     assert!(est_stale.quick_sell_ex < 17.0, "expected stale discount on quick_sell, got {}", est_stale.quick_sell_ex);
     assert!(est_stale.notes.iter().any(|n| n.contains("Stale market")));
+}
+
+#[test]
+fn trade_extended_hashes_and_mods_populate_listing_features() {
+    use poe2_price_core::{extract_listing_features, parse_listing_json, SlotGroup};
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja.divine_in_ex = Some(200.0);
+    let entry = serde_json::json!({
+        "id": "listing_abc",
+        "listing": {
+            "fee": 500,
+            "indexed": "2026-12-24T08:00:00Z",
+            "account": { "name": "pro_trader" },
+            "price": { "type": "~b/o", "amount": 2.0, "currency": "divine" }
+        },
+        "item": {
+            "name": "Grip of Doom",
+            "typeLine": "Cultist Gauntlets",
+            "ilvl": 80,
+            "rarity": "Rare",
+            "corrupted": false,
+            "sockets": [{}],
+            "properties": [{ "name": "Quality", "values": [["+20%", 1]] }],
+            "explicitMods": [
+                "+145 to maximum Life",
+                "+40% to Fire Resistance",
+                "+1 to Level of all Melee Skills"
+            ],
+            "extended": {
+                "ar": 220.0,
+                "ev": 200.0,
+                "hashes": {
+                    "explicit": [
+                        ["explicit.stat_3299347043", [0]],
+                        ["explicit.stat_3372524247", [1]],
+                        ["explicit.stat_9187492", [2]]
+                    ]
+                },
+                "mods": {
+                    "explicit": [
+                        { "tier": "P2" },
+                        { "tier": "S2" },
+                        { "tier": "S2" }
+                    ]
+                }
+            }
+        }
+    });
+    let l = parse_listing_json(&entry, &ninja).expect("parsed listing");
+    assert_eq!(l.price_ex, Some(400.0));
+    assert!(l.stat_values.iter().any(|(k, v)| k == "explicit.stat_3299347043" && (*v - 145.0).abs() < 0.1));
+    assert!(l.stat_values.iter().any(|(k, v)| k == "__open_p" && (*v - 2.0).abs() < 0.1));
+    assert!(l.stat_values.iter().any(|(k, v)| k == "__open_s" && (*v - 1.0).abs() < 0.1));
+    let (slot, feat) = extract_listing_features("Gloves", &l);
+    assert_eq!(slot, SlotGroup::Gloves);
+    assert!((feat[1] - 2.0).abs() < 0.1);
+    assert!((feat[2] - 1.0).abs() < 0.1);
+    assert!((feat[12] - 40.0).abs() < 0.1);
+    assert!((feat[14] - 145.0).abs() < 0.1);
+    assert!((feat[16] - 1.0).abs() < 0.1);
+}
+
+#[test]
+fn ml_fine_slot_depth2_cqr_and_hedonic_residual_comps() {
+    use poe2_price_core::{LocalMlModel, Observation, SlotGroup, FEATURE_DIM};
+    let now = Utc::now();
+    let mut obs = Vec::new();
+    for i in 0..30 {
+        let high = i % 2 == 1;
+        obs.push(Observation {
+            league: "Test".into(),
+            item_class: "Gloves".into(),
+            base_type: "Cultist Gauntlets".into(),
+            rarity: Rarity::Rare,
+            ilvl: Some(if high { 80 } else { 65 }),
+            stats: vec![
+                ("__life".into(), if high { 150.0 } else { 60.0 }),
+                ("__skills".into(), if high { 2.0 } else { 0.0 }),
+            ],
+            price_ex: if high { 120.0 } else { 5.0 },
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+        obs.push(Observation {
+            league: "Test".into(),
+            item_class: "Body Armours".into(),
+            base_type: "Vile Robe".into(),
+            rarity: Rarity::Rare,
+            ilvl: Some(82),
+            stats: vec![("__es".into(), 700.0)],
+            price_ex: 1500.0,
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+    }
+    let model = LocalMlModel::train(&obs, &[]);
+    let mut low_g = [0.0; FEATURE_DIM];
+    low_g[0] = 65.0;
+    low_g[14] = 60.0;
+    let mut high_g = [0.0; FEATURE_DIM];
+    high_g[0] = 80.0;
+    high_g[14] = 150.0;
+    high_g[16] = 2.0;
+
+    let (q25, q50, q75, n) = model.predict("Test", SlotGroup::Gloves, &low_g).expect("gloves pred");
+    assert_eq!(n, 30, "Gloves must not blend with BodyArmour");
+    assert!(q25 <= q50 && q50 <= q75);
+    assert!(q50 < 25.0, "low gloves skewed by 1500ex chests: {}", q50);
+
+    let (g_low, _) = model.predict_log("Test", SlotGroup::Gloves, &low_g).unwrap();
+    let (g_high, _) = model.predict_log("Test", SlotGroup::Gloves, &high_g).unwrap();
+    assert!(g_high > g_low + 1.5, "expected positive hedonic delta for +2 Skills & 150 Life");
+}
+
+#[test]
+fn estimator_multi_bait_upper_trim_and_neff_confidence() {
+    let now = Utc::now();
+    let samples = vec![
+        // 3 coordinated low price-fixers
+        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "f1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(1.5), indexed: Some(now), account: "f2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(2.0), indexed: Some(now), account: "f3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        // Real cluster ~12 ex
+        ListingSample { price_ex: Some(11.0), indexed: Some(now), account: "a1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "a2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "a3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now), account: "a4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now), account: "a5".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(14.0), indexed: Some(now), account: "a6".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        // Extreme dreamer listing (> 5x median)
+        ListingSample { price_ex: Some(250.0), indexed: Some(now), account: "dreamer".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+    ];
+    let est = estimate(&samples, now);
+    assert_eq!(est.n_used, 6, "expected 3 baits + 1 dreamer trimmed, got {} ({:?})", est.n_used, est.notes);
+    assert!(est.notes.iter().any(|n| n.contains("extreme high")));
+    assert!(est.high_ex <= 15.0);
+
+    // Unequal weights lower N_eff and therefore confidence %.
+    let skewed = vec![
+        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "u1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::days(5)), account: "u2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::days(5)), account: "u3".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::days(5)), account: "u4".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::days(5)), account: "u5".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::days(5)), account: "u6".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+    ];
+    let est_skew = estimate(&skewed, now);
+    assert!(est_skew.confidence_pct < est.confidence_pct);
+}
+
+#[test]
+fn velocity_ignores_page_evicted_tail_listings() {
+    use poe2_price_core::{ItemSummary, Listing, VelocityTracker};
+    let tmp_dir = std::env::temp_dir().join(format!("poe2_vel_evict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut tracker = VelocityTracker::load(&tmp_dir);
+    let now = Utc::now();
+    let mk = |id: &str, p: f64| Listing {
+        listing_id: id.into(),
+        price_amount: p,
+        currency: "exalted".into(),
+        price_ex: Some(p),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(p),
+        indexed: Some(now),
+        account: format!("acct_{}", id),
+        item_summary: ItemSummary {
+            name: String::new(),
+            type_line: "Ruby Ring".into(),
+            ilvl: Some(75),
+            mods: vec![],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: None, pdps: None, edps: None, ar: None, ev: None, es: None,
+            icon: None, quality: None, sockets: 0, socketed_items: vec![],
+            implicit_mods: vec![], rune_mods: vec![], fractured_mods: vec![], enchant_mods: vec![], explicit_mods: vec![],
+        },
+        stat_ids: vec![],
+        stat_values: vec![],
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+
+    let t0 = now - Duration::minutes(10);
+    let mut snap1: Vec<Listing> = (1..=9).map(|i| mk(&format!("id{}", i), 10.0 + i as f64)).collect();
+    snap1.push(mk("tail_10", 20.0));
+    assert!(tracker.ingest_snapshot("Test", "q_evict", "Rings", &snap1, t0).is_empty());
+
+    // Full 10-item page: `tail_10` (20ex) pushed off by cheaper `new_0` (9ex); `id3` (13ex) genuinely sold.
+    let mut snap2: Vec<Listing> = vec![mk("new_0", 9.0)];
+    for i in [1, 2, 4, 5, 6, 7, 8, 9] {
+        snap2.push(mk(&format!("id{}", i), 10.0 + i as f64));
+    }
+    snap2.push(mk("new_10", 20.0));
+    let sales = tracker.ingest_snapshot("Test", "q_evict", "Rings", &snap2, now);
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].listing_id, "id3");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase_c_unique_variants_catalysts_anoints_and_sanctified() {
+    use poe2_price_core::parse_listing_json;
+    let db = StatDb::from_json_str(
+        r##"{"result":[
+            {"id":"explicit","entries":[
+                {"id":"explicit.stat_life","text":"# to maximum Life","type":"explicit"},
+                {"id":"explicit.stat_448592698|44","text":"+# to Level of all Tornado Shot Skills","type":"explicit"}
+            ]},
+            {"id":"enchant","entries":[
+                {"id":"enchant.stat_wild","text":"Allocates Wild Storm","type":"enchant"}
+            ]}
+        ]}"##,
+    )
+    .expect("stat db");
+
+    // 1. Catalyzed ring de-scales Life roll (120 / 1.20 = 100 -> Standard min <= 90).
+    let ring = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nLife Band\nRuby Ring\n--------\nQuality (Life Modifiers): +20% (augmented)\n--------\nItem Level: 78\n--------\n+120 to maximum Life\n",
+    )
+    .unwrap();
+    assert_eq!(ring.quality, Some(20));
+    assert_eq!(ring.catalyst_type.as_deref(), Some("Life"));
+    let (_, r_rows) = build_query(&ring, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let life_r = r_rows.iter().find(|r| r.stat_id == "explicit.stat_life").unwrap();
+    assert!(life_r.min.unwrap() <= 90.0, "expected de-scaled life min <= 90, got {:?}", life_r.min);
+
+    // 2. Prism of Belief pipe-suffixed variant auto-enabled & pinned in Standard.
+    let prism = parse_item_text(
+        "Item Class: Jewels\nRarity: Unique\nPrism of Belief\nDiamond\n--------\nItem Level: 80\n--------\n+3 to Level of all Tornado Shot Skills\n",
+    )
+    .unwrap();
+    let (_, p_rows) = build_query(&prism, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let ts_row = p_rows.iter().find(|r| r.stat_id == "explicit.stat_448592698|44").expect("prism variant");
+    assert!(ts_row.enabled);
+    assert_eq!(ts_row.min, Some(3.0));
+    assert_eq!(ts_row.max, Some(3.0));
+
+    // 3. Sanctified 3-mod Rare blocks CraftingBase; Anoint exposed as toggleable (off by default).
+    let amu = parse_item_text(
+        "Item Class: Amulets\nRarity: Rare\nSolar Torque\nGold Amulet\n--------\nItem Level: 82\n--------\nAllocates Wild Storm (enchant)\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+100 to maximum Life\n{ Prefix Modifier \"Brimming\" (Tier: 2) }\n+90 to maximum Mana\n{ Suffix Modifier \"of the Fox\" (Tier: 2) }\n+25 to Dexterity\n--------\nSanctified\n",
+    )
+    .unwrap();
+    assert!(amu.sanctified);
+    assert_ne!(classify_item(&amu), ItemRoute::CraftingBase);
+    let (_, a_rows) = build_query(&amu, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let anoint = a_rows.iter().find(|r| r.stat_id == "enchant.stat_wild").expect("anoint row");
+    assert!(!anoint.enabled);
+
+    // 4. Trade2 listing separates enchantMods & parses catalyzed Quality.
+    let mut ninja = NinjaPrices::empty("Test");
+    ninja.divine_in_ex = Some(200.0);
+    let entry = serde_json::json!({
+        "id": "cat_amu",
+        "listing": { "fee": 100, "account": { "name": "s" }, "price": { "amount": 1.0, "currency": "divine" } },
+        "item": {
+            "name": "Star Torque", "typeLine": "Gold Amulet", "ilvl": 80, "rarity": "Rare",
+            "properties": [{ "name": "Quality (Defence Modifiers)", "values": [["+20%", 1]] }],
+            "enchantMods": ["Allocates Wild Storm"],
+            "explicitMods": ["+90 to maximum Life"]
+        }
+    });
+    let l = parse_listing_json(&entry, &ninja).expect("listing");
+    assert_eq!(l.item_summary.quality, Some(20));
+    assert_eq!(l.item_summary.enchant_mods, vec!["Allocates Wild Storm".to_string()]);
+    assert!(!l.item_summary.explicit_mods.iter().any(|m| m.contains("Wild Storm")));
 }

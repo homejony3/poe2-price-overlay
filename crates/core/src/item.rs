@@ -233,10 +233,14 @@ pub struct ParsedItem {
     pub base_type: String,
     pub ilvl: Option<u32>,
     pub quality: Option<u32>,
+    #[serde(default)]
+    pub catalyst_type: Option<String>,
     pub sockets: u32,
     pub corrupted: bool,
     pub unidentified: bool,
     pub mirrored: bool,
+    #[serde(default)]
+    pub sanctified: bool,
     #[serde(default)]
     pub is_fractured: bool,
     #[serde(default)]
@@ -258,7 +262,14 @@ impl ParsedItem {
     pub fn display_name(&self) -> String {
         match &self.name {
             Some(n) if !n.is_empty() && n != &self.base_type => {
-                format!("{} — {}", n, self.base_type)
+                if !self.base_type.is_empty()
+                    && n.to_ascii_lowercase()
+                        .contains(&self.base_type.to_ascii_lowercase())
+                {
+                    n.clone()
+                } else {
+                    format!("{} — {}", n, self.base_type)
+                }
             }
             _ => self.base_type.clone(),
         }

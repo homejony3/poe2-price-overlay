@@ -106,19 +106,27 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         return PriceEstimate::empty(n_raw, "No priced listings found.");
     }
 
-    // 2. Dedupe by account (case-insensitive); keep cheapest listing per seller.
+    // 2. Quality-aware seller dedupe (prefer higher buyout*similarity, break ties by lower price).
     let mut per_account: HashMap<String, &ListingSample> = HashMap::new();
     let mut anon_kept = Vec::new();
     for s in valid {
         let acct = s.account.trim().to_ascii_lowercase();
         let price = s.price_ex.unwrap();
+        let quality = s.buyout_kind.weight() * s.similarity_weight.clamp(0.15, 1.0);
         if acct.is_empty() {
             anon_kept.push(s);
             continue;
         }
         match per_account.get(&acct) {
-            Some(existing) if existing.price_ex.unwrap() <= price => {}
-            _ => {
+            Some(existing) => {
+                let ex_q = existing.buyout_kind.weight() * existing.similarity_weight.clamp(0.15, 1.0);
+                if quality > ex_q + 1e-6
+                    || ((quality - ex_q).abs() <= 1e-6 && price < existing.price_ex.unwrap())
+                {
+                    per_account.insert(acct, s);
+                }
+            }
+            None => {
                 per_account.insert(acct, s);
             }
         }
@@ -138,30 +146,53 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // 3. Anti-price-fixing outlier rejection (> 35% below median of #3..#10).
+    // 3. Generalized low price-fixer trim + extreme upper-tail dreamer trim.
     let filtered: Vec<&ListingSample> = if deduped.len() >= 4 {
-        let cluster_end = deduped.len().min(10);
-        let cluster_prices: Vec<f64> = deduped[2..cluster_end]
+        let n = deduped.len();
+        let lo_idx = (n / 5).min(2);
+        let hi_idx = n.min(10);
+        let cluster_prices: Vec<f64> = deduped[lo_idx..hi_idx]
             .iter()
             .map(|s| s.price_ex.unwrap())
             .collect();
         let m = simple_median(&cluster_prices);
-        let floor = 0.65 * m;
-        let kept: Vec<&ListingSample> = deduped
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(i, s)| *i >= 2 || s.price_ex.unwrap() >= floor)
-            .map(|(_, s)| s)
-            .collect();
-        let removed = deduped.len().saturating_sub(kept.len());
-        if removed > 0 {
-            notes.push(format!("removed {} suspicious low listings", removed));
+        let low_floor = 0.60 * m;
+        let max_low_drop = (n / 3).min(3);
+        let mut dropped_low = 0usize;
+        let mut after_low: Vec<&ListingSample> = Vec::with_capacity(n);
+        for s in &deduped {
+            if dropped_low < max_low_drop && s.price_ex.unwrap() < low_floor {
+                dropped_low += 1;
+            } else {
+                after_low.push(*s);
+            }
         }
-        if kept.is_empty() {
+        if dropped_low > 0 {
+            notes.push(format!("removed {} suspicious low listings", dropped_low));
+        }
+        // Extreme upper-tail dreamer trim (> 5x cluster median).
+        let mut dropped_high = 0usize;
+        if after_low.len() >= 6 {
+            let max_high_drop = (after_low.len() / 4).min(2);
+            let high_cap = 5.0 * m;
+            while dropped_high < max_high_drop {
+                if let Some(last) = after_low.last() {
+                    if last.price_ex.unwrap() > high_cap {
+                        after_low.pop();
+                        dropped_high += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if dropped_high > 0 {
+                notes.push(format!("trimmed {} extreme high listing(s)", dropped_high));
+            }
+        }
+        if after_low.is_empty() {
             deduped
         } else {
-            kept
+            after_low
         }
     } else if deduped.len() == 3 {
         let top_prices: Vec<f64> = deduped.iter().map(|s| s.price_ex.unwrap()).collect();
@@ -231,7 +262,7 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     let list_price_ex = weighted_quantile(&pairs, 0.50);
     let high_ex = weighted_quantile(&pairs, 0.75);
     let quick_cluster = if pairs.len() >= 4 {
-        &pairs[2..pairs.len().min(8)]
+        &pairs[1..pairs.len().min(8)]
     } else {
         &pairs[..]
     };
@@ -265,23 +296,31 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         }
     }
 
-    // 6. Confidence level & percentage (sample size + IQR spread + freshness).
+    // 6. Confidence level & percentage via effective sample size (N_eff), log-width, and freshness.
+    let sum_w: f64 = pairs.iter().map(|(_, w)| *w).sum();
+    let sum_w2: f64 = pairs.iter().map(|(_, w)| w * w).sum::<f64>().max(1e-9);
+    let n_eff = if sum_w > 0.0 {
+        (sum_w * sum_w) / sum_w2
+    } else {
+        0.0
+    };
+    let log_width = (high_ex / fair_low_ex.max(1e-6)).max(1.0).ln();
     let spread = if list_price_ex > 0.0 {
         (high_ex - fair_low_ex) / list_price_ex
     } else {
         f64::INFINITY
     };
-    let sample_score = ((n_used as f64) / 12.0).clamp(0.0, 1.0);
-    let spread_score = (1.0 - (spread / 1.5)).clamp(0.0, 1.0);
+    let sample_score = (n_eff / 10.0).clamp(0.0, 1.0);
+    let spread_score = (1.0 - (log_width / 1.4)).clamp(0.0, 1.0);
     let stale_ratio = (stale_count as f64) / (n_used as f64);
     let freshness_score = (1.0 - stale_ratio * 0.4).clamp(0.5, 1.0);
     let conf_pct = ((0.45 * sample_score + 0.35 * spread_score + 0.20 * freshness_score) * 100.0)
         .round()
         .clamp(0.0, 100.0) as u8;
 
-    let confidence = if n_used >= 10 && spread < 0.6 {
+    let confidence = if n_eff >= 7.0 && log_width < 0.65 {
         Confidence::High
-    } else if n_used >= 5 {
+    } else if n_eff >= 3.5 || n_used >= 5 {
         Confidence::Medium
     } else if n_used >= 1 {
         Confidence::Low
@@ -289,7 +328,7 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         Confidence::None
     };
 
-    if n_used >= 10 && spread >= 0.6 {
+    if n_used >= 8 && spread >= 0.6 {
         notes.push(format!("wide price spread (IQR/median = {:.2})", spread));
     }
     if stale_count > 0 {
@@ -322,7 +361,7 @@ fn simple_median(sorted: &[f64]) -> f64 {
     }
 }
 
-/// Computes weighted quantile q in [0, 1] over price-sorted `(value, weight)` pairs.
+/// Computes linearly interpolated weighted quantile q in [0, 1] over price-sorted `(value, weight)` pairs.
 pub fn weighted_quantile(sorted_pairs: &[(f64, f64)], q: f64) -> f64 {
     if sorted_pairs.is_empty() {
         return 0.0;
@@ -330,17 +369,28 @@ pub fn weighted_quantile(sorted_pairs: &[(f64, f64)], q: f64) -> f64 {
     if sorted_pairs.len() == 1 {
         return sorted_pairs[0].0;
     }
-    let total_w: f64 = sorted_pairs.iter().map(|(_, w)| *w).sum();
+    let total_w: f64 = sorted_pairs.iter().map(|(_, w)| (*w).max(0.0)).sum();
     if total_w <= 0.0 {
         return sorted_pairs[0].0;
     }
-    let target = q.clamp(0.0, 1.0) * total_w;
+    let target = q.clamp(0.0, 1.0);
     let mut cum = 0.0;
-    for &(val, w) in sorted_pairs {
-        cum += w;
-        if cum >= target {
+    let mut prev_pos = 0.0;
+    let mut prev_val = sorted_pairs[0].0;
+    for (i, &(val, w)) in sorted_pairs.iter().enumerate() {
+        let w_pos = w.max(0.0);
+        let mid_pos = (cum + 0.5 * w_pos) / total_w;
+        if i == 0 && target <= mid_pos {
             return val;
         }
+        if target <= mid_pos {
+            let span = (mid_pos - prev_pos).max(1e-12);
+            let t = ((target - prev_pos) / span).clamp(0.0, 1.0);
+            return prev_val + t * (val - prev_val);
+        }
+        prev_pos = mid_pos;
+        prev_val = val;
+        cum += w_pos;
     }
     sorted_pairs.last().unwrap().0
 }

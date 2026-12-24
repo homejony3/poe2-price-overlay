@@ -31,6 +31,8 @@ pub enum NinjaError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Parse error: {0}")]
+    Parse(String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -204,12 +206,47 @@ impl NinjaPrices {
             }
         }
 
-        let div_ex = divine_in_ex.unwrap_or(1.0);
-        if divine_in_ex.is_some() {
-            out.divine_in_ex = divine_in_ex;
-            out.by_id.insert("divine".to_string(), div_ex);
-            out.by_name.insert("divine orb".to_string(), div_ex);
+        // Fallback: derive divine/exalted rate from overview lines when `/core/rates/exalted` is absent.
+        if divine_in_ex.is_none() {
+            for json in &raw_categories {
+                let core_primary = json
+                    .pointer("/core/primary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if let Some(lines) = json.get("lines").and_then(|v| v.as_array()) {
+                    for line in lines {
+                        let id = line
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let pv = line.get("primaryValue").and_then(|v| v.as_f64());
+                        if let Some(v) = pv.filter(|x| x.is_finite() && *x > 0.0) {
+                            if id == "exalted" && core_primary == "divine" {
+                                divine_in_ex = Some(1.0 / v);
+                                break;
+                            } else if id == "divine" && core_primary == "exalted" {
+                                divine_in_ex = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if divine_in_ex.is_some() {
+                    break;
+                }
+            }
         }
+
+        let Some(div_ex) = divine_in_ex else {
+            return Err(NinjaError::Parse(
+                "missing divine/exalted exchange rate".to_string(),
+            ));
+        };
+        out.divine_in_ex = Some(div_ex);
+        out.by_id.insert("divine".to_string(), div_ex);
+        out.by_name.insert("divine orb".to_string(), div_ex);
 
         for json in raw_categories {
             let mut id_to_name: HashMap<String, String> = HashMap::new();

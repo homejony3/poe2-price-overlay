@@ -153,11 +153,16 @@ impl VelocityTracker {
             .filter(|id| !id.is_empty())
             .collect();
 
-        // Only detect disappearances for listings within the fetched price range (avoids false positives on tail cutoffs).
+        // Avoid page-eviction false positives: on a full page (>=10 listings), ignore tail listings near max_seen_price.
         let max_seen_price = listings
             .iter()
             .filter_map(|l| l.adjusted_price_ex.or(l.price_ex))
             .fold(0.0_f64, f64::max);
+        let tail_cutoff = if seen_ids.len() >= 10 {
+            max_seen_price * 0.90
+        } else {
+            max_seen_price * 1.05
+        };
 
         let vanished_ids: Vec<String> = self
             .active
@@ -165,7 +170,7 @@ impl VelocityTracker {
             .filter(|(_, rec)| {
                 rec.query_key == query_key
                     && !seen_ids.contains(rec.listing_id.as_str())
-                    && (max_seen_price <= 0.0 || rec.price_ex <= max_seen_price * 1.05)
+                    && (max_seen_price <= 0.0 || rec.price_ex <= tail_cutoff)
                     && now.signed_duration_since(rec.last_seen_at) >= Duration::minutes(1)
             })
             .map(|(id, _)| id.clone())
@@ -315,9 +320,9 @@ impl VelocityTracker {
                 continue;
             }
             let age_h = now.signed_duration_since(s.detected_at).num_hours();
-            if (0..12).contains(&age_h) {
+            if (0..24).contains(&age_h) {
                 recent.push(s.price_ex);
-            } else if (36..=48).contains(&age_h) {
+            } else if (24..=72).contains(&age_h) {
                 prior.push(s.price_ex);
             }
         }

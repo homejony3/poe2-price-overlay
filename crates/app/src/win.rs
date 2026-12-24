@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const OVERLAY_WIDTH: i32 = 720;
 pub const OVERLAY_HEIGHT: i32 = 620;
-pub const COMPARE_PANEL_WIDTH: i32 = 440;
+pub const COMPARE_PANEL_WIDTH: i32 = 480;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);

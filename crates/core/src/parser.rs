@@ -25,7 +25,8 @@ static RE_SUFFIX_TAG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\s*\((implicit|rune|augmented|enchant|desecrated|fractured|crafted|mutated|scourge)\)\s*$")
         .unwrap()
 });
-static RE_QUALITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"Quality:\s*\+?(\d+)%").unwrap());
+static RE_QUALITY: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"Quality(?:\s*\(([^)]+)\))?:\s*\+?(\d+)%").unwrap());
 static RE_ILVL: Lazy<Regex> = Lazy::new(|| Regex::new(r"Item Level:\s*(\d+)").unwrap());
 static RE_STACK: Lazy<Regex> = Lazy::new(|| Regex::new(r"Stack Size:\s*([\d,\.]+)\s*/\s*([\d,\.]+)").unwrap());
 static RE_LEVEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^Level:\s*(\d+)").unwrap());
@@ -102,10 +103,12 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
 
     let mut ilvl = None;
     let mut quality = None;
+    let mut catalyst_type = None;
     let mut sockets = 0u32;
     let mut corrupted = false;
     let mut unidentified = false;
     let mut mirrored = false;
+    let mut sanctified = false;
     let mut is_fractured = false;
     let mut stack_size = None;
     let mut gem_level = None;
@@ -222,6 +225,12 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     section_had_props = true;
                     continue;
                 }
+                "Sanctified" => {
+                    flush_pending(&active_header, &mut pending_lines, &mut mods);
+                    sanctified = true;
+                    section_had_props = true;
+                    continue;
+                }
                 "Fractured Item" => {
                     flush_pending(&active_header, &mut pending_lines, &mut mods);
                     is_fractured = true;
@@ -237,6 +246,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     line,
                     &mut ilvl,
                     &mut quality,
+                    &mut catalyst_type,
                     &mut sockets,
                     &mut stack_size,
                     &mut gem_level,
@@ -307,10 +317,12 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         base_type,
         ilvl,
         quality,
+        catalyst_type,
         sockets,
         corrupted,
         unidentified,
         mirrored,
+        sanctified,
         is_fractured,
         open_prefixes,
         open_suffixes,
@@ -620,6 +632,7 @@ fn try_parse_property(
     line: &str,
     ilvl: &mut Option<u32>,
     quality: &mut Option<u32>,
+    catalyst_type: &mut Option<String>,
     sockets: &mut u32,
     stack_size: &mut Option<(u32, u32)>,
     gem_level: &mut Option<u32>,
@@ -636,7 +649,13 @@ fn try_parse_property(
         return true;
     }
     if let Some(cap) = RE_QUALITY.captures(line) {
-        *quality = cap.get(1).and_then(|m| m.as_str().parse().ok());
+        if let Some(tag) = cap.get(1) {
+            let cleaned = tag.as_str().trim().trim_end_matches(" Modifiers").trim();
+            if !cleaned.is_empty() {
+                *catalyst_type = Some(cleaned.to_string());
+            }
+        }
+        *quality = cap.get(2).and_then(|m| m.as_str().parse().ok());
         return true;
     }
     if let Some(rest) = line.strip_prefix("Sockets:") {
