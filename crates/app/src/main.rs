@@ -145,7 +145,10 @@ fn main() {
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(viewport);
+    // Disable 0.0.2 tile cache: set_textures/z-order changes don't invalidate cached tiles, causing text/icon smearing over long sessions.
+    let settings = SoftwareBackendAppConfiguration::new()
+        .viewport_builder(viewport)
+        .caching(false);
 
     let mut init_once = Some((
         config,

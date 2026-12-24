@@ -1,11 +1,11 @@
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-const MAX_TEXTURES: usize = 48;
+const MAX_TEXTURES: usize = 256;
 const MAX_ICON_DIM: u32 = 96;
 
 enum IconEvent {
@@ -21,11 +21,12 @@ enum IconEvent {
 }
 
 /// Async, disk-cached, LRU-capped icon loader for official PoE2 / poe.ninja / poe2db item art.
-/// Caps in-memory textures to 48 entries at <= 96x96 px (< 1 MB RAM total).
+/// Caps in-memory textures to 256 entries at <= 96x96 px and never evicts icons used in the last 2 frames.
 pub struct IconCache {
     cache_dir: PathBuf,
     textures: HashMap<String, egui::TextureHandle>,
-    lru_order: VecDeque<String>,
+    last_used: HashMap<String, u64>,
+    frame_id: u64,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
     tx: Sender<IconEvent>,
@@ -38,11 +39,52 @@ impl IconCache {
         Self {
             cache_dir,
             textures: HashMap::new(),
-            lru_order: VecDeque::new(),
+            last_used: HashMap::new(),
+            frame_id: 1,
             in_flight: HashSet::new(),
             failed: HashSet::new(),
             tx,
             rx,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+    }
+
+    fn insert_loaded_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba,
+        );
+        let tex = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+        self.textures.insert(key.clone(), tex);
+        self.last_used.insert(key, self.frame_id);
+
+        let cutoff = self.frame_id.saturating_sub(2);
+        while self.textures.len() > MAX_TEXTURES {
+            let candidate = self
+                .textures
+                .keys()
+                .filter_map(|k| {
+                    let used = self.last_used.get(k).copied().unwrap_or(0);
+                    (used < cutoff).then_some((used, k))
+                })
+                .min_by_key(|(used, _)| *used)
+                .map(|(_, k)| k.clone());
+            if let Some(evict) = candidate {
+                self.textures.remove(&evict);
+                self.last_used.remove(&evict);
+            } else {
+                break;
+            }
         }
     }
 
@@ -56,21 +98,7 @@ impl IconCache {
                     height,
                 } => {
                     self.in_flight.remove(&key);
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &rgba,
-                    );
-                    let tex = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
-                    self.textures.insert(key.clone(), tex);
-                    self.lru_order.retain(|k| k != &key);
-                    self.lru_order.push_back(key);
-                    while self.textures.len() > MAX_TEXTURES {
-                        if let Some(oldest) = self.lru_order.pop_front() {
-                            self.textures.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
+                    self.insert_loaded_texture(ctx, key, &rgba, width, height);
                 }
                 IconEvent::Failed { key } => {
                     self.in_flight.remove(&key);
@@ -94,6 +122,7 @@ impl IconCache {
             return None;
         }
         if let Some(tex) = self.textures.get(&key) {
+            self.last_used.insert(key, self.frame_id);
             return Some(tex.id());
         }
         if self.in_flight.contains(&key) || self.failed.contains(&key) {
@@ -302,5 +331,53 @@ pub fn draw_inline_icon(ui: &mut egui::Ui, tex: Option<egui::TextureId>, size: f
                 .fit_to_exact_size(Vec2::splat(size))
                 .maintain_aspect_ratio(true),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IconCache, MAX_TEXTURES};
+    use std::path::PathBuf;
+
+    #[test]
+    fn lru_refreshes_on_hit_and_never_evicts_active_frame_icons() {
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(PathBuf::from("."));
+        let px = [255u8, 255, 255, 255];
+
+        // Frame 1: load two hot icons and many cold ones.
+        cache.insert_loaded_texture(&ctx, "exalted_orb".to_string(), &px, 1, 1);
+        cache.insert_loaded_texture(&ctx, "divine_orb".to_string(), &px, 1, 1);
+        for i in 0..20 {
+            cache.insert_loaded_texture(&ctx, format!("cold_{}", i), &px, 1, 1);
+        }
+
+        // Advance several frames, touch the hot icons, and push past MAX_TEXTURES.
+        for _ in 0..5 {
+            cache.begin_frame();
+        }
+        cache.last_used.insert("exalted_orb".to_string(), cache.frame_id);
+        cache.last_used.insert("divine_orb".to_string(), cache.frame_id);
+        for i in 0..(MAX_TEXTURES + 10) {
+            cache.insert_loaded_texture(&ctx, format!("item_{}", i), &px, 1, 1);
+        }
+
+        assert!(cache.textures.contains_key("exalted_orb"));
+        assert!(cache.textures.contains_key("divine_orb"));
+        assert!(!cache.textures.contains_key("cold_0"));
+        assert!(cache.textures.len() > MAX_TEXTURES, "same-frame icons must not evict each other");
+
+        // Advance 3 frames with no touches, then load one new icon to evict stale ones down to cap.
+        for _ in 0..3 {
+            cache.begin_frame();
+        }
+        cache.last_used.insert("exalted_orb".to_string(), cache.frame_id);
+        cache.last_used.insert("divine_orb".to_string(), cache.frame_id);
+        cache.insert_loaded_texture(&ctx, "fresh_final".to_string(), &px, 1, 1);
+
+        assert_eq!(cache.textures.len(), MAX_TEXTURES);
+        assert!(cache.textures.contains_key("exalted_orb"));
+        assert!(cache.textures.contains_key("divine_orb"));
+        assert!(cache.textures.contains_key("fresh_final"));
     }
 }

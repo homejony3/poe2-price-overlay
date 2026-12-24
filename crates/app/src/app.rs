@@ -3502,6 +3502,7 @@ impl egui_software_backend::App for OverlayApp {
         _backend: &mut egui_software_backend::SoftwareBackend,
     ) {
         let _ = win::ensure_hwnd(&self.hwnd);
+        self.icon_cache.begin_frame();
         self.icon_cache.poll(ctx);
         self.drain_events(ctx);
 
