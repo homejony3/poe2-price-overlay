@@ -35,16 +35,18 @@ pub use parser::{parse_item_text, parse_item_text_with_bases, strip_markup, Pars
 pub use pricing::{
     build_harvest_slice_query, compute_recommendation, compute_recommendation_market,
     extract_item_features, filter_listing_pool, filters_loosened_vs_live, listing_matches_filter,
-    rarity_label, score_listing_similarity, PriceEngine, PriceResult, PriceSource, PriceThresholds,
+    rarity_label, score_listing_similarity, FloorBracket, FloorSubsetCandidate, FloorSubsetResult,
+    PriceEngine, PriceResult, PriceSource, PriceThresholds,
 };
 pub use query::{
-    build_query, build_query_with_meta, is_junk_stat, is_magic_or_normal_crafting_base,
-    max_useful_ilvl, FilterRow, HybridStatPart, SearchConfig, SearchMode,
+    build_query, build_query_with_meta, find_unmatched_mods, has_dual_preset, is_junk_stat,
+    is_magic_or_normal_crafting_base, max_useful_ilvl, FilterRow, HybridStatPart, SearchConfig,
+    SearchMode,
 };
 pub use ratelimit::{RateLimitStatus, RateLimiter, RateLimiterSnapshot, RateRule};
 pub use stats::{app_data_dir, PseudoIds, StatDb, StatMatch, DEFAULT_USER_AGENT};
 pub use trade::{
-    parse_listing_json, BuyoutKind, ItemSummary, Listing, SearchResult, TradeClient, TradeError,
-    CACHE_TTL_LONG,
+    count_distinct_priced_sellers, parse_listing_json, BuyoutKind, ItemSummary, Listing,
+    SearchResult, SellerStatus, TradeClient, TradeError, CACHE_TTL_LONG,
 };
 pub use velocity::{apply_velocity_adjustment, ActiveListingRecord, ClearanceKind, ClearedSale, VelocitySignal, VelocityTracker};

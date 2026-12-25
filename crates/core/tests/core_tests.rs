@@ -1,9 +1,10 @@
 use chrono::{Duration, Utc};
 use poe2_price_core::{
-    build_query, classify_item, estimate, format_price, is_magic_or_normal_crafting_base,
-    parse_item_text, parse_item_text_with_bases, triage_item, BuyoutKind, Confidence, ItemRoute,
-    ListingSample, ModKind, NinjaPrices, Rarity, RateLimiter, SearchConfig, SearchMode, StatDb,
-    TriageBadge,
+    build_query, classify_item, count_distinct_priced_sellers, estimate, filter_listing_pool,
+    format_price, has_dual_preset, is_magic_or_normal_crafting_base, parse_item_text,
+    parse_item_text_with_bases, triage_item, BuyoutKind, Confidence, FilterRow, ItemRoute,
+    ItemSummary, Listing, ListingSample, ModKind, NinjaPrices, PriceEngine, Rarity, RateLimiter,
+    SearchConfig, SearchMode, SellerStatus, StatDb, TriageBadge,
 };
 
 fn load_fixture(name: &str) -> String {
@@ -498,7 +499,7 @@ fn magic_plate_belt_crafting_base_ee2_query() {
     assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 80);
     assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "false");
     assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"], "false");
-    assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"], "true");
+    assert!(q["query"]["filters"]["trade_filters"]["filters"].get("collapse").is_none());
 
     let charm = rows
         .iter()
@@ -566,7 +567,15 @@ fn waystone_tier_and_standard_armour_weapon_filters() {
     let es_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n+90 to maximum Life\n";
     let chest = parse_item_text(es_raw).expect("chest parse");
     let (es_q, es_rows) = build_query(&chest, &db, SearchMode::Standard, &cfg, None);
-    assert_eq!(es_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 425.0);
+    // 0% quality 500 ES normalizes to Q20 = 600 ES -> 85% human breakpoint = 510.
+    assert_eq!(es_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 510.0);
+    let es_eq = es_rows
+        .iter()
+        .find(|r| r.stat_id == "__es")
+        .expect("__es equip row present");
+    assert_eq!(es_eq.kind, "equip");
+    assert_eq!(es_eq.value, 600.0);
+    assert_eq!(es_eq.max, None);
     // Local ES mod is unticked in Standard since equipment_filters.es covers it.
     let local_es = es_rows
         .iter()
@@ -579,8 +588,8 @@ fn waystone_tier_and_standard_armour_weapon_filters() {
 fn rate_limiter_desync_pad_and_fail_fast() {
     let rules = poe2_price_core::ratelimit::parse_rules("5:10:60,15:60:300");
     assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0].window, std::time::Duration::from_secs(11));
-    assert_eq!(rules[1].window, std::time::Duration::from_secs(61));
+    assert_eq!(rules[0].window, std::time::Duration::from_secs(12));
+    assert_eq!(rules[1].window, std::time::Duration::from_secs(62));
 
     let rl = RateLimiter::search_default();
     rl.mark_rate_limited(15);
@@ -666,6 +675,8 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
             affix_tag: None,
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         })
         .collect::<Vec<_>>();
     poe2_price_core::query::enforce_complexity_budget(&mut many, "Boots");
@@ -712,6 +723,7 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
         adjusted_price_ex: Some(40.0),
         indexed: Some(Utc::now()),
         account: "seller1".into(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: String::new(),
             type_line: "Dualstring Bow".into(),
@@ -766,6 +778,7 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
         adjusted_price_ex: Some(p),
         indexed: Some(now),
         account: acct.into(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: String::new(),
             type_line: "Ruby Ring".into(),
@@ -1088,6 +1101,7 @@ fn post_fetch_similarity_and_stale_market_discount() {
         adjusted_price_ex: Some(100.0),
         indexed: Some(Utc::now()),
         account: "seller1".into(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: "God Ring".into(),
             type_line: "Iron Ring".into(),
@@ -1332,6 +1346,7 @@ fn velocity_ignores_page_evicted_tail_listings() {
         adjusted_price_ex: Some(p),
         indexed: Some(now),
         account: format!("acct_{}", id),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: String::new(),
             type_line: "Ruby Ring".into(),
@@ -1616,6 +1631,7 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
         adjusted_price_ex: Some(10.0),
         indexed: Some(now),
         account: id.into(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: id.into(),
             type_line: "Ruby Ring".into(),
@@ -1658,6 +1674,8 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             affix_tag: None,
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         },
         FilterRow {
             enabled: true,
@@ -1671,6 +1689,8 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             affix_tag: None,
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         },
     ];
     let buyout_only = filter_listing_pool(&pool, &filters, true);
@@ -1797,6 +1817,8 @@ fn filters_loosened_vs_live_detects_uncheck_and_min_drop() {
         affix_tag: None,
         extra_stats: vec![],
         mod_name: None,
+            inverted: false,
+            roll_bounds: None,
     }];
     let mut tighter = live.clone();
     tighter[0].min = Some(125.0);
@@ -1899,15 +1921,11 @@ fn rate_limiter_matches_rules_pads_conservatively_and_resyncs_downward() {
         wait_before
     );
 
-    // Server later reports the 10s window drained to 1/5 -> re-sync downward clears phantom throttle.
+    // Server later reports fewer hits (1/5) — we MUST NOT pop local hit reservations
+    // because delayed/out-of-order responses can under-report active hits and cause 429 cascades.
     lim.update_from_rule_headers(&[("5:10:60,15:60:300", Some("1:10:0,2:60:0"))]);
-    match lim.status() {
-        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
-            assert_eq!(max_tokens, 4);
-            assert_eq!(spare_tokens, 3);
-        }
-        other => panic!("expected Ready after downward resync, got {:?}", other),
-    }
+    assert_eq!(lim.spare_tokens(), 0);
+    assert!(lim.estimate_wait(1).unwrap() >= std::time::Duration::from_secs(9));
 
     // Small rule with max_hits <= 3 uses full capacity (no -1 subtraction).
     lim.update_from_rule_headers(&[("2:10:60", Some("1:10:0"))]);
@@ -1996,6 +2014,7 @@ fn trade_client_two_layer_cache_reuses_search_and_listing_ids() {
         id: "abc123".to_string(),
         total: 2,
         ids: vec!["id_1".to_string(), "id_2".to_string()],
+        inexact: false,
     };
     client.cache_search_result("TestLeague", &query, sr.clone());
     let hit = client
@@ -2013,6 +2032,7 @@ fn trade_client_two_layer_cache_reuses_search_and_listing_ids() {
         adjusted_price_ex: Some(ex),
         indexed: Some(Utc::now()),
         account: "acc".to_string(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: "Ring".to_string(),
             type_line: "Iron Ring".to_string(),
@@ -2228,6 +2248,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             affix_tag: Some("P2".into()),
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         },
         FilterRow {
             stat_id: "explicit.stat_fire".into(),
@@ -2241,6 +2263,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             affix_tag: Some("S2".into()),
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         },
         FilterRow {
             stat_id: "explicit.stat_light".into(),
@@ -2254,6 +2278,8 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             affix_tag: Some("S4".into()),
             extra_stats: vec![],
             mod_name: None,
+            inverted: false,
+            roll_bounds: None,
         },
     ];
     let relaxed = PriceEngine::build_relaxed_filters(&ring, &cur).expect("should relax");
@@ -2282,6 +2308,7 @@ fn trade_client_persists_variable_ttl_cache_across_restart() {
             id: "s45".into(),
             total: 1,
             ids: vec!["lst_45".into()],
+            inexact: false,
         },
         CACHE_TTL_LONG,
     );
@@ -2295,6 +2322,7 @@ fn trade_client_persists_variable_ttl_cache_across_restart() {
             adjusted_price_ex: Some(800.0),
             indexed: Some(Utc::now()),
             account: "seller".into(),
+            seller_status: SellerStatus::Online,
             item_summary: ItemSummary {
                 name: "".into(),
                 type_line: "Heavy Belt".into(),
@@ -2909,6 +2937,7 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
         adjusted_price_ex: Some(10.0),
         indexed: None,
         account: "a".into(),
+        seller_status: SellerStatus::Online,
         item_summary: ItemSummary {
             name: "s".into(),
             type_line: "Greatsword".into(),
@@ -3216,4 +3245,438 @@ fn low_sample_size_caps_confidence_and_warns_not_definitive() {
     let e3 = estimate(&[mk(0, 50.0), mk(1, 51.0), mk(2, 52.0)], now);
     assert_ne!(e3.confidence, Confidence::High);
     assert!(e3.confidence_pct <= 62, "got {}", e3.confidence_pct);
+}
+
+#[test]
+fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
+    let db = load_stats_db();
+    let cfg = SearchConfig::default();
+
+    // 1. Uncorrupted 0%-quality ES chest -> Q20 = 600 -> min 510, max None, local ES skipped in Standard & Broad.
+    let es_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n+90 to maximum Life\n";
+    let chest = parse_item_text(es_raw).expect("chest parse");
+    let (std_q, std_rows) = build_query(&chest, &db, SearchMode::Standard, &cfg, None);
+    let es_row = std_rows.iter().find(|r| r.stat_id == "__es").expect("standard __es");
+    assert_eq!(es_row.kind, "equip");
+    assert_eq!(es_row.value, 600.0);
+    assert_eq!(es_row.min, Some(510.0));
+    assert_eq!(es_row.max, None);
+    assert_eq!(std_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 510.0);
+    assert!(std_q["query"]["filters"]["equipment_filters"]["filters"]["es"].get("max").is_none());
+    let stats_str = std_q["query"]["stats"].to_string();
+    assert!(!stats_str.contains("__es"), "__es must never leak into query.stats");
+
+    // Unticking __es removes equipment_filters.filters.es.
+    let mut unchecked = std_rows.clone();
+    unchecked.iter_mut().find(|r| r.stat_id == "__es").unwrap().enabled = false;
+    let (q_off, _) = build_query(&chest, &db, SearchMode::Standard, &cfg, Some(unchecked));
+    assert!(q_off.pointer("/query/filters/equipment_filters/filters/es").is_none());
+
+    // Broad mode also emits __es and skips local ES.
+    let (_brd_q, brd_rows) = build_query(&chest, &db, SearchMode::Broad, &cfg, None);
+    assert!(brd_rows.iter().any(|r| r.stat_id == "__es" && r.enabled));
+    let brd_local_es = brd_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_4052037485")
+        .expect("broad local es row");
+    assert!(!brd_local_es.enabled);
+
+    // 2. Corrupted 0%-quality ES chest stays raw (500 * 0.85 = 425 -> 420 breakpoint).
+    let corr_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n--------\nCorrupted\n";
+    let corr = parse_item_text(corr_raw).expect("corrupted chest");
+    let (corr_q, corr_rows) = build_query(&corr, &db, SearchMode::Standard, &cfg, None);
+    let corr_es = corr_rows.iter().find(|r| r.stat_id == "__es").expect("corrupted __es");
+    assert_eq!(corr_es.value, 500.0);
+    assert_eq!(corr_es.min, Some(420.0));
+    assert_eq!(corr_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 420.0);
+
+    // 3. Hybrid AR/ES chest emits both __ar and __es and skips local hybrid % increased AR/ES.
+    let hyb_raw = "Item Class: Body Armours\nRarity: Rare\nIron Mantle\nSacred Mantle\n--------\nQuality: +20%\nArmour: 400\nEnergy Shield: 200\n--------\nItem Level: 80\n--------\n90% increased Armour and Energy Shield\n+90 to maximum Life\n";
+    let hyb = parse_item_text(hyb_raw).expect("hybrid chest");
+    let (_hyb_q, hyb_rows) = build_query(&hyb, &db, SearchMode::Standard, &cfg, None);
+    assert!(hyb_rows.iter().any(|r| r.stat_id == "__ar" && r.enabled));
+    assert!(hyb_rows.iter().any(|r| r.stat_id == "__es" && r.enabled));
+    if let Some(hyb_mod) = hyb_rows.iter().find(|r| r.label.to_ascii_lowercase().contains("increased armour and energy shield")) {
+        assert!(!hyb_mod.enabled, "local hybrid AR/ES mod should be skipped");
+    }
+
+    // 4. Local pool filter filters cached listings on __es / __ar in 0ms.
+    let mk_arm = |id: &str, ar: f64, es: f64| Listing {
+        listing_id: id.into(),
+        price_amount: 50.0,
+        currency: "exalted".into(),
+        price_ex: Some(50.0),
+        socketable_value_ex: 0.0,
+        adjusted_price_ex: Some(50.0),
+        indexed: Some(Utc::now()),
+        account: format!("acct_{}", id),
+        seller_status: SellerStatus::Online,
+        item_summary: ItemSummary {
+            name: id.into(),
+            type_line: "Vile Robe".into(),
+            ilvl: Some(82),
+            mods: vec![],
+            corrupted: false,
+            rarity: Rarity::Rare,
+            dps: None,
+            pdps: None,
+            edps: None,
+            ar: Some(ar),
+            ev: None,
+            es: Some(es),
+            icon: None,
+            quality: Some(20),
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            enchant_mods: vec![],
+            explicit_mods: vec![],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
+        },
+        stat_ids: vec![],
+        stat_values: vec![("__ar".into(), ar), ("__es".into(), es), ("__life".into(), 95.0)],
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_score: 1.0,
+        diff_summary: None,
+    };
+    let pool = vec![mk_arm("hi", 500.0, 560.0), mk_arm("lo", 200.0, 300.0)];
+    let filtered = filter_listing_pool(&pool, &std_rows, true);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].listing_id, "hi");
+
+    // 5. CraftingBase armour emits NO __ar/__ev/__es equip filter.
+    let cb_raw = "Item Class: Body Armours\nRarity: Normal\nVile Robe\n--------\nEnergy Shield: 300\n--------\nItem Level: 82\n";
+    let cb = parse_item_text(cb_raw).expect("crafting base chest");
+    let (_cb_q, cb_rows) = build_query(&cb, &db, SearchMode::Standard, &cfg, None);
+    assert!(!cb_rows.iter().any(|r| r.kind == "equip"));
+}
+
+#[test]
+fn thin_market_fallback_drops_non_discrete_max_and_widens_securable() {
+    let mk_row = |id: &str, label: &str, min: f64, max: Option<f64>| FilterRow {
+        stat_id: id.into(),
+        label: label.into(),
+        value: min,
+        min: Some(min),
+        max,
+        option: None,
+        enabled: true,
+        kind: "explicit".into(),
+        affix_tag: None,
+        extra_stats: vec![],
+        mod_name: None,
+            inverted: false,
+            roll_bounds: None,
+    };
+    let rows = vec![
+        mk_row("explicit.life", "+100 to maximum Life", 90.0, Some(115.0)),
+        mk_row("explicit.skills", "+3 to Level of all Melee Skills", 3.0, Some(3.0)),
+    ];
+    let cfg = SearchConfig::default(); // listing_status = "securable"
+
+    let (fb_rows, fb_cfg, label, widened) =
+        PriceEngine::build_thin_market_fallback(&rows, &cfg).expect("should build fallback");
+    assert_eq!(label, "Max relaxed + offline");
+    assert!(widened);
+    assert_eq!(fb_cfg.listing_status, "any");
+    assert_eq!(fb_rows[0].max, None, "non-discrete max should be dropped");
+    assert_eq!(fb_rows[1].max, Some(3.0), "discrete +3 Melee Skills max stays pinned");
+
+    // Already "any" with no non-discrete max caps -> None.
+    assert!(PriceEngine::build_thin_market_fallback(&fb_rows, &fb_cfg).is_none());
+
+    // Already "any" but still has non-discrete max -> "Max caps relaxed", widened = false.
+    let mut cfg_any = SearchConfig::default();
+    cfg_any.listing_status = "any".into();
+    let (_fb2, _c2, lbl2, wid2) =
+        PriceEngine::build_thin_market_fallback(&rows, &cfg_any).expect("max-only fallback");
+    assert_eq!(lbl2, "Max caps relaxed");
+    assert!(!wid2);
+}
+
+#[test]
+fn floor_subset_builder_drops_weakest_first_and_handles_single_mod_plus_equip() {
+    let chest = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nDoom Shroud\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+40% to Fire Resistance\n+30 to Spirit\n",
+    )
+    .expect("chest");
+    let mk_row = |id: &str, label: &str, kind: &str, min: f64, max: Option<f64>| FilterRow {
+        stat_id: id.into(),
+        label: label.into(),
+        value: min,
+        min: Some(min),
+        max,
+        option: None,
+        enabled: true,
+        kind: kind.into(),
+        affix_tag: None,
+        extra_stats: vec![],
+        mod_name: None,
+            inverted: false,
+            roll_bounds: None,
+    };
+
+    // Case A: 3 enabled mods -> 3 subsets, non-discrete max cleared, equip row preserved.
+    let rows3 = vec![
+        mk_row("__es", "Energy Shield (Q20)", "equip", 510.0, None),
+        mk_row("explicit.life", "+90 to maximum Life", "explicit", 80.0, Some(100.0)),
+        mk_row("explicit.res", "+40% to Fire Resistance", "explicit", 35.0, Some(45.0)),
+        mk_row("explicit.spirit", "+30 to Spirit", "explicit", 25.0, Some(35.0)),
+    ];
+    let cands3 = PriceEngine::build_floor_subsets(&chest, &rows3);
+    assert_eq!(cands3.len(), 3);
+    for c in &cands3 {
+        let eq = c.filters.iter().find(|r| r.stat_id == "__es").unwrap();
+        assert!(eq.enabled, "equip filter stays enabled");
+        assert!(
+            c.filters.iter().filter(|r| r.enabled).all(|r| r.max.is_none()),
+            "floor subsets drop non-discrete max caps"
+        );
+    }
+
+    // Case B: 1 enabled mod + 1 enabled equip -> 2 subsets (chassis-only + mod-only).
+    let rows1 = vec![
+        mk_row("__es", "Energy Shield (Q20)", "equip", 510.0, None),
+        mk_row("explicit.spirit", "+30 to Spirit", "explicit", 25.0, Some(35.0)),
+    ];
+    let cands1 = PriceEngine::build_floor_subsets(&chest, &rows1);
+    assert_eq!(cands1.len(), 2);
+    assert!(cands1[0].filters.iter().any(|r| r.stat_id == "__es" && r.enabled));
+    assert!(!cands1[0].filters.iter().any(|r| r.stat_id == "explicit.spirit" && r.enabled));
+    assert!(!cands1[1].filters.iter().any(|r| r.stat_id == "__es" && r.enabled));
+    assert!(cands1[1].filters.iter().any(|r| r.stat_id == "explicit.spirit" && r.enabled));
+
+    // Case C: 0 enabled mods -> empty.
+    assert!(PriceEngine::build_floor_subsets(&chest, &[]).is_empty());
+}
+
+#[test]
+fn dual_preset_switches_between_wearable_and_base_item_queries() {
+    let db = load_stats_db();
+    let chest = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nDoom Shroud\nVile Robe\n--------\nQuality: +20%\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+40% to Fire Resistance\n",
+    )
+    .expect("ilvl 82 chest");
+    assert!(has_dual_preset(&chest), "ilvl 82 rare should offer dual preset");
+
+    let mut base_cfg = SearchConfig::default();
+    base_cfg.force_base_preset = Some(true);
+    let (base_q, base_rows) = build_query(&chest, &db, SearchMode::Standard, &base_cfg, None);
+    assert_eq!(base_q["query"]["type"], "Vile Robe");
+    assert_eq!(base_q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 82);
+    assert!(!base_rows.iter().any(|r| r.kind == "equip"), "base preset omits equip def filter");
+
+    let mut wear_cfg = SearchConfig::default();
+    wear_cfg.force_base_preset = Some(false);
+    let (wear_q, wear_rows) = build_query(&chest, &db, SearchMode::Standard, &wear_cfg, None);
+    assert!(wear_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"].as_f64().is_some());
+    assert!(wear_rows.iter().any(|r| r.stat_id == "__es" && r.enabled));
+
+    let corr = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nDoom Shroud\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\nCorrupted\n",
+    )
+    .expect("corrupted");
+    assert!(!has_dual_preset(&corr));
+
+    let flask = parse_item_text(
+        "Item Class: Life Flasks\nRarity: Rare\nUltimate Life Flask\n--------\nItem Level: 82\n",
+    )
+    .expect("flask");
+    assert!(!has_dual_preset(&flask));
+}
+
+#[test]
+fn parse_listing_extracts_seller_online_afk_offline_and_distinct_seller_count() {
+    use poe2_price_core::parse_listing_json;
+    let ninja = NinjaPrices::default();
+    let mk_json = |id: &str, acct: &str, online_json: &str| -> serde_json::Value {
+        serde_json::from_str(&format!(
+            r#"{{
+                "id": "{id}",
+                "listing": {{
+                    "price": {{ "type": "~price", "amount": 10, "currency": "exalted" }},
+                    "fee": 100,
+                    "account": {{ "name": "{acct}" {online_json} }}
+                }},
+                "item": {{ "name": "Test", "typeLine": "Ruby Ring", "ilvl": 80, "rarity": "Rare" }}
+            }}"#
+        ))
+        .unwrap()
+    };
+
+    let l_on = parse_listing_json(&mk_json("1", "alice", r#","online": {}"#), &ninja).unwrap();
+    assert_eq!(l_on.seller_status, SellerStatus::Online);
+    let l_afk = parse_listing_json(&mk_json("2", "bob", r#","online": {"status":"afk"}"#), &ninja).unwrap();
+    assert_eq!(l_afk.seller_status, SellerStatus::Afk);
+    let l_off = parse_listing_json(&mk_json("3", "carol", ""), &ninja).unwrap();
+    assert_eq!(l_off.seller_status, SellerStatus::Offline);
+    let l_null = parse_listing_json(&mk_json("4", "dave", r#","online": null"#), &ninja).unwrap();
+    assert_eq!(l_null.seller_status, SellerStatus::Offline);
+
+    // Spammer with 6 listings counts as 1 distinct seller.
+    let mut spam = Vec::new();
+    for i in 0..6 {
+        let mut l = l_on.clone();
+        l.listing_id = format!("spam_{}", i);
+        l.account = "Spammer".into();
+        spam.push(l);
+    }
+    spam.push(l_afk);
+    assert_eq!(count_distinct_priced_sellers(&spam), 2);
+}
+
+#[test]
+fn ml_model_explains_top_price_drivers() {
+    use poe2_price_core::{LocalMlModel, Observation, SlotGroup, FEATURE_DIM};
+    let now = Utc::now();
+    let mut obs = Vec::new();
+    for i in 0..40 {
+        let high = i >= 20;
+        let pdps = if high { 520.0 + (i % 5) as f64 * 10.0 } else { 140.0 + (i % 5) as f64 * 10.0 };
+        let price = if high { 300.0 + (i % 5) as f64 * 15.0 } else { 8.0 + (i % 5) as f64 * 2.0 };
+        obs.push(Observation {
+            league: "Standard".into(),
+            item_class: "Two Hand Swords".into(),
+            base_type: "Greatsword".into(),
+            rarity: Rarity::Rare,
+            ilvl: Some(80),
+            stats: vec![("__pdps".into(), pdps), ("__ilvl".into(), 80.0)],
+            price_ex: price,
+            indexed: Some(now),
+            fetched_at: now,
+            corrupted: false,
+            name: None,
+        });
+    }
+    let model = LocalMlModel::train(&obs, &[]);
+    let mut feat = [0.0; FEATURE_DIM];
+    feat[0] = 80.0;
+    feat[5] = 540.0;
+    let drivers = model.explain("Standard", SlotGroup::Weapon, &feat);
+    assert!(!drivers.is_empty(), "expected non-empty ML drivers");
+    assert_eq!(drivers[0].0, "Q20 pDPS");
+    assert!(drivers[0].1 > 0.0, "high pDPS should be positive lift: {:?}", drivers);
+}
+
+#[test]
+fn normalizer_strips_iron_rune_per_defence_on_hybrid_armour() {
+    use poe2_price_core::normalize_user_item;
+    let raw = "Item Class: Body Armours\nRarity: Rare\nIron Shroud\nSacred Mantle\n--------\nQuality: +20%\nArmour: 400\nEvasion Rating: 300\n--------\nItem Level: 80\n--------\n20% increased Armour, Evasion and Energy Shield (rune)\n--------\n80% increased Armour\n20% increased Evasion Rating\n";
+    let item = parse_item_text(raw).expect("hybrid armour parse");
+    let norm = normalize_user_item(&item, &NinjaPrices::default());
+    // Armour: 400 * (1.80 / 2.00) = 360.0 (uses only AR% = 80%, NOT AR%+EV% = 100%).
+    let ar = norm.q20_ar.expect("q20_ar");
+    // Evasion: 300 * (1.20 / 1.40) = 257.14 (uses only EV% = 20%).
+    let ev = norm.q20_ev.expect("q20_ev");
+    assert!((ar - 360.0).abs() < 0.5, "expected ~360 AR, got {}", ar);
+    assert!((ev - 257.14).abs() < 0.5, "expected ~257.14 EV, got {}", ev);
+}
+
+#[test]
+fn stats_combinatorial_placeholder_and_unscalable_and_polarity_invert() {
+    let raw_stats = r##"{
+        "result": [
+            {
+                "id": "explicit",
+                "entries": [
+                    { "id": "explicit.rage_hit", "text": "Gain # Rage on Melee Hit", "type": "explicit" },
+                    { "id": "explicit.every_sec", "text": "Every 4 seconds, gain # Energy Shield", "type": "explicit" },
+                    { "id": "explicit.inc_cost", "text": "#% increased Mana Cost of Skills", "type": "explicit" }
+                ]
+            }
+        ]
+    }"##;
+    let db = StatDb::from_json_str(raw_stats).expect("stats db");
+    let item = parse_item_text(
+        "Item Class: Helmets\nRarity: Rare\nTest Helm\nIron Crown\n--------\nItem Level: 75\n--------\nEvery 4 seconds, gain 120 Energy Shield (unscalable value)\n(Reminder text ignored)\n25% reduced Mana Cost of Skills\n",
+    )
+    .expect("parse item");
+    assert_eq!(item.mods.len(), 2, "reminder line should be stripped");
+    let m0 = db.match_mod(&item.mods[0], &item.item_class).expect("combinatorial match");
+    assert_eq!(m0.id, "explicit.every_sec");
+    assert_eq!(m0.values, vec![120.0]);
+    assert!(!m0.inverted);
+    let m1 = db.match_mod(&item.mods[1], &item.item_class).expect("polarity swap match");
+    assert_eq!(m1.id, "explicit.inc_cost");
+    assert!(m1.inverted);
+    assert_eq!(m1.values, vec![-25.0]);
+}
+
+#[test]
+fn query_omits_collapse_on_securable_caps_offline_indexed_and_wires_pseudo_life_and_unique_roll_delta() {
+    let db = load_stats_db();
+    let cfg = SearchConfig::default();
+
+    // 1. Default securable rare omits collapse: true.
+    let ring = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nSoul Band\nRuby Ring\n--------\nItem Level: 78\n--------\n+70 to maximum Life\n+30 to Strength\n+35% to Fire Resistance\n",
+    )
+    .expect("ring");
+    let (rq, _rows) = build_query(&ring, &db, SearchMode::Standard, &cfg, None);
+    assert!(
+        rq.pointer("/query/filters/trade_filters/filters/collapse").is_none(),
+        "securable gear should omit server-side collapse"
+    );
+
+    // Non-securable ("any") keeps collapse: true, and thin fallback auto-sets indexed: 2weeks.
+    let (_fb_f, fb_cfg, _lbl, widened) =
+        PriceEngine::build_thin_market_fallback(&[], &cfg).expect("offline fallback");
+    assert!(widened);
+    assert_eq!(fb_cfg.indexed.as_deref(), Some("2weeks"));
+    let (any_q, _) = build_query(&ring, &db, SearchMode::Standard, &fb_cfg, None);
+    assert_eq!(
+        any_q.pointer("/query/filters/trade_filters/filters/collapse/option"),
+        Some(&serde_json::json!("true"))
+    );
+    assert_eq!(
+        any_q.pointer("/query/filters/trade_filters/filters/indexed/option"),
+        Some(&serde_json::json!("2weeks"))
+    );
+
+    // 2. Unique with <= 3 variable mods auto-enables in Standard & locks perfect roll.
+    let uniq = parse_item_text(
+        "Item Class: Boots\nRarity: Unique\nWanderlust\nWrapped Sandals\n--------\nItem Level: 40\n--------\n20(15-20)% increased Movement Speed\n",
+    )
+    .expect("unique");
+    let (_uq, urows) = build_query(&uniq, &db, SearchMode::Standard, &cfg, None);
+    let ms = urows
+        .iter()
+        .find(|r| r.label.contains("Movement Speed"))
+        .expect("unique ms row");
+    assert!(ms.enabled, "perfect roll on <=3-mod unique should auto-enable in Standard");
+    assert_eq!(ms.min, Some(20.0));
+    assert_eq!(ms.max, Some(20.0));
+    assert_eq!(ms.roll_bounds, Some((15.0, 20.0)));
+}
+
+#[test]
+fn parser_extracts_area_level_waystone_props_and_gem_filters() {
+    let db = load_stats_db();
+    let cfg = SearchConfig::default();
+
+    let ws = parse_item_text(
+        "Item Class: Waystones\nRarity: Rare\nDeadly Waystone\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\nItem Rarity: +80% (augmented)\nMonster Pack Size: +40% (augmented)\nArea Level: 79\n--------\nItem Level: 80\n",
+    )
+    .expect("waystone");
+    assert_eq!(ws.map_tier, Some(15));
+    assert_eq!(ws.map_iir, Some(80));
+    assert_eq!(ws.map_packsize, Some(40));
+    assert_eq!(ws.area_level, Some(79));
+    let (wq, _) = build_query(&ws, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(wq.pointer("/query/filters/map_filters/filters/map_iir/min"), Some(&serde_json::json!(68)));
+    assert_eq!(wq.pointer("/query/filters/map_filters/filters/map_packsize/min"), Some(&serde_json::json!(34)));
+    assert_eq!(wq.pointer("/query/filters/misc_filters/filters/area_level/min"), Some(&serde_json::json!(79)));
+
+    let gem = parse_item_text(
+        "Item Class: Skill Gems\nRarity: Gem\nLightning Arrow\n--------\nLevel: 20\nQuality: +20%\nSockets: S S S S\n--------\nCorrupted\n",
+    )
+    .expect("gem");
+    let (gq, _) = build_query(&gem, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/gem_level/min"), Some(&serde_json::json!(20)));
+    assert_eq!(gq.pointer("/query/filters/type_filters/filters/quality/min"), Some(&serde_json::json!(20)));
+    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/gem_sockets/min"), Some(&serde_json::json!(4)));
+    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/corrupted/option"), Some(&serde_json::json!("true")));
 }

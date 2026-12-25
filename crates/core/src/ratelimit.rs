@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DESYNC_PAD: Duration = Duration::from_secs(1);
+const DESYNC_PAD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimiterSnapshot {
@@ -118,6 +118,36 @@ impl RateLimiter {
         } else {
             Some(wait)
         }
+    }
+
+    /// Simulates acquiring `count` tokens across all rules without reserving them.
+    /// Returns `Err(secs)` if hard HTTP 429 locked, else `Ok(wait_duration)`.
+    pub fn estimate_wait(&self, count: usize) -> Result<Duration, u64> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(until) = st.hard_429_until {
+            if until > now {
+                return Err(until.duration_since(now).as_secs().max(1));
+            } else {
+                st.hard_429_until = None;
+            }
+        }
+        let mut max_wait = compute_wait(&mut st, now);
+        if count > 0 {
+            for (rule, dq) in st.rules.iter().zip(st.hits.iter()) {
+                let eff_max = effective_max(rule);
+                if dq.len() + count > eff_max {
+                    let need_expire = (dq.len() + count) - eff_max;
+                    if let Some(&ts) = dq.get(need_expire.saturating_sub(1)) {
+                        let exp = ts + rule.window;
+                        if exp > now {
+                            max_wait = max_wait.max(exp.duration_since(now));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(max_wait)
     }
 
     /// Blocks asynchronously until a request slot is available, then reserves it.
@@ -281,12 +311,9 @@ impl RateLimiter {
                     while dq.len() < *server_hits {
                         dq.push_back(now);
                     }
-                } else if dq.len() > *server_hits {
-                    // Re-sync downward when server confirms older hits already drained.
-                    while dq.len() > *server_hits {
-                        dq.pop_front();
-                    }
                 }
+                // Never pop local hits when server reports fewer (out-of-order responses
+                // can under-report recent reservations and trigger 429 cascades).
             }
 
             new_hits.push(dq);

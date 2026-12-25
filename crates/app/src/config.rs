@@ -97,6 +97,8 @@ impl AppConfig {
             broad_pct: self.broad_pct,
             listing_status: self.listing_status.clone(),
             use_pseudo: true,
+            force_base_preset: None,
+            indexed: None,
         }
     }
 

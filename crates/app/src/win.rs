@@ -4,12 +4,14 @@ use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -19,9 +21,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN,
+    GetWindowThreadProcessId, IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, HTCAPTION, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    WM_NCLBUTTONDOWN,
 };
 
 pub const OVERLAY_WIDTH: i32 = 780;
@@ -339,8 +342,35 @@ pub fn is_poe_item_text(text: &str) -> bool {
     t.starts_with("Item Class:") || t.starts_with("Rarity:")
 }
 
+/// Returns true if the target window's process appears elevated above ours (UIPI would drop SendInput).
+pub fn is_target_elevated_above_us(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: Valid HWND and stack u32 output pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd_from_isize(hwnd_val), &mut pid);
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Standard Win32 process handle probe for elevation mismatch detection.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let _ = CloseHandle(h);
+        false
+    }
+}
+
 pub fn send_ctrl_alt_c() {
+    let vk_e: VIRTUAL_KEY = 0x45;
     let vk_c: VIRTUAL_KEY = 0x43;
+    // Release trigger key `E` first so holding Alt+E never eats or garbles Ctrl+Alt+C.
+    let release_e = [key_input(vk_e, true)];
     let downs = [
         key_input(VK_CONTROL, false),
         key_input(VK_MENU, false),
@@ -352,6 +382,14 @@ pub fn send_ctrl_alt_c() {
         key_input(VK_CONTROL, true),
     ];
     // SAFETY: Valid arrays of properly initialized INPUT structs with a short hold so PoE2 catches it.
+    unsafe {
+        let _ = SendInput(
+            release_e.len() as u32,
+            release_e.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(8));
     unsafe {
         let _ = SendInput(downs.len() as u32, downs.as_ptr(), size_of::<INPUT>() as i32);
     }
@@ -431,6 +469,23 @@ fn monitor_work_area(pt: POINT) -> RECT {
 
 pub fn top_left_overlay_pos(work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
     let x = (work.0 + 48).clamp(work.0, (work.2 - w).max(work.0));
+    let y = (work.1 + 64).clamp(work.1, (work.3 - h).max(work.1));
+    (x, y)
+}
+
+/// Docks overlay opposite the cursor half (Stash on left -> dock right; Inventory on right -> dock left).
+pub fn smart_overlay_pos(
+    work: (i32, i32, i32, i32),
+    cursor_x: i32,
+    w: i32,
+    h: i32,
+) -> (i32, i32) {
+    let mid_x = (work.0 + work.2) / 2;
+    let x = if cursor_x < mid_x {
+        (work.2 - w - 48).clamp(work.0, (work.2 - w).max(work.0))
+    } else {
+        (work.0 + 48).clamp(work.0, (work.2 - w).max(work.0))
+    };
     let y = (work.1 + 64).clamp(work.1, (work.3 - h).max(work.1));
     (x, y)
 }
@@ -528,6 +583,34 @@ pub fn resize_overlay_keep_pos(hwnd_val: isize, w: i32, h: i32) {
     }
 }
 
+pub fn show_overlay_smart(hwnd_val: isize, logical_w: i32, logical_h: i32, cursor_x: i32) {
+    if hwnd_val == 0 {
+        return;
+    }
+    let hwnd = hwnd_from_isize(hwnd_val);
+    let (_cx, cy) = cursor_pos();
+    let work = monitor_work_area(POINT { x: cursor_x, y: cy });
+    let wt = (work.left, work.top, work.right, work.bottom);
+    let (w, h) = scale_logical_to_physical(logical_w, logical_h, window_dpi_scale(hwnd_val), wt);
+    let (x, y) = smart_overlay_pos(wt, cursor_x, w, h);
+
+    mark_shown();
+    // SAFETY: Valid HWND handles passed to Win32 window state APIs without stealing game focus.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[allow(dead_code)]
 pub fn show_overlay_top_left(hwnd_val: isize, logical_w: i32, logical_h: i32) {
     if hwnd_val == 0 {
         return;
@@ -666,7 +749,7 @@ pub fn write_clipboard_retry(text: &str) {
 mod tests {
     use super::{
         clamp_overlay_pos, compute_resized_rect, is_point_outside_rect, scale_logical_to_physical,
-        top_left_overlay_pos, ResizeEdge,
+        smart_overlay_pos, top_left_overlay_pos, ResizeEdge,
     };
 
     #[test]
@@ -730,5 +813,14 @@ mod tests {
         assert_eq!(clamp_overlay_pos((48, 64), (0, 0, 1920, 1040), 1160, 620), (48, 64));
         assert_eq!(clamp_overlay_pos((1000, 64), (0, 0, 1920, 1040), 1160, 620), (760, 64));
         assert_eq!(clamp_overlay_pos((-10, 700), (0, 0, 1920, 1040), 1160, 620), (0, 420));
+    }
+
+    #[test]
+    fn smart_overlay_pos_docks_opposite_cursor_half() {
+        let work = (0, 0, 1920, 1040);
+        // Cursor on left half (Stash) -> dock right side.
+        assert_eq!(smart_overlay_pos(work, 300, 780, 660), (1920 - 780 - 48, 64));
+        // Cursor on right half (Inventory) -> dock left side.
+        assert_eq!(smart_overlay_pos(work, 1600, 780, 660), (48, 64));
     }
 }

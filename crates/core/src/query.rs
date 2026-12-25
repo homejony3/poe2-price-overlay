@@ -34,6 +34,10 @@ pub struct SearchConfig {
     pub listing_status: String,
     #[serde(default = "default_true")]
     pub use_pseudo: bool,
+    #[serde(default)]
+    pub force_base_preset: Option<bool>,
+    #[serde(default)]
+    pub indexed: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -48,6 +52,8 @@ impl Default for SearchConfig {
             broad_pct: 70.0,
             listing_status: "securable".to_string(),
             use_pseudo: true,
+            force_base_preset: None,
+            indexed: None,
         }
     }
 }
@@ -77,6 +83,10 @@ pub struct FilterRow {
     pub extra_stats: Vec<HybridStatPart>,
     #[serde(default)]
     pub mod_name: Option<String>,
+    #[serde(default)]
+    pub inverted: bool,
+    #[serde(default)]
+    pub roll_bounds: Option<(f64, f64)>,
 }
 
 const JUNK_PATTERNS: &[&str] = &[
@@ -93,6 +103,33 @@ const JUNK_PATTERNS: &[&str] = &[
     "reduced enemy stun threshold",
     "thorns",
 ];
+
+/// Returns true when a rare item has both wearable and base/crafting value,
+/// enabling a 1-click Wearable <-> Base preset switch (Awakened PoE Trade pattern).
+pub fn has_dual_preset(item: &ParsedItem) -> bool {
+    if item.rarity != Rarity::Rare || item.corrupted || item.mirrored || item.sanctified {
+        return false;
+    }
+    let c = item.item_class.to_ascii_lowercase();
+    if c.contains("flask")
+        || c.contains("charm")
+        || c.contains("tincture")
+        || c.contains("map")
+        || c.contains("waystone")
+        || c.contains("tablet")
+    {
+        return false;
+    }
+    if classify_item(item) == ItemRoute::CraftingBase
+        || item.is_fractured
+        || has_exceptional_sockets(item)
+        || item.quality.unwrap_or(0) > 20
+    {
+        return true;
+    }
+    let max_ilvl = max_useful_ilvl(&item.item_class);
+    max_ilvl > 1 && item.ilvl.is_some_and(|l| l >= max_ilvl)
+}
 
 pub fn max_useful_ilvl(item_class: &str) -> u32 {
     let c = item_class.to_ascii_lowercase();
@@ -203,22 +240,24 @@ fn is_redundant_local_weapon_mod(
     }
 }
 
-fn is_redundant_local_armour_mod(stat_text: &str) -> bool {
+fn is_redundant_local_armour_mod(
+    stat_text: &str,
+    emitted_ar: bool,
+    emitted_ev: bool,
+    emitted_es: bool,
+) -> bool {
     let l = stat_text.trim().trim_start_matches('+').to_ascii_lowercase();
     let stripped = l.trim_end_matches(" (local)").trim();
-    matches!(
-        stripped,
-        "# to armour"
-            | "# to evasion rating"
-            | "# to maximum energy shield"
-            | "#% increased armour"
-            | "#% increased evasion rating"
-            | "#% increased energy shield"
-            | "#% increased armour and evasion"
-            | "#% increased armour and energy shield"
-            | "#% increased evasion and energy shield"
-            | "#% increased armour, evasion and energy shield"
-    )
+    match stripped {
+        "# to armour" | "#% increased armour" => emitted_ar,
+        "# to evasion rating" | "#% increased evasion rating" => emitted_ev,
+        "# to maximum energy shield" | "#% increased energy shield" => emitted_es,
+        "#% increased armour and evasion" => emitted_ar || emitted_ev,
+        "#% increased armour and energy shield" => emitted_ar || emitted_es,
+        "#% increased evasion and energy shield" => emitted_ev || emitted_es,
+        "#% increased armour, evasion and energy shield" => emitted_ar || emitted_ev || emitted_es,
+        _ => false,
+    }
 }
 
 fn is_caster_weapon(item: &ParsedItem) -> bool {
@@ -239,14 +278,6 @@ fn has_weapon_dps_filter(item: &ParsedItem) -> bool {
         return false;
     }
     dps >= 25.0 || pdps >= 20.0 || edps >= 20.0
-}
-
-fn has_standard_armour_def_filter(item: &ParsedItem) -> bool {
-    item.armour_props.as_ref().is_some_and(|ap| {
-        ap.armour.is_some_and(|v| v >= 50.0)
-            || ap.evasion.is_some_and(|v| v >= 50.0)
-            || ap.energy_shield.is_some_and(|v| v >= 30.0)
-    })
 }
 
 pub fn is_junk_stat(label: &str, value: f64) -> bool {
@@ -412,8 +443,17 @@ pub fn build_query_with_meta(
         SearchMode::Narrow => cfg.narrow_pct,
     };
 
-    let mut rows = overrides
-        .unwrap_or_else(|| build_default_rows(item, stats, mode, pct, cfg.use_pseudo, meta));
+    let mut rows = overrides.unwrap_or_else(|| {
+        build_default_rows(
+            item,
+            stats,
+            mode,
+            pct,
+            cfg.use_pseudo,
+            meta,
+            cfg.force_base_preset,
+        )
+    });
     enforce_complexity_budget(&mut rows, &item.item_class);
 
     let mut query = Map::new();
@@ -431,17 +471,47 @@ pub fn build_query_with_meta(
     let mut equip_f = Map::new();
     let mut map_f = Map::new();
     let mut trade_f = Map::new();
-    trade_f.insert("collapse".to_string(), json!({ "option": "true" }));
+    // Omit server-side collapse on Instant Buyout (securable) gear/uniques so legitimate
+    // multi-item crafters aren't hidden; keep collapse on non-buyout/whisper and consumables.
+    if status != "securable" || matches!(item.rarity, Rarity::Currency | Rarity::Gem) {
+        trade_f.insert("collapse".to_string(), json!({ "option": "true" }));
+    }
+    if let Some(ref idx) = cfg.indexed {
+        let idx_t = idx.trim();
+        if !idx_t.is_empty() {
+            trade_f.insert("indexed".to_string(), json!({ "option": idx_t }));
+        }
+    }
 
     if let Some(tier) = item.map_tier {
         map_f.insert("map_tier".to_string(), json!({ "min": tier, "max": tier }));
+        if mode != SearchMode::Broad {
+            if let Some(iir) = item.map_iir {
+                if iir >= 40 {
+                    map_f.insert("map_iir".to_string(), json!({ "min": (iir * 85) / 100 }));
+                }
+            }
+            if let Some(ps) = item.map_packsize {
+                if ps >= 20 {
+                    map_f.insert("map_packsize".to_string(), json!({ "min": (ps * 85) / 100 }));
+                }
+            }
+        }
+    }
+    if let Some(alvl) = item.area_level {
+        if alvl >= 50 {
+            misc_f.insert("area_level".to_string(), json!({ "min": alvl }));
+        }
     }
     if mode != SearchMode::Broad && has_exceptional_sockets(item) {
         equip_f.insert("rune_sockets".to_string(), json!({ "min": item.sockets }));
     }
 
     let route = classify_item(item);
-    let crafting_base = mode != SearchMode::Broad && route == ItemRoute::CraftingBase;
+    let crafting_base = match cfg.force_base_preset {
+        Some(force) => force && mode != SearchMode::Broad,
+        None => mode != SearchMode::Broad && route == ItemRoute::CraftingBase,
+    };
     let max_ilvl = max_useful_ilvl(&item.item_class);
 
     match item.rarity {
@@ -473,12 +543,30 @@ pub fn build_query_with_meta(
             if !item.base_type.is_empty() {
                 query.insert("type".to_string(), json!(item.base_type));
             }
+            if item.rarity == Rarity::Gem {
+                if let Some(lvl) = item.gem_level {
+                    if lvl >= 1 {
+                        misc_f.insert("gem_level".to_string(), json!({ "min": lvl }));
+                    }
+                }
+                if let Some(q) = item.quality {
+                    if q >= 10 {
+                        type_f.insert("quality".to_string(), json!({ "min": q }));
+                    }
+                }
+                if item.sockets >= 3 {
+                    misc_f.insert("gem_sockets".to_string(), json!({ "min": item.sockets }));
+                }
+                if item.corrupted {
+                    misc_f.insert("corrupted".to_string(), json!({ "option": "true" }));
+                }
+            }
         }
         _ => {
             let cls_low = item.item_class.to_ascii_lowercase();
             let is_flask_or_charm = cls_low.contains("flask") || cls_low.contains("charm");
             let has_any_active_stat = rows.iter().any(|r| r.enabled && r.kind != "equip");
-            let has_any_equip_dps = rows.iter().any(|r| r.enabled && r.kind == "equip");
+            let has_any_equip_filter = rows.iter().any(|r| r.enabled && r.kind == "equip");
             let force_exact_base = item.rarity == Rarity::Normal
                 || item.unidentified
                 || (is_flask_or_charm && mode != SearchMode::Broad);
@@ -486,9 +574,8 @@ pub fn build_query_with_meta(
             // WearableRare in Broad/Standard searches by category (e.g. ALL Two-Handed Swords).
             // Normal bases, Unidentified (Tier N), Flasks/Charms (non-Broad), CraftingBase, and Narrow use exact base.
             let use_category = !force_exact_base
-                && (mode == SearchMode::Broad
-                    || (route == ItemRoute::WearableRare && mode == SearchMode::Standard))
-                && (has_any_active_stat || has_any_equip_dps || item.base_type.is_empty());
+                && (mode == SearchMode::Broad || (!crafting_base && mode == SearchMode::Standard))
+                && (has_any_active_stat || has_any_equip_filter || item.base_type.is_empty());
             if use_category {
                 if let Some(cat) = trade_category_for_item_class(&item.item_class) {
                     type_f.insert("category".to_string(), json!({ "option": cat }));
@@ -577,26 +664,6 @@ pub fn build_query_with_meta(
                 }
             }
 
-            if mode == SearchMode::Standard && !crafting_base {
-                if let Some(ref ap) = item.armour_props {
-                    if let Some(ar) = ap.armour {
-                        if ar >= 50.0 {
-                            equip_f.insert("ar".to_string(), json!({ "min": (ar * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(ev) = ap.evasion {
-                        if ev >= 50.0 {
-                            equip_f.insert("ev".to_string(), json!({ "min": (ev * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(es) = ap.energy_shield {
-                        if es >= 30.0 {
-                            equip_f.insert("es".to_string(), json!({ "min": (es * pct / 100.0).floor() }));
-                        }
-                    }
-                }
-            }
-
             if mode == SearchMode::Narrow {
                 if matches!(item.rarity, Rarity::Normal | Rarity::Magic) && !type_f.contains_key("ilvl") {
                     if let Some(ilvl) = item.ilvl {
@@ -611,33 +678,19 @@ pub fn build_query_with_meta(
                 if item.sockets > 0 {
                     equip_f.insert("rune_sockets".to_string(), json!({ "min": item.sockets }));
                 }
-                if let Some(ref ap) = item.armour_props {
-                    if let Some(ar) = ap.armour {
-                        if ar >= 10.0 {
-                            equip_f.insert("ar".to_string(), json!({ "min": (ar * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(ev) = ap.evasion {
-                        if ev >= 10.0 {
-                            equip_f.insert("ev".to_string(), json!({ "min": (ev * pct / 100.0).floor() }));
-                        }
-                    }
-                    if let Some(es) = ap.energy_shield {
-                        if es >= 10.0 {
-                            equip_f.insert("es".to_string(), json!({ "min": (es * pct / 100.0).floor() }));
-                        }
-                    }
-                }
             }
         }
     }
 
-    // Serialize editable weapon DPS rows directly into equipment_filters.
+    // Serialize editable weapon DPS & armour defense rows directly into equipment_filters.
     for r in rows.iter().filter(|r| r.enabled && r.kind == "equip") {
         let key = match r.stat_id.as_str() {
             "__pdps" => "pdps",
             "__edps" => "edps",
             "__dps" => "dps",
+            "__ar" => "ar",
+            "__ev" => "ev",
+            "__es" => "es",
             _ => continue,
         };
         let mut vo = Map::new();
@@ -678,10 +731,15 @@ pub fn build_query_with_meta(
         if let Some(opt) = &r.option {
             val_obj.insert("option".to_string(), opt.clone());
         } else {
-            if let Some(min) = r.min {
+            let (eff_min, eff_max) = if r.inverted {
+                (r.max, r.min)
+            } else {
+                (r.min, r.max)
+            };
+            if let Some(min) = eff_min {
                 val_obj.insert("min".to_string(), json!(min));
             }
-            if let Some(max) = r.max {
+            if let Some(max) = eff_max {
                 val_obj.insert("max".to_string(), json!(max));
             }
         }
@@ -766,57 +824,108 @@ fn build_default_rows(
     pct: f64,
     allow_pseudo: bool,
     meta: Option<&MetaWeightContext>,
+    force_base_preset: Option<bool>,
 ) -> Vec<FilterRow> {
     if matches!(item.rarity, Rarity::Currency | Rarity::Gem) {
         return Vec::new();
     }
 
-    // Uniques: auto-enable variant/option stats (e.g. Prism of Belief, Megalomaniac, From Nothing)
-    // in all modes; expose Anoints as toggleable; Narrow also enables variable numeric mods at 90%.
+    // Uniques: auto-enable variant/option stats, perfect rolls, top-20% rolls, and
+    // all variable mods when <= 3 exist; use percent-roll-delta scaling over [lo, hi].
     if item.rarity == Rarity::Unique {
-        let mut rows = Vec::new();
+        let mut matched = Vec::new();
         for m in &item.mods {
             let prefer_explicit = m.kind == ModKind::Crafted;
             for (sm, line_text, line_ranges) in
                 stats.match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
             {
+                matched.push((m, sm, line_text, line_ranges));
+            }
+        }
+        let var_count = matched
+            .iter()
+            .filter(|(m, sm, line_text, line_ranges)| {
                 let is_anoint = m.kind == ModKind::Enchant
                     && line_text.to_ascii_lowercase().starts_with("allocates ");
                 let is_variant =
                     (sm.id.contains('|') || sm.option.is_some()) && m.kind != ModKind::Enchant;
-                if mode != SearchMode::Narrow && !is_variant && !is_anoint {
-                    continue;
-                }
-                let avg = primary_value(&sm.values);
-                let has_range = !line_ranges.is_empty();
-                let enabled = if is_variant {
-                    true
-                } else if is_anoint {
-                    false
-                } else {
-                    has_range && avg > 0.0
-                };
-                let (min, max) = if sm.option.is_some() || avg <= 0.0 {
-                    (None, None)
-                } else if is_variant && is_discrete_tier_stat(&line_text) {
-                    (Some(avg.floor()), Some(avg.ceil()))
-                } else {
-                    (Some(round_human_breakpoint(avg, pct, true)), None)
-                };
-                rows.push(FilterRow {
-                    stat_id: sm.id,
-                    label: line_text,
-                    value: avg,
-                    min,
-                    max,
-                    option: sm.option,
-                    enabled,
-                    kind: m.kind.label().to_string(),
-                    affix_tag: m.affix_tier_tag(),
-                    extra_stats: Vec::new(),
-                    mod_name: m.mod_name.clone(),
-                });
+                !is_anoint
+                    && !is_variant
+                    && line_ranges.len() == 1
+                    && line_ranges[0].1 > line_ranges[0].0
+            })
+            .count();
+
+        let mut rows = Vec::new();
+        for (m, sm, line_text, line_ranges) in matched {
+            let is_anoint = m.kind == ModKind::Enchant
+                && line_text.to_ascii_lowercase().starts_with("allocates ");
+            let is_variant =
+                (sm.id.contains('|') || sm.option.is_some()) && m.kind != ModKind::Enchant;
+            let bounds = (line_ranges.len() == 1 && line_ranges[0].1 > line_ranges[0].0)
+                .then(|| line_ranges[0]);
+            if mode == SearchMode::Broad && !is_variant && !is_anoint {
+                continue;
             }
+            let avg = primary_value(&sm.values);
+            let is_perfect = bounds.is_some_and(|(lo, hi)| {
+                if sm.inverted {
+                    (avg - lo).abs() < 1e-6
+                } else {
+                    (avg - hi).abs() < 1e-6
+                }
+            });
+            let is_top20 = bounds.is_some_and(|(lo, hi)| {
+                if hi <= lo {
+                    false
+                } else if sm.inverted {
+                    (hi - avg) / (hi - lo) >= 0.80
+                } else {
+                    (avg - lo) / (hi - lo) >= 0.80
+                }
+            });
+            let has_range = !line_ranges.is_empty();
+            let enabled = if is_variant {
+                true
+            } else if is_anoint {
+                false
+            } else if mode == SearchMode::Narrow {
+                has_range && avg > 0.0
+            } else {
+                bounds.is_some() && avg > 0.0 && (is_perfect || is_top20 || var_count <= 3)
+            };
+            let (min, max) = if sm.option.is_some() || (avg <= 0.0 && !sm.inverted) {
+                (None, None)
+            } else if is_variant && is_discrete_tier_stat(&line_text) {
+                (Some(avg.floor()), Some(avg.ceil()))
+            } else if let Some((lo, hi)) = bounds {
+                if is_perfect {
+                    (Some(avg), Some(avg))
+                } else {
+                    let frac = if mode == SearchMode::Narrow { 0.10 } else { 0.15 };
+                    let delta_min = (avg - (hi - lo) * frac).clamp(lo, avg).floor();
+                    (Some(delta_min), None)
+                }
+            } else if avg > 0.0 {
+                (Some(round_human_breakpoint(avg, pct, true)), None)
+            } else {
+                (None, None)
+            };
+            rows.push(FilterRow {
+                stat_id: sm.id,
+                label: line_text,
+                value: avg,
+                min,
+                max,
+                option: sm.option,
+                enabled,
+                kind: m.kind.label().to_string(),
+                affix_tag: m.affix_tier_tag(),
+                extra_stats: Vec::new(),
+                mod_name: m.mod_name.clone(),
+                inverted: sm.inverted,
+                roll_bounds: bounds,
+            });
         }
         return rows;
     }
@@ -824,7 +933,10 @@ fn build_default_rows(
     let mut rows: Vec<FilterRow> = Vec::new();
     let mut row_tiers: Vec<Option<u8>> = Vec::new();
     let route = classify_item(item);
-    let crafting_base = mode != SearchMode::Broad && route == ItemRoute::CraftingBase;
+    let crafting_base = match force_base_preset {
+        Some(force) => force && mode != SearchMode::Broad,
+        None => mode != SearchMode::Broad && route == ItemRoute::CraftingBase,
+    };
     let has_any_tier = item
         .mods
         .iter()
@@ -846,6 +958,8 @@ fn build_default_rows(
                     affix_tag: None,
                     extra_stats: Vec::new(),
                     mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
                 });
                 row_tiers.push(None);
             }
@@ -863,6 +977,8 @@ fn build_default_rows(
                     affix_tag: None,
                     extra_stats: Vec::new(),
                     mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
                 });
                 row_tiers.push(None);
             }
@@ -900,6 +1016,8 @@ fn build_default_rows(
                 affix_tag: None,
                 extra_stats: Vec::new(),
                 mod_name: None,
+                inverted: false,
+                roll_bounds: None,
             });
             row_tiers.push(None);
         };
@@ -935,6 +1053,75 @@ fn build_default_rows(
         }
     }
 
+    // Editable, Q20-normalized armour defense rows (excluded for CraftingBase & Uniques).
+    let (mut emitted_ar, mut emitted_ev, mut emitted_es) = (false, false, false);
+    if !crafting_base {
+        if let Some(ap) = item.armour_props.as_ref() {
+            let q20_ar = ap.q20_ar(item.quality, item.corrupted).unwrap_or(0.0);
+            let q20_ev = ap.q20_ev(item.quality, item.corrupted).unwrap_or(0.0);
+            let q20_es = ap.q20_es(item.quality, item.corrupted).unwrap_or(0.0);
+            let (min_ar, min_ev, min_es) = if mode == SearchMode::Narrow {
+                (10.0, 10.0, 10.0)
+            } else {
+                (50.0, 50.0, 30.0)
+            };
+            let mut want_ar = q20_ar >= min_ar;
+            let mut want_ev = q20_ev >= min_ev;
+            let mut want_es = q20_es >= min_es;
+            let above_cnt = (want_ar as u8) + (want_ev as u8) + (want_es as u8);
+            if mode == SearchMode::Broad && above_cnt > 1 {
+                let s_ar = if want_ar { q20_ar } else { 0.0 };
+                let s_ev = if want_ev { q20_ev } else { 0.0 };
+                let s_es = if want_es { q20_es * 2.0 } else { 0.0 };
+                let max_scaled = s_ar.max(s_ev).max(s_es);
+                if want_ar && s_ar < 0.35 * max_scaled {
+                    want_ar = false;
+                }
+                if want_ev && s_ev < 0.35 * max_scaled {
+                    want_ev = false;
+                }
+                if want_es && s_es < 0.35 * max_scaled {
+                    want_es = false;
+                }
+            }
+            let q_tag = if !item.corrupted && item.quality.unwrap_or(0) < 20 {
+                " (Q20)"
+            } else {
+                ""
+            };
+            let mut push_def = |stat_id: &str, name: &str, val: f64| {
+                rows.push(FilterRow {
+                    stat_id: stat_id.to_string(),
+                    label: format!("{}{}", name, q_tag),
+                    value: val.round(),
+                    min: Some(round_human_breakpoint(val, pct, mode == SearchMode::Narrow)),
+                    max: None,
+                    option: None,
+                    enabled: true,
+                    kind: "equip".to_string(),
+                    affix_tag: None,
+                    extra_stats: Vec::new(),
+                    mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
+                });
+                row_tiers.push(None);
+            };
+            if want_ar {
+                push_def("__ar", "Armour", q20_ar);
+                emitted_ar = true;
+            }
+            if want_ev {
+                push_def("__ev", "Evasion", q20_ev);
+                emitted_ev = true;
+            }
+            if want_es {
+                push_def("__es", "Energy Shield", q20_es);
+                emitted_es = true;
+            }
+        }
+    }
+
     // Standard & Broad collapse resistances and attributes into pseudo totals (when enabled).
     let use_pseudos = allow_pseudo && mode != SearchMode::Narrow && !crafting_base;
     let pseudos = if use_pseudos {
@@ -946,6 +1133,8 @@ fn build_default_rows(
     let mut has_ele_res_pseudo = false;
     let mut has_chaos_res_pseudo = false;
     let mut has_attr_pseudo = false;
+    let mut has_life_pseudo = false;
+    let mut has_mana_pseudo = false;
 
     if use_pseudos {
         let pseudo_max = |v: f64| -> Option<f64> {
@@ -966,6 +1155,8 @@ fn build_default_rows(
                     affix_tag: None,
                     extra_stats: Vec::new(),
                     mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
                 });
                 row_tiers.push(None);
             }
@@ -985,6 +1176,8 @@ fn build_default_rows(
                     affix_tag: None,
                     extra_stats: Vec::new(),
                     mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
                 });
                 row_tiers.push(None);
             }
@@ -1004,8 +1197,77 @@ fn build_default_rows(
                     affix_tag: None,
                     extra_stats: Vec::new(),
                     mod_name: None,
+                    inverted: false,
+                    roll_bounds: None,
                 });
                 row_tiers.push(None);
+            }
+        }
+        // Emit pseudo Life/Mana only when BOTH flat Life/Mana and Str/Int contribute.
+        let flat_life_only: f64 = item
+            .mods
+            .iter()
+            .filter_map(|m| {
+                let l = m.text.to_ascii_lowercase();
+                (l.contains("to maximum life") && !l.contains('%'))
+                    .then(|| m.values.first().copied())
+                    .flatten()
+            })
+            .sum();
+        if let Some(id) = &stats.pseudo.life {
+            if let Some(&v) = pseudos.get(id) {
+                if flat_life_only > 0.0 && v > flat_life_only + 0.5 {
+                    has_life_pseudo = true;
+                    rows.push(FilterRow {
+                        stat_id: id.clone(),
+                        label: "+# total maximum Life".to_string(),
+                        value: v,
+                        min: Some(round_human_breakpoint(v, pct, false)),
+                        max: pseudo_max(v),
+                        option: None,
+                        enabled: true,
+                        kind: "pseudo".to_string(),
+                        affix_tag: None,
+                        extra_stats: Vec::new(),
+                        mod_name: None,
+                        inverted: false,
+                        roll_bounds: None,
+                    });
+                    row_tiers.push(None);
+                }
+            }
+        }
+        let flat_mana_only: f64 = item
+            .mods
+            .iter()
+            .filter_map(|m| {
+                let l = m.text.to_ascii_lowercase();
+                (l.contains("to maximum mana") && !l.contains('%'))
+                    .then(|| m.values.first().copied())
+                    .flatten()
+            })
+            .sum();
+        if let Some(id) = &stats.pseudo.mana {
+            if let Some(&v) = pseudos.get(id) {
+                if flat_mana_only > 0.0 && v > flat_mana_only + 0.5 {
+                    has_mana_pseudo = true;
+                    rows.push(FilterRow {
+                        stat_id: id.clone(),
+                        label: "+# total maximum Mana".to_string(),
+                        value: v,
+                        min: Some(round_human_breakpoint(v, pct, false)),
+                        max: pseudo_max(v),
+                        option: None,
+                        enabled: true,
+                        kind: "pseudo".to_string(),
+                        affix_tag: None,
+                        extra_stats: Vec::new(),
+                        mod_name: None,
+                        inverted: false,
+                        roll_bounds: None,
+                    });
+                    row_tiers.push(None);
+                }
             }
         }
     }
@@ -1037,6 +1299,8 @@ fn build_default_rows(
             max: Option<f64>,
             option: Option<Value>,
             enabled: bool,
+            inverted: bool,
+            roll_bounds: Option<(f64, f64)>,
         }
 
         let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
@@ -1044,10 +1308,10 @@ fn build_default_rows(
         for (sm, line_text, line_ranges) in
             stats.match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
         {
-            // Skip individual resistance/attribute lines if collapsed into a pseudo total.
+            // Skip individual resistance/attribute/life/mana lines if collapsed into a pseudo total.
             if use_pseudos {
+                let low = line_text.to_ascii_lowercase();
                 if let Some(grp) = stats.is_pseudo_covered_line(&line_text) {
-                    let low = line_text.to_ascii_lowercase();
                     if grp == PseudoGroup::Resistance
                         && ((low.contains("chaos") && has_chaos_res_pseudo)
                             || (!low.contains("chaos") && has_ele_res_pseudo))
@@ -1057,6 +1321,12 @@ fn build_default_rows(
                     if grp == PseudoGroup::Attribute && has_attr_pseudo {
                         continue;
                     }
+                }
+                if has_life_pseudo && low.contains("to maximum life") && !low.contains('%') {
+                    continue;
+                }
+                if has_mana_pseudo && low.contains("to maximum mana") && !low.contains('%') {
+                    continue;
                 }
             }
 
@@ -1077,11 +1347,10 @@ fn build_default_rows(
                     m.tier,
                     val,
                 );
-            let skip_local_armour = mode == SearchMode::Standard
+            let skip_local_armour = matches!(mode, SearchMode::Standard | SearchMode::Broad)
                 && !crafting_base
                 && m.kind != ModKind::Implicit
-                && has_standard_armour_def_filter(item)
-                && is_redundant_local_armour_mod(&sm.text);
+                && is_redundant_local_armour_mod(&sm.text, emitted_ar, emitted_ev, emitted_es);
             let off_archetype = is_off_archetype_mod(archetype, &line_text);
             let enabled = if is_anoint {
                 false
@@ -1115,7 +1384,11 @@ fn build_default_rows(
                             && !skip_local_armour
                     }
                     SearchMode::Broad => {
-                        !junk && !off_archetype && !skip_local_weapon && m.kind != ModKind::Implicit
+                        !junk
+                            && !off_archetype
+                            && !skip_local_weapon
+                            && !skip_local_armour
+                            && m.kind != ModKind::Implicit
                     }
                 }
             };
@@ -1190,6 +1463,8 @@ fn build_default_rows(
                 (Some(min_v), max_v)
             };
 
+            let bounds = (line_ranges.len() == 1 && line_ranges[0].1 > line_ranges[0].0)
+                .then(|| line_ranges[0]);
             comps.push(MatchedComp {
                 stat_id: sm.id,
                 label: line_text,
@@ -1198,6 +1473,8 @@ fn build_default_rows(
                 max,
                 option: sm.option,
                 enabled,
+                inverted: sm.inverted,
+                roll_bounds: bounds,
             });
         }
 
@@ -1240,6 +1517,8 @@ fn build_default_rows(
                 affix_tag: tag,
                 extra_stats,
                 mod_name: m.mod_name.clone(),
+                inverted: first.inverted,
+                roll_bounds: first.roll_bounds,
             });
             row_tiers.push(m.tier);
             continue;
@@ -1276,6 +1555,8 @@ fn build_default_rows(
                                 affix_tag: d_tag.clone(),
                                 extra_stats: Vec::new(),
                                 mod_name: d_name.clone(),
+                                inverted: false,
+                                roll_bounds: None,
                             });
                             row_tiers.push(d_tier);
                         }
@@ -1318,6 +1599,8 @@ fn build_default_rows(
                 affix_tag: tag.clone(),
                 extra_stats: Vec::new(),
                 mod_name: m.mod_name.clone(),
+                inverted: c.inverted,
+                roll_bounds: c.roll_bounds,
             });
             row_tiers.push(m.tier);
         }
@@ -1421,6 +1704,33 @@ fn build_default_rows(
     }
 
     rows
+}
+
+/// Returns mod lines that could not be mapped to any Trade2 stat ID (for UI warning banners).
+pub fn find_unmatched_mods(item: &ParsedItem, stats: &StatDb) -> Vec<String> {
+    if matches!(item.rarity, Rarity::Currency | Rarity::Gem) {
+        return Vec::new();
+    }
+    let crafting_base = classify_item(item) == ItemRoute::CraftingBase;
+    let mut out = Vec::new();
+    for m in &item.mods {
+        if m.kind == ModKind::Rune || m.kind == ModKind::Enchant {
+            continue;
+        }
+        let prefer_explicit = !crafting_base || m.kind == ModKind::Crafted;
+        if stats
+            .match_mod_all_prefer_explicit(m, &item.item_class, prefer_explicit)
+            .is_empty()
+        {
+            for line in m.text.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !(t.starts_with('(') && t.ends_with(')')) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn primary_value(values: &[f64]) -> f64 {

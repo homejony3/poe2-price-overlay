@@ -3,11 +3,13 @@ use crate::win;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+static CLIP_RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Parses human-friendly hotkey strings such as `"Alt+E"` or `"Ctrl+Shift+P"` into `HotKey`.
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
@@ -111,6 +113,8 @@ pub fn spawn_hotkey_thread(
                 (None, false)
             };
 
+            let press_cursor_x = win::cursor_pos().0;
+            let my_clip_gen = CLIP_RESTORE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             let from_poe2 = target_poe2.is_some();
             let mut old_clip: Option<String> = None;
 
@@ -121,7 +125,8 @@ pub fn spawn_hotkey_thread(
                     win::focus_window(poe2_hwnd);
                     thread::sleep(Duration::from_millis(35));
                 }
-                old_clip = win::read_clipboard_retry();
+                // Never save stale PoE item text for restoration.
+                old_clip = win::read_clipboard_retry().filter(|c| !win::is_poe_item_text(c));
                 let seq_before = win::clipboard_seq();
                 thread::sleep(Duration::from_millis(12));
                 win::send_ctrl_alt_c();
@@ -168,8 +173,11 @@ pub fn spawn_hotkey_thread(
                     game_hwnd: target_poe2,
                 });
             } else {
+                let elevated = target_poe2.is_some_and(win::is_target_elevated_above_us);
                 let _ = tx.send(AppEvent::Toast(
-                    if from_poe2 {
+                    if elevated {
+                        "PoE 2 is running as Administrator — restart overlay as Admin to price-check"
+                    } else if from_poe2 {
                         "No item under cursor"
                     } else {
                         "Clipboard does not contain a PoE2 item"
@@ -179,14 +187,17 @@ pub fn spawn_hotkey_thread(
             }
 
             let (w, h) = win::overlay_size_logical();
-            win::show_overlay_top_left(overlay_hwnd, w, h);
+            win::show_overlay_smart(overlay_hwnd, w, h, press_cursor_x);
             ctx.request_repaint();
 
             if from_poe2 && restore_clipboard.load(Ordering::Relaxed) {
                 if let Some(prev) = old_clip {
                     thread::spawn(move || {
                         thread::sleep(Duration::from_millis(250));
-                        win::write_clipboard_retry(&prev);
+                        // Guard against rapid price-checks clobbering a newer clipboard copy.
+                        if CLIP_RESTORE_GEN.load(Ordering::SeqCst) == my_clip_gen {
+                            win::write_clipboard_retry(&prev);
+                        }
                     });
                 }
             }

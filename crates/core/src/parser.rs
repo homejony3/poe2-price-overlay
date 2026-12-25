@@ -51,6 +51,7 @@ pub fn parse_item_text(raw: &str) -> Result<ParsedItem, ParseError> {
 pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<ParsedItem, ParseError> {
     let normalized = raw
         .trim_start_matches('\u{feff}')
+        .replace('\u{200b}', "")
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let trimmed = normalized.trim();
@@ -116,6 +117,9 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     let mut stack_size = None;
     let mut gem_level = None;
     let mut map_tier = None;
+    let mut area_level = None;
+    let mut map_iir = None;
+    let mut map_packsize = None;
     let mut requirements = Requirements::default();
     let mut weapon = WeaponProps::default();
     let mut armour = ArmourProps::default();
@@ -256,6 +260,9 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     &mut stack_size,
                     &mut gem_level,
                     &mut map_tier,
+                    &mut area_level,
+                    &mut map_iir,
+                    &mut map_packsize,
                     &mut weapon,
                     &mut armour,
                     &rarity,
@@ -287,6 +294,11 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                 continue;
             }
 
+            // Skip pure parenthetical reminder lines from Ctrl+Alt+C payloads.
+            let sl_trim = stripped_line.trim();
+            if sl_trim.starts_with('(') && sl_trim.ends_with(')') && sl_trim.len() > 2 {
+                continue;
+            }
             if !stripped_line.is_empty() {
                 if active_header.is_some() {
                     pending_lines.push((stripped_line, suffix_kind));
@@ -345,6 +357,9 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         stack_size,
         gem_level,
         map_tier,
+        area_level,
+        map_iir,
+        map_packsize,
         requirements,
         weapon_props,
         armour_props,
@@ -581,7 +596,11 @@ fn build_mod(
     cleaned.push_str(&raw_text[last..]);
 
     // Remove stray `(unscalable value)` or similar parenthetical markers from values? Keep mod text clean.
-    let text = cleaned.trim().to_string();
+    let text = cleaned
+        .replace(" (unscalable value)", "")
+        .replace("(unscalable value)", "")
+        .trim()
+        .to_string();
     let values: Vec<f64> = RE_NUMBER
         .captures_iter(&text)
         .filter_map(|c| c.get(1)?.as_str().parse::<f64>().ok())
@@ -653,6 +672,9 @@ fn try_parse_property(
     stack_size: &mut Option<(u32, u32)>,
     gem_level: &mut Option<u32>,
     map_tier: &mut Option<u32>,
+    area_level: &mut Option<u32>,
+    map_iir: &mut Option<u32>,
+    map_packsize: &mut Option<u32>,
     weapon: &mut WeaponProps,
     armour: &mut ArmourProps,
     rarity: &Rarity,
@@ -696,6 +718,20 @@ fn try_parse_property(
     }
     if let Some(cap) = RE_MAP_TIER.captures(line) {
         *map_tier = cap.get(1).and_then(|m| m.as_str().parse().ok());
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("Area Level:") {
+        *area_level = parse_first_u32(rest);
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("Item Rarity:") {
+        if map_tier.is_some() || line.contains('%') {
+            *map_iir = parse_first_u32(rest);
+            return true;
+        }
+    }
+    if let Some(rest) = line.strip_prefix("Monster Pack Size:") {
+        *map_packsize = parse_first_u32(rest);
         return true;
     }
     if *rarity == Rarity::Gem {

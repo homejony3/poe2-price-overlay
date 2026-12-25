@@ -130,19 +130,25 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
         })
         .filter_map(|m| m.values.first().copied())
         .sum();
-    let existing_local_def_pct: f64 = item
-        .mods
-        .iter()
-        .filter(|m| {
-            m.kind != ModKind::Rune && {
-                let l = m.text.to_ascii_lowercase();
-                l.contains("increased armour")
-                    || l.contains("increased evasion")
-                    || l.contains("increased energy shield")
-            }
-        })
-        .filter_map(|m| m.values.first().copied())
-        .sum();
+    let mut existing_ar_pct = 0.0;
+    let mut existing_ev_pct = 0.0;
+    let mut existing_es_pct = 0.0;
+    for m in &item.mods {
+        if m.kind == ModKind::Rune {
+            continue;
+        }
+        let l = m.text.to_ascii_lowercase();
+        let v = m.values.first().copied().unwrap_or(0.0);
+        if l.contains("increased armour") {
+            existing_ar_pct += v;
+        }
+        if l.contains("increased evasion") {
+            existing_ev_pct += v;
+        }
+        if l.contains("increased energy shield") {
+            existing_es_pct += v;
+        }
+    }
 
     let (q20_pdps, q20_edps, q20_dps) = if let Some(ref wp) = item.weapon_props {
         let mut pdps = wp.q20_pdps(item.quality, item.corrupted);
@@ -166,10 +172,10 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
         (None, None, None)
     };
 
-    let def_strip = |raw: Option<f64>| {
+    let def_strip = |raw: Option<f64>, existing_pct: f64| {
         raw.map(|v| {
             if stripped_local_def_pct > 0.0 {
-                let base_mult = 1.0 + existing_local_def_pct / 100.0;
+                let base_mult = 1.0 + existing_pct / 100.0;
                 let with_rune_mult = base_mult + stripped_local_def_pct / 100.0;
                 v * (base_mult / with_rune_mult)
             } else {
@@ -180,9 +186,9 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
 
     let (q20_ar, q20_ev, q20_es) = if let Some(ref ap) = item.armour_props {
         (
-            def_strip(ap.q20_ar(item.quality, item.corrupted)),
-            def_strip(ap.q20_ev(item.quality, item.corrupted)),
-            def_strip(ap.q20_es(item.quality, item.corrupted)),
+            def_strip(ap.q20_ar(item.quality, item.corrupted), existing_ar_pct),
+            def_strip(ap.q20_ev(item.quality, item.corrupted), existing_ev_pct),
+            def_strip(ap.q20_es(item.quality, item.corrupted), existing_es_pct),
         )
     } else {
         (None, None, None)

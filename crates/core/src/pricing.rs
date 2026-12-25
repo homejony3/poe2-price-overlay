@@ -14,7 +14,7 @@ use crate::query::{
 };
 use crate::ratelimit::RateLimitStatus;
 use crate::stats::StatDb;
-use crate::trade::{BuyoutKind, Listing, TradeClient};
+use crate::trade::{BuyoutKind, Listing, TradeClient, TradeError};
 use crate::velocity::{apply_velocity_adjustment, VelocitySignal, VelocityTracker};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,32 @@ impl Default for PriceThresholds {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloorSubsetResult {
+    pub dropped_label: String,
+    pub floor_ex: f64,
+    pub median_ex: f64,
+    pub n_used: usize,
+    pub trade_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloorBracket {
+    pub best_floor_ex: f64,
+    pub best_dropped_label: String,
+    pub best_n_used: usize,
+    pub best_trade_url: Option<String>,
+    pub subsets_tested: usize,
+    pub subsets: Vec<FloorSubsetResult>,
+    pub stopped_for_rate_limit: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FloorSubsetCandidate {
+    pub dropped_label: String,
+    pub filters: Vec<FilterRow>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PriceResult {
     pub item: ParsedItem,
@@ -79,12 +105,18 @@ pub struct PriceResult {
     pub query_json: Option<Value>,
     pub trade_url: Option<String>,
     pub search_total: usize,
+    pub search_inexact: bool,
+    pub unknown_mods: Vec<String>,
     pub recommendation: String,
     pub triage: TriageReport,
     pub socketable_value_ex: f64,
     pub velocity: VelocitySignal,
     pub ml_estimate: Option<(f64, f64, f64, usize)>,
+    pub ml_drivers: Vec<(String, f64)>,
     pub used_thin_market_ml: bool,
+    pub fallback_note: Option<String>,
+    pub used_offline_fallback: bool,
+    pub floor_bracket: Option<FloorBracket>,
     pub error: Option<String>,
 }
 
@@ -216,6 +248,10 @@ impl PriceEngine {
         out.filters = filters.to_vec();
         out.recommendation = rec;
         out.used_thin_market_ml = false;
+        out.floor_bracket = None;
+        if instant_buyout_only {
+            out.used_offline_fallback = false;
+        }
         out.source = PriceSource::Trade;
         out.error = None;
         out
@@ -274,13 +310,16 @@ impl PriceEngine {
         let cfg = cfg_override.unwrap_or(&self.search_config);
         let user_norm = normalize_user_item(item, &ninja_snap);
         let meta = self.meta_context_for(item, &ninja_snap);
-        let (filters, item_stat_vec, pseudos, slot, feat) = {
+        let (query_json, filters, unknown_mods, item_stat_vec, pseudos, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
-            let (_q, f) = build_query_with_meta(item, &db, mode, cfg, None, Some(&meta));
+            let (q, f) = build_query_with_meta(item, &db, mode, cfg, None, Some(&meta));
+            let um = crate::query::find_unmatched_mods(item, &db);
             let (sv, ps) = extract_item_features(item, &db);
             let (sl, ft) = extract_slot_features(item, &user_norm, &ps, &db);
-            (f, sv, ps, sl, ft)
+            (q, f, um, sv, ps, sl, ft)
         };
+        let instant_trade_url = (!item.is_ninja_candidate())
+            .then(|| TradeClient::trade_query_url(&self.league, &query_json));
         let velocity = self
             .velocity
             .read()
@@ -327,27 +366,34 @@ impl PriceEngine {
                 live_filters: Vec::new(),
                 pool_matched: 0,
                 filters,
-                query_json: None,
-                trade_url: None,
+                query_json: Some(query_json),
+                trade_url: instant_trade_url,
                 search_total: 0,
+                search_inexact: false,
+                unknown_mods,
                 recommendation: rec,
                 triage,
                 socketable_value_ex: user_norm.socketable_value_ex,
                 velocity,
                 ml_estimate: None,
+                ml_drivers: Vec::new(),
                 used_thin_market_ml: false,
+                fallback_note: None,
+                used_offline_fallback: false,
+                floor_bracket: None,
                 error: None,
             };
         }
 
         let is_gear_ml = item.rarity.is_gear() && slot != crate::ml::SlotGroup::Other;
-        let ml_estimate = if is_gear_ml {
-            self.ml
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .predict(&self.league, slot, &feat)
+        let (ml_estimate, ml_drivers) = if is_gear_ml {
+            let mg = self.ml.read().unwrap_or_else(|e| e.into_inner());
+            (
+                mg.predict(&self.league, slot, &feat),
+                mg.explain(&self.league, slot, &feat),
+            )
         } else {
-            None
+            (None, Vec::new())
         };
 
         let mut est = if let Some((q25, q50, q75, n)) = ml_estimate.filter(|m| m.3 >= 15) {
@@ -395,15 +441,21 @@ impl PriceEngine {
             live_filters: Vec::new(),
             pool_matched: 0,
             filters,
-            query_json: None,
-            trade_url: None,
+            query_json: Some(query_json),
+            trade_url: instant_trade_url,
             search_total: 0,
+            search_inexact: false,
+            unknown_mods,
             recommendation: rec,
             triage,
             socketable_value_ex: user_norm.socketable_value_ex,
             velocity,
             ml_estimate,
+            ml_drivers,
             used_thin_market_ml: false,
+            fallback_note: None,
+            used_offline_fallback: false,
+            floor_bracket: None,
             error: None,
         }
     }
@@ -469,6 +521,8 @@ impl PriceEngine {
             query_json: None,
             trade_url: None,
             search_total: 0,
+            search_inexact: false,
+            unknown_mods: Vec::new(),
             recommendation: rec,
             triage: triage_item(item),
             socketable_value_ex: 0.0,
@@ -478,7 +532,11 @@ impl PriceEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .velocity_for_item(item, &self.league, ninja_snap, Utc::now()),
             ml_estimate: None,
+            ml_drivers: Vec::new(),
             used_thin_market_ml: false,
+            fallback_note: None,
+            used_offline_fallback: false,
+            floor_bracket: None,
             error: None,
         })
     }
@@ -624,6 +682,288 @@ impl PriceEngine {
         (relaxed != current).then_some(relaxed)
     }
 
+    /// Computes relaxed fallback filters (drop non-discrete max caps) and status (`securable` -> `any`).
+    pub fn build_thin_market_fallback(
+        filters: &[FilterRow],
+        cfg: &SearchConfig,
+    ) -> Option<(Vec<FilterRow>, SearchConfig, String, bool)> {
+        let mut fb_filters: Vec<FilterRow> = filters
+            .iter()
+            .map(|f| {
+                let mut c = f.clone();
+                if c.enabled {
+                    if !is_discrete_tier_stat(&c.label) {
+                        c.max = None;
+                    }
+                    for es in &mut c.extra_stats {
+                        if !is_discrete_tier_stat(&es.label) {
+                            es.max = None;
+                        }
+                    }
+                }
+                c
+            })
+            .collect();
+        let mut fb_cfg = cfg.clone();
+        let cur_status = cfg.listing_status.trim();
+        let widened_offline = cur_status.is_empty() || cur_status.eq_ignore_ascii_case("securable");
+        if widened_offline {
+            fb_cfg.listing_status = "any".to_string();
+            // Avoid dragging months-old dead listings into offline fallback comps.
+            if fb_cfg.indexed.is_none() {
+                fb_cfg.indexed = Some("2weeks".to_string());
+            }
+        }
+        let dropped_max = fb_filters != filters;
+        if !dropped_max && !widened_offline {
+            return None;
+        }
+        let label = match (dropped_max, widened_offline) {
+            (true, true) => "Max relaxed + offline",
+            (false, true) => "Includes offline",
+            (true, false) => "Max caps relaxed",
+            (false, false) => unreachable!(),
+        };
+        // Avoid unused mut warning when dropped_max is false.
+        if !dropped_max {
+            fb_filters = filters.to_vec();
+        }
+        Some((fb_filters, fb_cfg, label.to_string(), widened_offline))
+    }
+
+    /// Builds up to 3 Leave-One-Out subset candidates ordered weakest-dropped first.
+    pub fn build_floor_subsets(
+        item: &ParsedItem,
+        current: &[FilterRow],
+    ) -> Vec<FloorSubsetCandidate> {
+        let base_filters: Vec<FilterRow> = current
+            .iter()
+            .map(|f| {
+                let mut c = f.clone();
+                if c.enabled {
+                    if !is_discrete_tier_stat(&c.label) {
+                        c.max = None;
+                    }
+                    for es in &mut c.extra_stats {
+                        if !is_discrete_tier_stat(&es.label) {
+                            es.max = None;
+                        }
+                    }
+                }
+                c
+            })
+            .collect();
+
+        let crafting_base = triage_item(item).route == ItemRoute::CraftingBase;
+        let has_valid_rows = |fs: &[FilterRow]| {
+            fs.iter().any(|r| r.enabled) || (crafting_base && !item.base_type.is_empty())
+        };
+        let short_label = |label: &str| -> String {
+            let line = label.lines().next().unwrap_or(label).trim();
+            if line.chars().count() > 42 {
+                let mut s: String = line.chars().take(41).collect();
+                s.push('…');
+                s
+            } else {
+                line.to_string()
+            }
+        };
+
+        let mut droppables: Vec<usize> = base_filters
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.enabled && f.kind != "equip" && f.kind != "implicit")
+            .map(|(i, _)| i)
+            .collect();
+        if droppables.len() < 2 {
+            let imps: Vec<usize> = base_filters
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.enabled && f.kind == "implicit")
+                .map(|(i, _)| i)
+                .collect();
+            droppables.extend(imps);
+        }
+
+        let mut out = Vec::new();
+        if droppables.len() >= 2 {
+            droppables.sort_by(|&a, &b| {
+                let wa = slot_mod_weight(&item.item_class, &base_filters[a].label, &base_filters[a].stat_id);
+                let wb = slot_mod_weight(&item.item_class, &base_filters[b].label, &base_filters[b].stat_id);
+                wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for drop_i in droppables.into_iter().take(3) {
+                let mut fs = base_filters.clone();
+                let lbl = short_label(&fs[drop_i].label);
+                fs[drop_i].enabled = false;
+                if has_valid_rows(&fs) {
+                    out.push(FloorSubsetCandidate {
+                        dropped_label: lbl,
+                        filters: fs,
+                    });
+                }
+            }
+        } else if droppables.len() == 1 {
+            let equip_idxs: Vec<usize> = base_filters
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.enabled && f.kind == "equip")
+                .map(|(i, _)| i)
+                .collect();
+            if !equip_idxs.is_empty() {
+                let drop_i = droppables[0];
+                let mut chassis = base_filters.clone();
+                let mod_lbl = short_label(&chassis[drop_i].label);
+                chassis[drop_i].enabled = false;
+                if has_valid_rows(&chassis) {
+                    out.push(FloorSubsetCandidate {
+                        dropped_label: mod_lbl,
+                        filters: chassis,
+                    });
+                }
+                let mut mod_only = base_filters.clone();
+                let eq_names: Vec<String> = equip_idxs
+                    .iter()
+                    .map(|&i| short_label(&mod_only[i].label))
+                    .collect();
+                for i in equip_idxs {
+                    mod_only[i].enabled = false;
+                }
+                if has_valid_rows(&mod_only) {
+                    out.push(FloorSubsetCandidate {
+                        dropped_label: eq_names.join(" + "),
+                        filters: mod_only,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs user-triggered Leave-One-Out floor bracketing (up to 3 searches, rate-limit gated).
+    pub async fn find_floor_bracket(
+        &self,
+        item: ParsedItem,
+        mode: SearchMode,
+        current_filters: Vec<FilterRow>,
+        cfg_override: Option<SearchConfig>,
+    ) -> Result<Option<FloorBracket>, String> {
+        let candidates = Self::build_floor_subsets(&item, &current_filters);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let user_norm = normalize_user_item(&item, &ninja_snap);
+        let meta = self.meta_context_for(&item, &ninja_snap);
+        let cfg = cfg_override.unwrap_or_else(|| self.search_config.clone());
+        let now = Utc::now();
+
+        let mut subsets = Vec::new();
+        let mut subsets_tested = 0usize;
+        let mut stopped_for_rate_limit = false;
+
+        for (idx, cand) in candidates.into_iter().take(3).enumerate() {
+            let need = if idx == 0 { 1 } else { 2 };
+            if self.trade.search_spare_tokens() < need || self.trade.fetch_spare_tokens() < need {
+                stopped_for_rate_limit = true;
+                break;
+            }
+            let q = {
+                let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
+                let (q, _) =
+                    build_query_with_meta(&item, &db, mode, &cfg, Some(cand.filters), Some(&meta));
+                q
+            };
+            subsets_tested += 1;
+            match self
+                .trade
+                .search_and_fetch_with_ttl(
+                    &self.league,
+                    &q,
+                    10,
+                    &ninja_snap,
+                    Duration::from_secs(300),
+                )
+                .await
+            {
+                Ok((search, mut listings)) => {
+                    for l in &mut listings {
+                        normalize_listing_price(l, &ninja_snap);
+                        let (sim, diff) = score_listing_similarity(&item, l);
+                        l.similarity_score = sim as f32;
+                        l.diff_summary = diff;
+                    }
+                    let samples: Vec<ListingSample> = listings
+                        .iter()
+                        .map(|l| ListingSample {
+                            price_ex: l.adjusted_price_ex.or(l.price_ex),
+                            indexed: l.indexed,
+                            account: l.account.clone(),
+                            buyout_kind: l.buyout_kind,
+                            similarity_weight: l.similarity_score as f64,
+                        })
+                        .collect();
+                    let sub_est = estimate(&samples, now);
+                    if sub_est.n_used >= 2 && sub_est.list_price_ex > 0.0 {
+                        let mut floor_ex = if sub_est.fair_low_ex > 0.0 {
+                            sub_est.fair_low_ex.min(sub_est.list_price_ex)
+                        } else {
+                            sub_est.list_price_ex
+                        };
+                        let mut median_ex = sub_est.list_price_ex;
+                        if user_norm.socketable_value_ex > 0.0 {
+                            floor_ex += user_norm.socketable_value_ex;
+                            median_ex += user_norm.socketable_value_ex;
+                        }
+                        let trade_url = (!search.id.is_empty())
+                            .then(|| TradeClient::trade_url(&self.league, &search.id));
+                        subsets.push(FloorSubsetResult {
+                            dropped_label: cand.dropped_label,
+                            floor_ex,
+                            median_ex,
+                            n_used: sub_est.n_used,
+                            trade_url,
+                        });
+                    }
+                }
+                Err(TradeError::RateLimited(_)) => {
+                    stopped_for_rate_limit = true;
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+
+        if subsets.is_empty() {
+            return Ok(None);
+        }
+        subsets.sort_by(|a, b| {
+            b.floor_ex
+                .partial_cmp(&a.floor_ex)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let best = subsets
+            .iter()
+            .filter(|s| s.n_used >= 3)
+            .max_by(|a, b| {
+                a.floor_ex
+                    .partial_cmp(&b.floor_ex)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(&subsets[0])
+            .clone();
+
+        Ok(Some(FloorBracket {
+            best_floor_ex: best.floor_ex,
+            best_dropped_label: best.dropped_label,
+            best_n_used: best.n_used,
+            best_trade_url: best.trade_url,
+            subsets_tested,
+            subsets,
+            stopped_for_rate_limit,
+        }))
+    }
+
     /// Runs an explicit on-demand fractured-base floor check (1 search).
     pub async fn check_fractured_floor_only(
         &self,
@@ -746,22 +1086,24 @@ impl PriceEngine {
         let user_norm = normalize_user_item(&item, ninja_snap);
         let meta = self.meta_context_for(&item, ninja_snap);
         let has_overrides = overrides.is_some();
-        let (query_json, filters, item_stat_vec, slot, feat) = {
+        let (mut query_json, mut filters, unknown_mods, item_stat_vec, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
             let (q, f) = build_query_with_meta(&item, &db, mode, cfg, overrides, Some(&meta));
+            let um = crate::query::find_unmatched_mods(&item, &db);
             let (sv, ps) = extract_item_features(&item, &db);
             let (sl, ft) = extract_slot_features(&item, &user_norm, &ps, &db);
-            (q, f, sv, sl, ft)
+            (q, f, um, sv, sl, ft)
         };
 
         let is_gear_ml = item.rarity.is_gear() && slot != crate::ml::SlotGroup::Other;
-        let ml_estimate = if is_gear_ml {
-            self.ml
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .predict(&self.league, slot, &feat)
+        let (ml_estimate, ml_drivers) = if is_gear_ml {
+            let mg = self.ml.read().unwrap_or_else(|e| e.into_inner());
+            (
+                mg.predict(&self.league, slot, &feat),
+                mg.explain(&self.league, slot, &feat),
+            )
         } else {
-            None
+            (None, Vec::new())
         };
         let velocity = self
             .velocity
@@ -798,8 +1140,8 @@ impl PriceEngine {
             .search_and_fetch_with_ttl(&self.league, &query_json, fetch_limit, ninja_snap, cache_ttl)
             .await
         {
-            Ok((search, mut listings)) => {
-                let trade_url = if search.id.is_empty() {
+            Ok((mut search, mut listings)) => {
+                let mut trade_url = if search.id.is_empty() {
                     None
                 } else {
                     Some(TradeClient::trade_url(&self.league, &search.id))
@@ -871,6 +1213,114 @@ impl PriceEngine {
                                     "Hedonic comp-adjusted ({:+.0}% vs raw comps)",
                                     pct_shift
                                 ));
+                            }
+                        }
+                    }
+                }
+
+                // Smart thin-market auto-fallback (at most once, rate-limit gated).
+                let mut fallback_note: Option<String> = None;
+                let mut used_offline_fallback = false;
+                if (item.rarity.is_gear() || item.rarity == Rarity::Unique)
+                    && est.n_used < 3
+                    && self.trade.search_spare_tokens() >= 2
+                    && self.trade.fetch_spare_tokens() >= 2
+                {
+                    if let Some((fb_filters, fb_cfg, fb_label, widened_offline)) =
+                        Self::build_thin_market_fallback(&filters, cfg)
+                    {
+                        let fb_query = {
+                            let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
+                            let (q, _) = build_query_with_meta(
+                                &item,
+                                &db,
+                                mode,
+                                &fb_cfg,
+                                Some(fb_filters.clone()),
+                                Some(&meta),
+                            );
+                            q
+                        };
+                        if let Ok((fb_search, mut fb_listings)) = self
+                            .trade
+                            .search_and_fetch_with_ttl(
+                                &self.league,
+                                &fb_query,
+                                fetch_limit,
+                                ninja_snap,
+                                cache_ttl,
+                            )
+                            .await
+                        {
+                            for l in &mut fb_listings {
+                                normalize_listing_price(l, ninja_snap);
+                                let (sim, diff) = score_listing_similarity(&item, l);
+                                l.similarity_score = sim as f32;
+                                l.diff_summary = diff;
+                            }
+                            let mut seen: std::collections::HashSet<String> = listings
+                                .iter()
+                                .filter(|l| !l.listing_id.is_empty())
+                                .map(|l| l.listing_id.clone())
+                                .collect();
+                            let mut merged = listings.clone();
+                            for l in fb_listings {
+                                if l.listing_id.is_empty() || seen.insert(l.listing_id.clone()) {
+                                    merged.push(l);
+                                }
+                            }
+                            let mut fb_samples: Vec<ListingSample> = merged
+                                .iter()
+                                .map(|l| ListingSample {
+                                    price_ex: l.adjusted_price_ex.or(l.price_ex),
+                                    indexed: l.indexed,
+                                    account: l.account.clone(),
+                                    buyout_kind: l.buyout_kind,
+                                    similarity_weight: l.similarity_score as f64,
+                                })
+                                .collect();
+                            if item.rarity.is_gear() && item.rarity != Rarity::Unique && !merged.is_empty() {
+                                let ml_guard = self.ml.read().unwrap_or_else(|e| e.into_inner());
+                                if let Some((g_user, n_ml)) = ml_guard.predict_log(&self.league, slot, &feat) {
+                                    if n_ml >= 40 {
+                                        for (l, s) in merged.iter().zip(fb_samples.iter_mut()) {
+                                            if let Some(p) = s.price_ex.filter(|v| v.is_finite() && *v > 0.0) {
+                                                let (_, feat_l) = extract_listing_features(&item.item_class, l);
+                                                if let Some((g_l, _)) = ml_guard.predict_log(&self.league, slot, &feat_l) {
+                                                    let delta = (g_user - g_l).clamp(-0.30, 0.30);
+                                                    s.price_ex = Some((p * delta.exp()).max(0.1));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let mut fb_est = estimate(&fb_samples, now);
+                            if fb_est.n_used > est.n_used {
+                                let init_n = est.n_used;
+                                if widened_offline {
+                                    if fb_est.confidence == Confidence::High {
+                                        fb_est.confidence = Confidence::Medium;
+                                    }
+                                    fb_est.confidence_pct = fb_est.confidence_pct.min(68);
+                                }
+                                fb_est.notes.insert(
+                                    0,
+                                    format!(
+                                        "Auto-fallback ({}): {} comps (initial: {})",
+                                        fb_label, fb_est.n_used, init_n
+                                    ),
+                                );
+                                est = fb_est;
+                                listings = merged;
+                                filters = fb_filters;
+                                query_json = fb_query;
+                                if !fb_search.id.is_empty() {
+                                    trade_url = Some(TradeClient::trade_url(&self.league, &fb_search.id));
+                                }
+                                search = fb_search;
+                                fallback_note = Some(fb_label);
+                                used_offline_fallback = widened_offline;
                             }
                         }
                     }
@@ -992,15 +1442,21 @@ impl PriceEngine {
                     live_filters,
                     pool_matched,
                     filters,
-                    query_json: Some(query_json),
-                    trade_url,
+                    query_json: Some(query_json.clone()),
+                    trade_url: trade_url.or_else(|| Some(TradeClient::trade_query_url(&self.league, &query_json))),
                     search_total: search.total,
+                    search_inexact: search.inexact,
+                    unknown_mods,
                     recommendation: rec,
                     triage,
                     socketable_value_ex: user_norm.socketable_value_ex,
                     velocity,
                     ml_estimate,
+                    ml_drivers,
                     used_thin_market_ml,
+                    fallback_note,
+                    used_offline_fallback,
+                    floor_bracket: None,
                     error: None,
                 }
             }
@@ -1041,15 +1497,21 @@ impl PriceEngine {
                         live_filters: Vec::new(),
                         pool_matched: 0,
                         filters,
-                        query_json: Some(query_json),
-                        trade_url: None,
+                        query_json: Some(query_json.clone()),
+                        trade_url: Some(TradeClient::trade_query_url(&self.league, &query_json)),
                         search_total: 0,
+                        search_inexact: false,
+                        unknown_mods: unknown_mods.clone(),
                         recommendation: r,
                         triage,
                         socketable_value_ex: user_norm.socketable_value_ex,
                         velocity,
                         ml_estimate,
+                        ml_drivers: ml_drivers.clone(),
                         used_thin_market_ml: false,
+                        fallback_note: None,
+                        used_offline_fallback: false,
+                        floor_bracket: None,
                         error: None,
                     };
                 }
@@ -1088,15 +1550,21 @@ impl PriceEngine {
                     live_filters: Vec::new(),
                     pool_matched: 0,
                     filters,
-                    query_json: Some(query_json),
-                    trade_url: None,
+                    query_json: Some(query_json.clone()),
+                    trade_url: Some(TradeClient::trade_query_url(&self.league, &query_json)),
                     search_total: 0,
+                    search_inexact: false,
+                    unknown_mods,
                     recommendation: rec,
                     triage,
                     socketable_value_ex: user_norm.socketable_value_ex,
                     velocity,
                     ml_estimate,
+                    ml_drivers,
                     used_thin_market_ml: false,
+                    fallback_note: None,
+                    used_offline_fallback: false,
+                    floor_bracket: None,
                     error: Some(err.to_string()),
                 }
             }

@@ -8,11 +8,12 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use global_hotkey::GlobalHotKeyManager;
 use poe2_price_core::{
     app_data_dir, filter_listing_pool, format_price, format_price_market, format_price_short,
-    format_price_short_market, format_price_tooltip, format_range_tooltip,
+    format_price_short_market, format_price_tooltip, format_range_tooltip, has_dual_preset,
     is_magic_or_normal_crafting_base, is_safe_auto_skip_trash, is_safe_auto_skip_unique,
     parse_item_text_with_bases, rarity_label, should_display_chaos, triage_item, BuyoutKind,
-    Confidence, FilterRow, ItemRoute, ParsedItem, PriceEngine, PriceEstimate, PriceResult,
-    PriceSource, Rarity, RateLimitStatus, SearchMode, TradeClient, TriageBadge,
+    Confidence, FilterRow, FloorBracket, ItemRoute, Listing, ParsedItem, PriceEngine,
+    PriceEstimate, PriceResult, PriceSource, Rarity, RateLimitStatus, SearchMode, SellerStatus,
+    TradeClient, TriageBadge,
 };
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -71,6 +72,11 @@ pub enum AppEvent {
     FracturedFloorResult {
         seq: u64,
         estimate: Option<PriceEstimate>,
+    },
+    FloorBracketResult {
+        seq: u64,
+        bracket: Option<FloorBracket>,
+        error: Option<String>,
     },
     FocusTab(Option<Tab>),
     ClearSession,
@@ -139,6 +145,10 @@ pub struct OverlayApp {
     current_mode: SearchMode,
     use_pseudo: bool,
     instant_buyout_only: bool,
+    base_preset_override: Option<bool>,
+    pinned: bool,
+    last_activity_at: Instant,
+    last_ninja_refresh_at: Instant,
     selected_listing_idx: Option<usize>,
     expanded_for_compare: bool,
     pre_compare_width: i32,
@@ -253,6 +263,10 @@ impl OverlayApp {
             current_mode: SearchMode::Standard,
             use_pseudo: true,
             instant_buyout_only,
+            base_preset_override: None,
+            pinned: false,
+            last_activity_at: Instant::now(),
+            last_ninja_refresh_at: Instant::now(),
             selected_listing_idx: None,
             expanded_for_compare: false,
             pre_compare_width,
@@ -467,6 +481,14 @@ impl OverlayApp {
         }
         self.current_seq += 1;
         let seq = self.current_seq;
+        self.last_activity_at = Instant::now();
+        let same_item = self
+            .current_item
+            .as_ref()
+            .is_some_and(|prev| prev.raw_text == item.raw_text);
+        if !same_item {
+            self.base_preset_override = None;
+        }
         self.current_mode = mode;
         self.current_item = Some(item.clone());
         self.selected_listing_idx = None;
@@ -477,6 +499,7 @@ impl OverlayApp {
 
         let mut cfg_override = self.config.search_config();
         cfg_override.use_pseudo = self.use_pseudo;
+        cfg_override.force_base_preset = self.base_preset_override;
         cfg_override.listing_status = if self.instant_buyout_only {
             "securable".to_string()
         } else {
@@ -662,7 +685,7 @@ impl OverlayApp {
                                     result.pool_matched = filter_listing_pool(
                                         &result.listing_pool,
                                         &result.filters,
-                                        self.instant_buyout_only,
+                                        self.instant_buyout_only && !result.used_offline_fallback,
                                     )
                                     .len()
                                     .max(result.listings.len());
@@ -755,6 +778,20 @@ impl OverlayApp {
                         .format("%Y-%m-%d %H:%M UTC")
                         .to_string();
                     if !leagues.is_empty() {
+                        let cur_missing = !leagues.iter().any(|l| l == &self.config.league);
+                        if cur_missing {
+                            let picked = leagues
+                                .iter()
+                                .find(|l| {
+                                    let low = l.to_ascii_lowercase();
+                                    !low.contains("ssf") && !low.contains("ruthless")
+                                })
+                                .unwrap_or(&leagues[0])
+                                .clone();
+                            self.config.league = picked.clone();
+                            let _ = self.config.save();
+                            self.set_toast(format!("Switched league to {}", picked), 4);
+                        }
                         self.available_leagues = leagues;
                     }
                     self.settings_msg = match error {
@@ -826,6 +863,25 @@ impl OverlayApp {
                             }
                         } else {
                             self.set_toast("No fractured base comps found", 3);
+                        }
+                    }
+                }
+                AppEvent::FloorBracketResult {
+                    seq,
+                    bracket,
+                    error,
+                } => {
+                    if seq == self.current_seq {
+                        self.loading = false;
+                        self.active_price_task = None;
+                        if let Some(err) = error {
+                            self.set_toast(err, 4);
+                        } else if let (Some(cur), Some(fb)) =
+                            (self.current_result.as_mut(), bracket)
+                        {
+                            cur.floor_bracket = Some(fb);
+                        } else {
+                            self.set_toast("No subset floor with >= 2 comps found", 3);
                         }
                     }
                 }
@@ -1302,6 +1358,17 @@ impl OverlayApp {
                             ui.add_space(4.0);
                             if theme::segmented_btn(
                                 ui,
+                                if self.pinned { "Pinned" } else { "Pin" },
+                                self.pinned,
+                            )
+                            .on_hover_text("Keep overlay open when clicking outside")
+                            .clicked()
+                            {
+                                self.pinned = !self.pinned;
+                            }
+                            ui.add_space(2.0);
+                            if theme::segmented_btn(
+                                ui,
                                 "History",
                                 self.config.show_history_panel,
                             )
@@ -1310,6 +1377,39 @@ impl OverlayApp {
                             {
                                 self.config.show_history_panel = !self.config.show_history_panel;
                                 let _ = self.config.save();
+                            }
+                        }
+                        if let Some(div_ex) = self.divine_in_ex {
+                            if div_ex >= 5.0 {
+                                ui.add_space(4.0);
+                                let mut cheat = format!("1 Divine = {:.0} Exalted", div_ex);
+                                if let Some(cx) = self.chaos_in_ex.filter(|&c| c > 0.0) {
+                                    cheat.push_str(&format!(" ({:.1} Chaos)", div_ex / cx));
+                                }
+                                cheat.push('\n');
+                                for step in 1..=9 {
+                                    let f = step as f64 / 10.0;
+                                    let ex = div_ex * f;
+                                    if let Some(cx) = self.chaos_in_ex.filter(|&c| c > 0.0) {
+                                        cheat.push_str(&format!(
+                                            "\n{:.1} div = {:.0} ex  ({:.1} c)",
+                                            f,
+                                            ex,
+                                            ex / cx
+                                        ));
+                                    } else {
+                                        cheat.push_str(&format!("\n{:.1} div = {:.0} ex", f, ex));
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    theme::meta_pill(
+                                        ui,
+                                        &format!("1d={:.0}e", div_ex),
+                                        theme::GOLD,
+                                    );
+                                })
+                                .response
+                                .on_hover_text(cheat);
                             }
                         }
                         ui.add_space(4.0);
@@ -1758,6 +1858,12 @@ impl OverlayApp {
 
                 if let Some(item) = item_opt {
                     let r_col = theme::rarity_color(item.rarity);
+                    let has_equip_rows = self.editable_filters.iter().any(|r| r.kind == "equip");
+                    let equip_active = self
+                        .editable_filters
+                        .iter()
+                        .any(|r| r.kind == "equip" && r.enabled);
+                    let mut equip_pill_toggled = false;
                     // Item header card with real game icon slot.
                     theme::gothic_card(ui, r_col.gamma_multiply(0.85), |ui| {
                         ui.set_width(ui.available_width());
@@ -1847,14 +1953,24 @@ impl OverlayApp {
                                                 String::new()
                                             };
                                             let tip = format!(
-                                                "Total DPS: {:.0}{}\nPhysical DPS: {:.0}\nElemental DPS: {:.0}\n(Auto-applied to Trade2 search)",
-                                                q20_dps, q_note, q20_pdps, edps
+                                                "Total DPS: {:.0}{}\nPhysical DPS: {:.0}\nElemental DPS: {:.0}\n{}",
+                                                q20_dps,
+                                                q_note,
+                                                q20_pdps,
+                                                edps,
+                                                if has_equip_rows {
+                                                    "Click to toggle filter on/off (Enter to re-search Trade2)"
+                                                } else {
+                                                    "(Auto-applied to Trade2 search)"
+                                                }
                                             );
-                                            ui.horizontal(|ui| {
-                                                theme::meta_pill(ui, &dps_lbl, theme::STATUS_GOOD);
-                                            })
-                                            .response
-                                            .on_hover_text(tip);
+                                            if draw_equip_toggle_pill(ui, &dps_lbl, has_equip_rows, equip_active)
+                                                .on_hover_text(tip)
+                                                .clicked()
+                                                && has_equip_rows
+                                            {
+                                                equip_pill_toggled = true;
+                                            }
                                         }
                                     }
                                     if item.sanctified {
@@ -1871,6 +1987,54 @@ impl OverlayApp {
                                         theme::meta_pill(ui, &unid_lbl, theme::STATUS_WARN);
                                     }
                                     let triage = triage_item(&item);
+                                    if item.rarity.is_gear() && triage.route != ItemRoute::CraftingBase {
+                                        if let Some(ap) = &item.armour_props {
+                                            let q20_ar = ap.q20_ar(item.quality, item.corrupted).unwrap_or(0.0);
+                                            let q20_ev = ap.q20_ev(item.quality, item.corrupted).unwrap_or(0.0);
+                                            let q20_es = ap.q20_es(item.quality, item.corrupted).unwrap_or(0.0);
+                                            let mut parts = Vec::new();
+                                            let mut tip_lines = Vec::new();
+                                            let show_raw = !item.corrupted && item.quality.unwrap_or(0) < 20;
+                                            if q20_ar >= 50.0 {
+                                                parts.push(format!("AR {:.0}", q20_ar));
+                                                if show_raw {
+                                                    tip_lines.push(format!("Armour: {:.0} (Q20; raw {:.0})", q20_ar, ap.armour.unwrap_or(0.0)));
+                                                } else {
+                                                    tip_lines.push(format!("Armour: {:.0}", q20_ar));
+                                                }
+                                            }
+                                            if q20_ev >= 50.0 {
+                                                parts.push(format!("EV {:.0}", q20_ev));
+                                                if show_raw {
+                                                    tip_lines.push(format!("Evasion: {:.0} (Q20; raw {:.0})", q20_ev, ap.evasion.unwrap_or(0.0)));
+                                                } else {
+                                                    tip_lines.push(format!("Evasion: {:.0}", q20_ev));
+                                                }
+                                            }
+                                            if q20_es >= 30.0 {
+                                                parts.push(format!("ES {:.0}", q20_es));
+                                                if show_raw {
+                                                    tip_lines.push(format!("Energy Shield: {:.0} (Q20; raw {:.0})", q20_es, ap.energy_shield.unwrap_or(0.0)));
+                                                } else {
+                                                    tip_lines.push(format!("Energy Shield: {:.0}", q20_es));
+                                                }
+                                            }
+                                            if !parts.is_empty() {
+                                                tip_lines.push(if has_equip_rows {
+                                                    "Click to toggle filter on/off (Enter to re-search Trade2)".to_string()
+                                                } else {
+                                                    "(Auto-applied to Trade2 search)".to_string()
+                                                });
+                                                if draw_equip_toggle_pill(ui, &parts.join(" · "), has_equip_rows, equip_active)
+                                                    .on_hover_text(tip_lines.join("\n"))
+                                                    .clicked()
+                                                    && has_equip_rows
+                                                {
+                                                    equip_pill_toggled = true;
+                                                }
+                                            }
+                                        }
+                                    }
                                     theme::meta_pill(ui, triage.route.label(), theme::GOLD);
                                     let badge_col = match triage.badge {
                                         TriageBadge::HighPotential => theme::STATUS_GOOD,
@@ -1887,12 +2051,75 @@ impl OverlayApp {
                                     })
                                     .response
                                     .on_hover_text(&triage.reason);
+                                    let lookup_name = item
+                                        .name
+                                        .as_deref()
+                                        .filter(|n| !n.is_empty() && item.rarity == Rarity::Unique)
+                                        .unwrap_or(&item.base_type);
+                                    if !lookup_name.is_empty() {
+                                        let slug = lookup_name.replace(' ', "_");
+                                        if draw_micro_link_btn(ui, "PoE2DB")
+                                            .on_hover_text("Open item page on poe2db.tw")
+                                            .clicked()
+                                        {
+                                            win::open_url_browser(&format!(
+                                                "https://poe2db.tw/us/{}",
+                                                percent_encode_query(&slug)
+                                            ));
+                                        }
+                                        if draw_micro_link_btn(ui, "Wiki")
+                                            .on_hover_text("Open item page on poe2wiki.net")
+                                            .clicked()
+                                        {
+                                            win::open_url_browser(&format!(
+                                                "https://www.poe2wiki.net/wiki/{}",
+                                                percent_encode_query(&slug)
+                                            ));
+                                        }
+                                        if item.rarity.is_gear()
+                                            && !item.corrupted
+                                            && !item.mirrored
+                                            && !item.sanctified
+                                        {
+                                            if draw_micro_link_btn(ui, "CoE2")
+                                                .on_hover_text("Import into Craft of Exile 2")
+                                                .clicked()
+                                            {
+                                                win::open_url_browser(&format!(
+                                                    "https://www.craftofexile.com/?game=poe2&eimport={}",
+                                                    percent_encode_query(&item.raw_text)
+                                                ));
+                                            }
+                                        }
+                                    }
                                 });
                             });
                         });
                     });
 
                     ui.add_space(8.0);
+
+                    if equip_pill_toggled {
+                        let new_en = !equip_active;
+                        for row in &mut self.editable_filters {
+                            if row.kind == "equip" {
+                                row.enabled = new_en;
+                            }
+                        }
+                        self.local_filter_dirty = true;
+                        if let Some(cur) = self.current_result.clone() {
+                            if !cur.listing_pool.is_empty() {
+                                let updated = self.current_engine().re_estimate_local(
+                                    &cur,
+                                    &self.editable_filters,
+                                    self.instant_buyout_only && !cur.used_offline_fallback,
+                                );
+                                self.current_result = Some(updated);
+                                self.selected_listing_idx = None;
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
 
                     if let Some(res) = res_opt {
                         let est = &res.estimate;
@@ -1924,10 +2151,30 @@ impl OverlayApp {
                         theme::gothic_card(ui, theme::GOTHIC_FILIGREE, |ui| {
                             ui.set_width(ui.available_width());
                             if let Some(err) = &res.error {
-                                ui.label(
-                                    RichText::new(format!("Error: {}", err))
-                                        .color(theme::STATUS_BAD),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(format!("Error: {}", err))
+                                            .color(theme::STATUS_BAD),
+                                    );
+                                    if ui.add(theme::primary_btn("Retry")).clicked() {
+                                        let ov = (!self.editable_filters.is_empty())
+                                            .then(|| self.editable_filters.clone());
+                                        self.start_price_check(
+                                            item.clone(),
+                                            self.current_mode,
+                                            ov,
+                                            ctx,
+                                            false,
+                                            true,
+                                        );
+                                    }
+                                    if let Some(url) = &res.trade_url {
+                                        if ui.add(theme::secondary_btn("Trade ↗")).clicked() {
+                                            win::open_url_browser(url);
+                                        }
+                                    }
+                                });
                                 ui.add_space(4.0);
                             }
 
@@ -1999,6 +2246,15 @@ impl OverlayApp {
                                         ui,
                                         &format!("Low Sample ({} comps)", est.n_used),
                                         theme::STATUS_WARN,
+                                    );
+                                }
+                                if let Some(fb_note) = &res.fallback_note {
+                                    ui.horizontal(|ui| {
+                                        theme::meta_pill(ui, fb_note, theme::STATUS_WARN);
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Initial Instant Buyout search had < 3 comps; auto-expanded with spare API tokens",
                                     );
                                 }
                                 if let Some(ms) = self.last_check_ms {
@@ -2141,6 +2397,84 @@ impl OverlayApp {
                                     }
                                 });
 
+                            if let Some(fb) = &res.floor_bracket {
+                                ui.add_space(4.0);
+                                let mut fb_tip = format_price_tooltip(
+                                    fb.best_floor_ex,
+                                    res.divine_in_ex,
+                                    chaos_ex,
+                                );
+                                if !fb.subsets.is_empty() {
+                                    fb_tip.push_str("\n\nTested subsets:");
+                                    for s in &fb.subsets {
+                                        fb_tip.push_str(&format!(
+                                            "\n• w/o \"{}\": ≥ {} (med {}, {} comps)",
+                                            s.dropped_label,
+                                            format_price_short_market(
+                                                s.floor_ex,
+                                                res.divine_in_ex,
+                                                chaos_ex
+                                            ),
+                                            format_price_short_market(
+                                                s.median_ex,
+                                                res.divine_in_ex,
+                                                chaos_ex
+                                            ),
+                                            s.n_used
+                                        ));
+                                    }
+                                }
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, theme::STATUS_GOOD))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(9, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let fl_txt = format!(
+                                                "Confirmed Floor: ≥ {}",
+                                                format_price_market(
+                                                    fb.best_floor_ex,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                )
+                                            );
+                                            ui.label(
+                                                RichText::new(fl_txt)
+                                                    .strong()
+                                                    .color(theme::STATUS_GOOD),
+                                            )
+                                            .on_hover_text(&fb_tip);
+                                            let sub_lbl = format!(
+                                                "without \"{}\" ({} comps){}",
+                                                fb.best_dropped_label,
+                                                fb.best_n_used,
+                                                if fb.stopped_for_rate_limit {
+                                                    " (partial)"
+                                                } else {
+                                                    ""
+                                                }
+                                            );
+                                            ui.label(
+                                                RichText::new(sub_lbl)
+                                                    .size(theme::FONT_SM)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .on_hover_text(&fb_tip);
+                                            if let Some(url) = &fb.best_trade_url {
+                                                if ui
+                                                    .add(theme::secondary_btn("Comps ↗"))
+                                                    .clicked()
+                                                {
+                                                    win::open_url_browser(url);
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+
                             if res.socketable_value_ex >= 0.5 && est.list_price_ex > 0.0 {
                                 ui.add_space(3.0);
                                 let base_ex = (est.list_price_ex - res.socketable_value_ex).max(0.0);
@@ -2178,15 +2512,49 @@ impl OverlayApp {
                                 )
                                 .on_hover_text(sock_tip);
                             }
+                            if res.source == PriceSource::Ninja && est.list_price_ex > 0.0 {
+                                if let Some((cur, max)) = item.stack_size {
+                                    if max > 1 && cur > 0 {
+                                        let each_ex = est.list_price_ex / cur as f64;
+                                        let full_ex = each_ex * max as f64;
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Stack ×{}: {}  ·  Full ×{}: {}",
+                                                cur,
+                                                format_price_short_market(
+                                                    est.list_price_ex,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                ),
+                                                max,
+                                                format_price_short_market(
+                                                    full_ex,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                )
+                                            ))
+                                            .size(theme::FONT_SM)
+                                            .color(theme::TEXT_SECONDARY),
+                                        );
+                                    }
+                                }
+                            }
                             if res.source == PriceSource::Trade {
                                 if let Some((q25, _q50, q75, n)) = res.ml_estimate {
                                     if n >= 15 {
-                                        let ml_tip = format_range_tooltip(
+                                        let mut ml_tip = format_range_tooltip(
                                             q25,
                                             q75,
                                             res.divine_in_ex,
                                             chaos_ex,
                                         );
+                                        if !res.ml_drivers.is_empty() {
+                                            ml_tip.push_str("\n\nTop value drivers:");
+                                            for (name, pct) in &res.ml_drivers {
+                                                ml_tip.push_str(&format!("\n• {}: {:+.0}%", name, pct));
+                                            }
+                                        }
                                         let ml_txt = if est.n_used < 3 {
                                             format!(
                                                 "Rough slot ML ballpark: {} – {} ({} slot samples — not enough live comps)",
@@ -2355,6 +2723,45 @@ impl OverlayApp {
                                 });
                             });
 
+                            if has_dual_preset(&item) && self.current_mode != SearchMode::Broad {
+                                let active_base = self.base_preset_override.unwrap_or_else(|| {
+                                    triage_item(&item).route == ItemRoute::CraftingBase
+                                });
+                                theme::pill_track_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if theme::segmented_btn(ui, "Wearable", !active_base)
+                                            .clicked()
+                                            && active_base
+                                        {
+                                            self.base_preset_override = Some(false);
+                                            self.start_price_check(
+                                                item.clone(),
+                                                self.current_mode,
+                                                None,
+                                                ctx,
+                                                false,
+                                                true,
+                                            );
+                                        }
+                                        if theme::segmented_btn(ui, "Base", active_base)
+                                            .clicked()
+                                            && !active_base
+                                        {
+                                            self.base_preset_override = Some(true);
+                                            self.start_price_check(
+                                                item.clone(),
+                                                self.current_mode,
+                                                None,
+                                                ctx,
+                                                false,
+                                                true,
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+
                             theme::pill_track_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -2455,6 +2862,66 @@ impl OverlayApp {
                                     }
                                 }
                             }
+                            if (res.estimate.n_used < 3 || res.listings.is_empty())
+                                && res.error.is_none()
+                                && item.rarity.is_gear()
+                                && !self.loading
+                            {
+                                let subsets = PriceEngine::build_floor_subsets(
+                                    &item,
+                                    &self.editable_filters,
+                                );
+                                if !subsets.is_empty() {
+                                    if ui
+                                        .add(theme::secondary_btn("Find Floor"))
+                                        .on_hover_text(format!(
+                                            "Test up to {} Leave-One-Out subsets to establish a minimum price floor",
+                                            subsets.len()
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(h) = self.active_price_task.take() {
+                                            h.abort();
+                                        }
+                                        self.loading = true;
+                                        let seq = self.current_seq;
+                                        let eng = self.current_engine();
+                                        let item_c = item.clone();
+                                        let mode_c = self.current_mode;
+                                        let filters_c = self.editable_filters.clone();
+                                        let tx = self.tx.clone();
+                                        let ctx_c = ctx.clone();
+                                        let mut cfg_c = self.config.search_config();
+                                        cfg_c.use_pseudo = self.use_pseudo;
+                                        cfg_c.listing_status = if self.instant_buyout_only {
+                                            "securable".to_string()
+                                        } else {
+                                            "any".to_string()
+                                        };
+                                        let handle = self.rt.spawn(async move {
+                                            let res = eng
+                                                .find_floor_bracket(
+                                                    item_c,
+                                                    mode_c,
+                                                    filters_c,
+                                                    Some(cfg_c),
+                                                )
+                                                .await;
+                                            let (bracket, error) = match res {
+                                                Ok(b) => (b, None),
+                                                Err(e) => (None, Some(e)),
+                                            };
+                                            let _ = tx.send(AppEvent::FloorBracketResult {
+                                                seq,
+                                                bracket,
+                                                error,
+                                            });
+                                            ctx_c.request_repaint();
+                                        });
+                                        self.active_price_task = Some(handle);
+                                    }
+                                }
+                            }
                             if item.is_fractured
                                 && !item.corrupted
                                 && res.estimate.list_price_ex < 60.0
@@ -2466,6 +2933,9 @@ impl OverlayApp {
                                     .on_hover_text("Check price of the fractured base alone (1 search)")
                                     .clicked()
                                 {
+                                    if let Some(h) = self.active_price_task.take() {
+                                        h.abort();
+                                    }
                                     self.loading = true;
                                     let seq = self.current_seq;
                                     let eng = self.current_engine();
@@ -2478,7 +2948,7 @@ impl OverlayApp {
                                     } else {
                                         "any".to_string()
                                     };
-                                    self.rt.spawn(async move {
+                                    let handle = self.rt.spawn(async move {
                                         let est = eng
                                             .check_fractured_floor_only(item_c, Some(cfg_c))
                                             .await;
@@ -2488,10 +2958,43 @@ impl OverlayApp {
                                         });
                                         ctx_c.request_repaint();
                                     });
+                                    self.active_price_task = Some(handle);
                                 }
                             }
-                            if let Some(url) = &res.trade_url {
-                                if ui.add(theme::secondary_btn("Trade ↗")).clicked() {
+                            let live_trade_url = if self.local_filter_dirty || res.trade_url.is_none() {
+                                let eng = self.current_engine();
+                                let mut cfg_u = self.config.search_config();
+                                cfg_u.use_pseudo = self.use_pseudo;
+                                cfg_u.force_base_preset = self.base_preset_override;
+                                cfg_u.listing_status = if self.instant_buyout_only {
+                                    "securable".to_string()
+                                } else {
+                                    "any".to_string()
+                                };
+                                let db = eng.stats.read().unwrap_or_else(|e| e.into_inner());
+                                let (q, _) = poe2_price_core::build_query_with_meta(
+                                    &item,
+                                    &db,
+                                    self.current_mode,
+                                    &cfg_u,
+                                    (!self.editable_filters.is_empty())
+                                        .then(|| self.editable_filters.clone()),
+                                    None,
+                                );
+                                Some(TradeClient::trade_query_url(&self.config.league, &q))
+                            } else {
+                                res.trade_url.clone()
+                            };
+                            if let Some(url) = &live_trade_url {
+                                if ui
+                                    .add(theme::secondary_btn("Trade ↗"))
+                                    .on_hover_text(if self.local_filter_dirty {
+                                        "Open current edited filters directly on Trade2 (0 API calls)"
+                                    } else {
+                                        "Open search on pathofexile.com/trade2"
+                                    })
+                                    .clicked()
+                                {
                                     win::open_url_browser(url);
                                 }
                             }
@@ -2598,22 +3101,46 @@ impl OverlayApp {
                                                             theme::affix_tier_mark(ui, tag);
                                                         }
                                                         if lines.len() >= 2 {
-                                                            ui.vertical(|ui| {
-                                                                ui.spacing_mut().item_spacing.y = 0.0;
-                                                                ui.label(truncate_str(lines[0], mod_chars))
-                                                                    .on_hover_text(&hover);
-                                                                for sub in &lines[1..] {
-                                                                    ui.label(
-                                                                        RichText::new(truncate_str(sub, mod_chars))
-                                                                            .size(theme::FONT_XS)
-                                                                            .color(theme::TEXT_SECONDARY),
-                                                                    )
-                                                                    .on_hover_text(&hover);
-                                                                }
-                                                            });
-                                                        } else {
-                                                            ui.label(truncate_str(&row.label, mod_chars))
-                                                                .on_hover_text(&hover);
+                                                            let clicked = ui
+                                                                .vertical(|ui| {
+                                                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                                                    let mut c = ui
+                                                                        .add(
+                                                                            egui::Label::new(truncate_str(lines[0], mod_chars))
+                                                                                .sense(egui::Sense::click()),
+                                                                        )
+                                                                        .on_hover_text(&hover)
+                                                                        .clicked();
+                                                                    for sub in &lines[1..] {
+                                                                        c |= ui
+                                                                            .add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(truncate_str(sub, mod_chars))
+                                                                                        .size(theme::FONT_XS)
+                                                                                        .color(theme::TEXT_SECONDARY),
+                                                                                )
+                                                                                .sense(egui::Sense::click()),
+                                                                            )
+                                                                            .on_hover_text(&hover)
+                                                                            .clicked();
+                                                                    }
+                                                                    c
+                                                                })
+                                                                .inner;
+                                                            if clicked {
+                                                                row.enabled = !row.enabled;
+                                                                filter_changed = true;
+                                                            }
+                                                        } else if ui
+                                                            .add(
+                                                                egui::Label::new(truncate_str(&row.label, mod_chars))
+                                                                    .sense(egui::Sense::click()),
+                                                            )
+                                                            .on_hover_text(&hover)
+                                                            .clicked()
+                                                        {
+                                                            row.enabled = !row.enabled;
+                                                            filter_changed = true;
                                                         }
                                                     });
                                                     let is_decimal = row.value > 0.0
@@ -2633,7 +3160,45 @@ impl OverlayApp {
                                                         }
                                                     };
                                                     if row.extra_stats.is_empty() {
-                                                        ui.label(fmt_filter_val(row.value));
+                                                        if let Some((lo, hi)) = row.roll_bounds {
+                                                            ui.vertical(|ui| {
+                                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                                let frac = if hi > lo {
+                                                                    ((row.value - lo) / (hi - lo)).clamp(0.0, 1.0)
+                                                                } else {
+                                                                    1.0
+                                                                };
+                                                                let roll_pct = (frac * 100.0).round() as u32;
+                                                                let bar_tip = format!(
+                                                                    "Roll range: {}–{} ({}%)",
+                                                                    fmt_filter_val(lo),
+                                                                    fmt_filter_val(hi),
+                                                                    roll_pct
+                                                                );
+                                                                ui.label(fmt_filter_val(row.value))
+                                                                    .on_hover_text(&bar_tip);
+                                                                let (br, _) = ui.allocate_exact_size(
+                                                                    egui::vec2(34.0, 3.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                                let p = ui.painter();
+                                                                p.rect_filled(br, CornerRadius::same(1), theme::BG_SLOT);
+                                                                let fill_col = if roll_pct >= 99 {
+                                                                    theme::STATUS_GOOD
+                                                                } else if roll_pct >= 80 {
+                                                                    theme::GOLD
+                                                                } else {
+                                                                    theme::TEXT_MUTED
+                                                                };
+                                                                let fill_rect = egui::Rect::from_min_size(
+                                                                    br.min,
+                                                                    egui::vec2((br.width() * frac as f32).max(2.0), br.height()),
+                                                                );
+                                                                p.rect_filled(fill_rect, CornerRadius::same(1), fill_col);
+                                                            });
+                                                        } else {
+                                                            ui.label(fmt_filter_val(row.value));
+                                                        }
                                                     } else {
                                                         let mut vals =
                                                             vec![fmt_filter_val(row.value)];
@@ -2673,6 +3238,9 @@ impl OverlayApp {
                                                         .changed()
                                                     {
                                                         row.min = (min_v > 0.0).then_some(min_v);
+                                                        if min_v > 0.0 {
+                                                            row.enabled = true;
+                                                        }
                                                         filter_changed = true;
                                                     }
 
@@ -2693,19 +3261,52 @@ impl OverlayApp {
                                                         .changed()
                                                     {
                                                         row.max = (max_v > 0.0).then_some(max_v);
+                                                        if max_v > 0.0 {
+                                                            row.enabled = true;
+                                                        }
                                                         filter_changed = true;
                                                     }
                                                     ui.end_row();
                                                 }
                                             });
                                     });
+                                if !res.unknown_mods.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(190, 128, 42, 22))
+                                        .stroke(Stroke::new(1.0_f32, theme::STATUS_WARN.gamma_multiply(0.7)))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(Margin::symmetric(7, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let preview = res
+                                                .unknown_mods
+                                                .iter()
+                                                .take(2)
+                                                .map(|s| truncate_str(s, 54))
+                                                .collect::<Vec<_>>()
+                                                .join(" · ");
+                                            let extra = res.unknown_mods.len().saturating_sub(2);
+                                            let msg = if extra > 0 {
+                                                format!("Unrecognized mod(s): {} (+{} more)", preview, extra)
+                                            } else {
+                                                format!("Unrecognized mod(s): {}", preview)
+                                            };
+                                            ui.label(
+                                                RichText::new(msg)
+                                                    .size(theme::FONT_XS)
+                                                    .color(theme::STATUS_WARN),
+                                            )
+                                            .on_hover_text(res.unknown_mods.join("\n"));
+                                        });
+                                }
                             });
                             if filter_changed && pool_count > 0 {
                                 let eng = self.current_engine();
                                 let updated = eng.re_estimate_local(
                                     &res,
                                     &self.editable_filters,
-                                    self.instant_buyout_only,
+                                    self.instant_buyout_only && !res.used_offline_fallback,
                                 );
                                 self.current_result = Some(updated);
                                 self.local_filter_dirty = true;
@@ -2724,7 +3325,11 @@ impl OverlayApp {
                                     ui.label(RichText::new("Listings").strong().color(theme::GOLD));
                                     theme::meta_pill(
                                         ui,
-                                        &format!("{} total", res.search_total),
+                                        &format!(
+                                            "{}{} total",
+                                            res.search_total,
+                                            if res.search_inexact { "+" } else { "" }
+                                        ),
                                         theme::TEXT_SECONDARY,
                                     );
                                 });
@@ -2766,7 +3371,8 @@ impl OverlayApp {
                                         );
                                         ui.end_row();
 
-                                        for (idx, l) in res.listings.iter().enumerate() {
+                                        for (idx, repeat_cnt) in group_display_listings(&res.listings) {
+                                            let l = &res.listings[idx];
                                             let is_sel = self.selected_listing_idx == Some(idx);
                                             let s = &l.item_summary;
                                             let full_title = if !s.name.is_empty() && s.name != s.type_line {
@@ -2836,10 +3442,27 @@ impl OverlayApp {
                                                 l.price_amount,
                                                 short_currency(&l.currency)
                                             );
-                                            ui.label(if is_sel {
-                                                RichText::new(price_txt).strong().color(theme::GOLD)
-                                            } else {
-                                                RichText::new(price_txt).color(theme::TEXT_PRIMARY)
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.label(if is_sel {
+                                                    RichText::new(price_txt).strong().color(theme::GOLD)
+                                                } else {
+                                                    RichText::new(price_txt).color(theme::TEXT_PRIMARY)
+                                                });
+                                                if repeat_cnt > 1 {
+                                                    ui.horizontal(|ui| {
+                                                        theme::meta_pill(
+                                                            ui,
+                                                            &format!("×{}", repeat_cnt),
+                                                            theme::TEXT_SECONDARY,
+                                                        );
+                                                    })
+                                                    .response
+                                                    .on_hover_text(format!(
+                                                        "Same seller listed {} identical-price non-buyout items",
+                                                        repeat_cnt
+                                                    ));
+                                                }
                                             });
                                             let eq_val = l.adjusted_price_ex.or(l.price_ex);
                                             let eq_txt = eq_val
@@ -2899,11 +3522,39 @@ impl OverlayApp {
                                             } else {
                                                 format_age(l.indexed)
                                             };
-                                            ui.label(RichText::new(age_txt).color(if is_stale {
-                                                theme::STATUS_WARN
+                                            let dot_col = match l.seller_status {
+                                                SellerStatus::Online => theme::STATUS_GOOD,
+                                                SellerStatus::Afk => theme::STATUS_WARN,
+                                                SellerStatus::Offline | SellerStatus::Unknown => {
+                                                    theme::TEXT_MUTED
+                                                }
+                                            };
+                                            let status_tip = if l.seller_status == SellerStatus::Offline
+                                                && l.buyout_kind == BuyoutKind::InstantBuyout
+                                            {
+                                                "Offline (Instant Buyout available)".to_string()
                                             } else {
-                                                theme::TEXT_MUTED
-                                            }));
+                                                format!("Seller: {}", l.seller_status.label())
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let (dot_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(7.0, 7.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_rect.center(),
+                                                    3.0,
+                                                    dot_col,
+                                                );
+                                                ui.label(RichText::new(age_txt).color(if is_stale {
+                                                    theme::STATUS_WARN
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                }));
+                                            })
+                                            .response
+                                            .on_hover_text(status_tip);
                                             ui.end_row();
                                         }
                                     });
@@ -3698,6 +4349,15 @@ impl egui_software_backend::App for OverlayApp {
         self.icon_cache.poll(ctx);
         self.drain_events(ctx);
 
+        // Interest-gated periodic poe.ninja refresh (every 31m when user checked in last 20m).
+        if !self.market_refreshing
+            && self.last_activity_at.elapsed() < Duration::from_secs(20 * 60)
+            && self.last_ninja_refresh_at.elapsed() >= Duration::from_secs(31 * 60)
+        {
+            self.last_ninja_refresh_at = Instant::now();
+            self.trigger_market_refresh(false, ctx.clone());
+        }
+
         if self.active_tab == Tab::Item
             && self.local_filter_dirty
             && !self.loading
@@ -3723,6 +4383,7 @@ impl egui_software_backend::App for OverlayApp {
 
         let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         if self.config.hide_on_focus_loss
+            && !self.pinned
             && self.was_focused
             && !is_focused
             && win::ms_since_shown() >= 300
@@ -4602,6 +5263,102 @@ fn format_age(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
     }
 }
 
+fn draw_micro_link_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(theme::FONT_XS)
+                .color(theme::TEXT_SECONDARY),
+        )
+        .fill(theme::BG_SLOT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(2))
+        .min_size(egui::vec2(0.0, 17.0)),
+    )
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hex = b"0123456789ABCDEF";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn draw_equip_toggle_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    interactive: bool,
+    active: bool,
+) -> egui::Response {
+    if !interactive {
+        return ui
+            .horizontal(|ui| {
+                theme::meta_pill(ui, text, theme::STATUS_GOOD);
+            })
+            .response;
+    }
+    let mut rt = RichText::new(text)
+        .size(theme::FONT_XS)
+        .strong()
+        .color(if active {
+            theme::STATUS_GOOD
+        } else {
+            theme::TEXT_MUTED
+        });
+    if !active {
+        rt = rt.strikethrough();
+    }
+    ui.add(
+        egui::Button::new(rt)
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if active {
+                    theme::STATUS_GOOD.gamma_multiply(0.75)
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(2))
+            .min_size(egui::vec2(0.0, 18.0)),
+    )
+}
+
+/// Merchant-aware listing grouping: keeps distinct InstantBuyout listings separate,
+/// while collapsing duplicate non-buyout same-account same-price spam into `(first_idx, count)`.
+fn group_display_listings(listings: &[Listing]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (idx, l) in listings.iter().enumerate() {
+        let acct = l.account.trim();
+        if l.buyout_kind == BuyoutKind::InstantBuyout || acct.is_empty() {
+            out.push((idx, 1));
+            continue;
+        }
+        let out_len = out.len();
+        if let Some(entry) = out.iter_mut().enumerate().find(|(pos, (other_idx, _))| {
+            let o = &listings[*other_idx];
+            let same_acct = o.buyout_kind != BuyoutKind::InstantBuyout
+                && o.account.trim().eq_ignore_ascii_case(acct);
+            let exact_same = o.currency == l.currency && (o.price_amount - l.price_amount).abs() < 1e-6;
+            let adjacent_ladder = out_len.saturating_sub(*pos) <= 2;
+            same_acct && (exact_same || adjacent_ladder)
+        }).map(|(_, e)| e) {
+            entry.1 += 1;
+        } else {
+            out.push((idx, 1));
+        }
+    }
+    out
+}
+
 fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -4658,5 +5415,62 @@ mod tests {
             .find(|(_, r, _)| r.as_ref().is_some_and(|m| m.text.contains("Evasion Rating")))
             .unwrap();
         assert!(ev_row.0.is_none());
+    }
+
+    #[test]
+    fn group_display_listings_collapses_whisper_spam_but_keeps_merchant_buyouts() {
+        let mk = |id: &str, acct: &str, price: f64, bk: BuyoutKind| Listing {
+            listing_id: id.into(),
+            price_amount: price,
+            currency: "exalted".into(),
+            price_ex: Some(price),
+            socketable_value_ex: 0.0,
+            adjusted_price_ex: Some(price),
+            indexed: None,
+            account: acct.into(),
+            seller_status: SellerStatus::Online,
+            item_summary: poe2_price_core::ItemSummary {
+                name: id.into(),
+                type_line: "Ring".into(),
+                ilvl: Some(80),
+                mods: vec![],
+                corrupted: false,
+                rarity: Rarity::Rare,
+                dps: None,
+                pdps: None,
+                edps: None,
+                ar: None,
+                ev: None,
+                es: None,
+                icon: None,
+                quality: None,
+                sockets: 0,
+                socketed_items: vec![],
+                implicit_mods: vec![],
+                rune_mods: vec![],
+                fractured_mods: vec![],
+                enchant_mods: vec![],
+                explicit_mods: vec![],
+                fractured_tiers: vec![],
+                explicit_tiers: vec![],
+            },
+            stat_ids: vec![],
+            stat_values: vec![],
+            buyout_kind: bk,
+            similarity_score: 1.0,
+            diff_summary: None,
+        };
+        let list = vec![
+            mk("m1", "merchant1", 10.0, BuyoutKind::InstantBuyout),
+            mk("m2", "merchant1", 10.0, BuyoutKind::InstantBuyout),
+            mk("w1", "spammer", 5.0, BuyoutKind::WhisperBuyout),
+            mk("w2", "SPAMMER", 5.0, BuyoutKind::WhisperBuyout),
+            mk("w3", "spammer", 5.0, BuyoutKind::DumpTab),
+            mk("w4", "other", 5.0, BuyoutKind::WhisperBuyout),
+        ];
+        assert_eq!(
+            group_display_listings(&list),
+            vec![(0, 1), (1, 1), (2, 3), (5, 1)]
+        );
     }
 }

@@ -267,6 +267,12 @@ pub struct ParsedItem {
     pub gem_level: Option<u32>,
     #[serde(default)]
     pub map_tier: Option<u32>,
+    #[serde(default)]
+    pub area_level: Option<u32>,
+    #[serde(default)]
+    pub map_iir: Option<u32>,
+    #[serde(default)]
+    pub map_packsize: Option<u32>,
     pub requirements: Requirements,
     pub weapon_props: Option<WeaponProps>,
     pub armour_props: Option<ArmourProps>,

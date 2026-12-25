@@ -10,6 +10,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const FEATURE_DIM: usize = 20;
+pub const FEATURE_NAMES: [&str; FEATURE_DIM] = [
+    "Item Level",
+    "Open Prefix",
+    "Open Suffix",
+    "Corrupted",
+    "Fractured",
+    "Q20 pDPS",
+    "eDPS",
+    "Crit Chance",
+    "Attack Speed",
+    "Q20 Armour",
+    "Q20 Evasion",
+    "Q20 Energy Shield",
+    "Elemental Res",
+    "Chaos Res",
+    "Maximum Life",
+    "Movement Speed",
+    "+Skill Levels",
+    "Spirit",
+    "Item Rarity",
+    "Chase / Sockets",
+];
 const NUM_TREES: usize = 20;
 const LEARNING_RATE: f64 = 0.20;
 const MIN_LEAF_WEIGHT: f64 = 4.0;
@@ -141,6 +163,10 @@ impl Depth2Tree {
     }
 }
 
+fn default_zero_feat() -> [f64; FEATURE_DIM] {
+    [0.0; FEATURE_DIM]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotGbdtModel {
     base_pred: f64,
@@ -149,6 +175,8 @@ pub struct SlotGbdtModel {
     res_q50: f64,
     res_q75: f64,
     sample_count: usize,
+    #[serde(default = "default_zero_feat")]
+    mean_feat: [f64; FEATURE_DIM],
 }
 
 impl SlotGbdtModel {
@@ -166,6 +194,31 @@ impl SlotGbdtModel {
         let q50 = ((base + self.res_q50).exp() - 1.0).max(q25).max(0.2);
         let q75 = ((base + self.res_q75).exp() - 1.0).max(q50).max(0.2);
         (q25, q50, q75, self.sample_count)
+    }
+
+    /// Returns top 3 marginal feature contributions `(label, pct_impact)` relative to slot mean.
+    pub fn explain(&self, x: &[f64; FEATURE_DIM]) -> Vec<(String, f64)> {
+        let base = self.predict_log_val(x);
+        let mut drivers = Vec::new();
+        for (j, name) in FEATURE_NAMES.iter().enumerate() {
+            if (x[j] - self.mean_feat[j]).abs() < 1e-6 {
+                continue;
+            }
+            let mut alt = *x;
+            alt[j] = self.mean_feat[j];
+            let delta_log = base - self.predict_log_val(&alt);
+            let pct = (delta_log.exp() - 1.0) * 100.0;
+            if pct.is_finite() && pct.abs() >= 3.0 {
+                drivers.push(((*name).to_string(), pct));
+            }
+        }
+        drivers.sort_by(|a, b| {
+            b.1.abs()
+                .partial_cmp(&a.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        drivers.truncate(3);
+        drivers
     }
 }
 
@@ -289,6 +342,18 @@ impl LocalMlModel {
     ) -> Option<(f64, usize)> {
         self.resolve(league, slot)
             .map(|m| (m.predict_log_val(features), m.sample_count))
+    }
+
+    /// Returns top 3 `(feature_label, pct_impact)` drivers for the local GBDT prediction.
+    pub fn explain(
+        &self,
+        league: &str,
+        slot: SlotGroup,
+        features: &[f64; FEATURE_DIM],
+    ) -> Vec<(String, f64)> {
+        self.resolve(league, slot)
+            .map(|m| m.explain(features))
+            .unwrap_or_default()
     }
 }
 
@@ -583,6 +648,15 @@ fn fit_gbdt(rows: &[([f64; FEATURE_DIM], f64, f64)]) -> SlotGbdtModel {
     }
 
     let total_w: f64 = train_rows.iter().map(|(_, _, w)| *w).sum::<f64>().max(1e-6);
+    let mut mean_feat = [0.0; FEATURE_DIM];
+    for (x, _, w) in &train_rows {
+        for j in 0..FEATURE_DIM {
+            mean_feat[j] += x[j] * w;
+        }
+    }
+    for v in &mut mean_feat {
+        *v /= total_w;
+    }
     let base_pred = train_rows.iter().map(|(_, y, w)| y * w).sum::<f64>() / total_w;
     let mut preds = vec![base_pred; train_rows.len()];
     let mut trees = Vec::with_capacity(NUM_TREES);
@@ -663,5 +737,6 @@ fn fit_gbdt(rows: &[([f64; FEATURE_DIM], f64, f64)]) -> SlotGbdtModel {
         res_q50,
         res_q75,
         sample_count: rows.len(),
+        mean_feat,
     }
 }

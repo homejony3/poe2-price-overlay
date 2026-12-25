@@ -44,6 +44,8 @@ pub struct SearchResult {
     pub id: String,
     pub total: usize,
     pub ids: Vec<String>,
+    #[serde(default)]
+    pub inexact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +128,26 @@ impl BuyoutKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SellerStatus {
+    #[default]
+    Unknown,
+    Online,
+    Afk,
+    Offline,
+}
+
+impl SellerStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            SellerStatus::Online => "Online",
+            SellerStatus::Afk => "AFK",
+            SellerStatus::Offline => "Offline",
+            SellerStatus::Unknown => "Unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listing {
     #[serde(default)]
@@ -139,6 +161,8 @@ pub struct Listing {
     pub adjusted_price_ex: Option<f64>,
     pub indexed: Option<DateTime<Utc>>,
     pub account: String,
+    #[serde(default)]
+    pub seller_status: SellerStatus,
     pub item_summary: ItemSummary,
     pub stat_ids: Vec<String>,
     #[serde(default)]
@@ -529,6 +553,15 @@ impl TradeClient {
         )
     }
 
+    pub fn trade_query_url(league: &str, query_json: &Value) -> String {
+        let q = serde_json::to_string(query_json).unwrap_or_default();
+        format!(
+            "https://www.pathofexile.com/trade2/search/poe2/{}?q={}",
+            urlencoding::encode(league),
+            urlencoding::encode(&q)
+        )
+    }
+
     pub async fn fetch_leagues(&self) -> Result<Vec<String>, TradeError> {
         for status in [self.search_limiter.status(), self.fetch_limiter.status()] {
             if let RateLimitStatus::RateLimited { retry_after_secs } = status {
@@ -635,6 +668,14 @@ impl TradeClient {
         let search = if let Some(hit) = self.get_cached_search(league, query_json) {
             hit
         } else {
+            // Pre-flight combined check: never burn a /search token if /fetch is blocked or stalled.
+            match self.fetch_limiter.estimate_wait(1) {
+                Err(secs) => return Err(TradeError::RateLimited(secs)),
+                Ok(w) if w > SOFT_PACE_MAX => {
+                    return Err(TradeError::RateLimited(w.as_secs().max(1)));
+                }
+                Ok(_) => {}
+            }
             let s = self.search(league, query_json).await?;
             self.cache_search_result_with_ttl(league, query_json, s.clone(), ttl);
             s
@@ -668,6 +709,41 @@ impl TradeClient {
             }
         }
 
+        // Fetch-past-spammer loop (Awakened PoE Trade pattern): if batch collapses
+        // to < 6 distinct priced sellers, pull additional 10-ID pages (up to 30 IDs) on same search_id.
+        let mut fetched_end = target_ids.len();
+        let max_expand = search.ids.len().min(30);
+        while count_distinct_priced_sellers(&listings) < 6
+            && fetched_end < max_expand
+            && self.fetch_limiter.spare_tokens() >= 2
+        {
+            let extra_end = (fetched_end + 10).min(max_expand);
+            let extra_ids = &search.ids[fetched_end..extra_end];
+            fetched_end = extra_end;
+            let extra_missing: Vec<String> = extra_ids
+                .iter()
+                .filter(|id| self.get_cached_listing(id).is_none())
+                .cloned()
+                .collect();
+            if !extra_missing.is_empty() {
+                if let Ok(fetched) = self
+                    .fetch(&extra_missing, extra_missing.len(), &search.id, ninja)
+                    .await
+                {
+                    self.cache_listings_with_ttl(&fetched, ttl);
+                } else {
+                    break;
+                }
+            }
+            for id in extra_ids {
+                if let Some(mut l) = self.get_cached_listing(id) {
+                    l.price_ex = ninja.to_ex(l.price_amount, &l.currency);
+                    l.adjusted_price_ex = l.price_ex.map(|p| (p - l.socketable_value_ex).max(0.0));
+                    listings.push(l);
+                }
+            }
+        }
+
         Ok((search, listings))
     }
 
@@ -677,8 +753,14 @@ impl TradeClient {
             .await
             .map_err(TradeError::RateLimited)?;
         let url = format!("{}/search/poe2/{}", TRADE_BASE, urlencoding::encode(league));
+        let has_auth = self.has_poesessid();
         let resp = self
-            .apply_auth_cookie(self.http.post(&url).json(query_json))
+            .apply_auth_cookie(
+                self.http
+                    .post(&url)
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .json(query_json),
+            )
             .send()
             .await?;
 
@@ -702,7 +784,7 @@ impl TradeClient {
         if !status.is_success() {
             return Err(TradeError::Api {
                 status: status.as_u16(),
-                body: text,
+                body: format_api_error(status.as_u16(), &text, has_auth),
             });
         }
 
@@ -713,6 +795,7 @@ impl TradeClient {
             .unwrap_or_default()
             .to_string();
         let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let inexact = v.get("inexact").and_then(|x| x.as_bool()).unwrap_or(false);
         let ids = v
             .get("result")
             .and_then(|x| x.as_array())
@@ -723,7 +806,12 @@ impl TradeClient {
             })
             .unwrap_or_default();
 
-        Ok(SearchResult { id, total, ids })
+        Ok(SearchResult {
+            id,
+            total,
+            ids,
+            inexact,
+        })
     }
 
     pub async fn fetch(
@@ -802,7 +890,10 @@ async fn fetch_chunk(
         joined,
         urlencoding::encode(search_id)
     );
-    let mut req = http.get(&url);
+    let has_auth = cookie_hdr.is_some();
+    let mut req = http
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json");
     if let Some(cookie) = cookie_hdr {
         req = req.header(reqwest::header::COOKIE, cookie);
     }
@@ -826,7 +917,7 @@ async fn fetch_chunk(
     if !status.is_success() {
         return Err(TradeError::Api {
             status: status.as_u16(),
-            body: text,
+            body: format_api_error(status.as_u16(), &text, has_auth),
         });
     }
 
@@ -840,6 +931,36 @@ async fn fetch_chunk(
         }
     }
     Ok(out)
+}
+
+fn format_api_error(status: u16, body: &str, has_auth: bool) -> String {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('<')
+        || ((status == 403 || status == 503) && trimmed.to_ascii_lowercase().contains("cloudflare"))
+    {
+        if has_auth && (status == 401 || status == 403) {
+            return format!(
+                "Cloudflare / Trade site blocked request (HTTP {}) — open Trade ↗ or refresh GGG Login",
+                status
+            );
+        }
+        return format!(
+            "Cloudflare / Trade site blocked request (HTTP {}) — open Trade ↗ in browser",
+            status
+        );
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(msg) = v.pointer("/error/message").and_then(|x| x.as_str()) {
+            return msg.to_string();
+        }
+    }
+    if trimmed.chars().count() > 160 {
+        let mut s: String = trimmed.chars().take(159).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
@@ -906,6 +1027,28 @@ fn extract_stat_value(desc: &str) -> Option<f64> {
 }
 
 /// Exposed helper for parsing a single GGG Trade2 fetch item JSON entry.
+/// Counts distinct sellers among listings with finite positive prices.
+pub fn count_distinct_priced_sellers(listings: &[Listing]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut anon = 0usize;
+    for l in listings {
+        let valid = l
+            .adjusted_price_ex
+            .or(l.price_ex)
+            .is_some_and(|p| p.is_finite() && p > 0.0);
+        if !valid {
+            continue;
+        }
+        let acct = l.account.trim().to_ascii_lowercase();
+        if acct.is_empty() {
+            anon += 1;
+        } else {
+            seen.insert(acct);
+        }
+    }
+    seen.len() + anon
+}
+
 pub fn parse_listing_json(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     parse_listing(entry, ninja)
 }
@@ -947,6 +1090,20 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
+
+    let seller_status = match entry.pointer("/listing/account/online") {
+        Some(v) if v.is_object() => {
+            if v.get("status")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("afk"))
+            {
+                SellerStatus::Afk
+            } else {
+                SellerStatus::Online
+            }
+        }
+        _ => SellerStatus::Offline,
+    };
 
     let listing_id = entry
         .get("id")
@@ -1378,6 +1535,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         adjusted_price_ex: price_ex,
         indexed,
         account,
+        seller_status,
         item_summary: ItemSummary {
             name,
             type_line,

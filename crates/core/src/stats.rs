@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.9 (contact: https://github.com/homejony3/poe2-price-overlay)";
+pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.10 (contact: https://github.com/homejony3/poe2-price-overlay)";
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 const ITEMS_URL: &str = "https://www.pathofexile.com/api/trade2/data/items";
 const STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
@@ -96,6 +96,8 @@ pub struct StatMatch {
     pub text: String,
     pub values: Vec<f64>,
     pub option: Option<serde_json::Value>,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -592,8 +594,15 @@ impl StatDb {
                     text: best.text.clone(),
                     values,
                     option: None,
+                    inverted: negate_values,
                 });
             }
+        }
+
+        // Combinatorial `#` subset lookup for mods with literal constants alongside rolls
+        // (e.g. "Gain 1 Rage on Melee Hit", "Every 4 seconds, gain #..."), capped at <= 4 numbers.
+        if let Some(hit) = self.match_combinatorial_in_category(normalized, category, prefer_local, negate_values) {
+            return Some(hit);
         }
 
         // Fallback: option-based stats (prefix + option text + suffix).
@@ -633,10 +642,77 @@ impl StatDb {
                     text: best.text.clone(),
                     values: Vec::new(),
                     option: opt_val,
+                    inverted: negate_values,
                 });
             }
         }
 
+        None
+    }
+
+    fn match_combinatorial_in_category(
+        &self,
+        normalized: &str,
+        category: &str,
+        prefer_local: bool,
+        negate_values: bool,
+    ) -> Option<StatMatch> {
+        let spans = extract_numeric_spans(normalized);
+        if !(2..=4).contains(&spans.len()) {
+            return None;
+        }
+        let n = spans.len();
+        let total_masks = (1usize << n) - 1;
+        // Prefer keeping fewer literals (more `#` wildcards), skipping mask 0 (already tried) and all-literal if not matched.
+        for literals_keep in 1..n {
+            for mask in 1..total_masks {
+                if mask.count_ones() as usize != literals_keep {
+                    continue;
+                }
+                let mut tpl = String::with_capacity(normalized.len());
+                let mut vals = Vec::with_capacity(n - literals_keep);
+                let mut cursor = 0usize;
+                for (bit, &(s, e, v)) in spans.iter().enumerate() {
+                    tpl.push_str(&normalized[cursor..s]);
+                    if (mask & (1usize << bit)) != 0 {
+                        tpl.push_str(&normalized[s..e]);
+                    } else {
+                        tpl.push('#');
+                        vals.push(if negate_values { -v } else { v });
+                    }
+                    cursor = e;
+                }
+                tpl.push_str(&normalized[cursor..]);
+                let bucket = self
+                    .by_type_template
+                    .get(category)
+                    .and_then(|m| m.get(&tpl))
+                    .or_else(|| {
+                        let sing = singularize_template(&tpl);
+                        self.by_type_singular
+                            .get(category)
+                            .and_then(|m| m.get(&sing))
+                    });
+                if let Some(bucket) = bucket {
+                    if !bucket.is_empty() {
+                        let best = bucket
+                            .iter()
+                            .min_by_key(|e| {
+                                let local_rank = if e.is_local == prefer_local { 0 } else { 1 };
+                                (local_rank, e.text.len())
+                            })
+                            .unwrap();
+                        return Some(StatMatch {
+                            id: best.id.clone(),
+                            text: best.text.clone(),
+                            values: vals,
+                            option: None,
+                            inverted: negate_values,
+                        });
+                    }
+                }
+            }
+        }
         None
     }
 
@@ -908,6 +984,45 @@ fn extract_template_and_values(text: &str) -> (String, Vec<f64>) {
     }
 
     (template, values)
+}
+
+fn extract_numeric_spans(s: &str) -> Vec<(usize, usize, f64)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_digit = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_signed = (b == b'+' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+            || (b == b'-'
+                && !prev_was_digit
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit());
+        if b.is_ascii_digit() || is_signed {
+            let start = i;
+            if is_signed {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if let Ok(v) = s[start..i].parse::<f64>() {
+                out.push((start, i, v));
+            }
+            prev_was_digit = true;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        prev_was_digit = false;
+    }
+    out
 }
 
 fn swap_polarity(text: &str) -> Option<String> {
