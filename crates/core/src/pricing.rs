@@ -1,5 +1,8 @@
 use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, MetaWeightContext, TriageReport};
-use crate::estimate::{estimate, format_price, Confidence, ListingSample, PriceEstimate};
+use crate::estimate::{
+    estimate, format_price, format_price_market, format_price_short_market, Confidence,
+    ListingSample, PriceEstimate,
+};
 use crate::item::{ModKind, ParsedItem, Rarity};
 use crate::ml::{extract_listing_features, extract_slot_features, LocalMlModel};
 use crate::ninja::NinjaPrices;
@@ -64,6 +67,7 @@ pub struct PriceResult {
     pub estimate: PriceEstimate,
     pub knn_estimate: Option<(f64, usize)>,
     pub divine_in_ex: Option<f64>,
+    pub chaos_in_ex: Option<f64>,
     pub listings: Vec<Listing>,
     /// Full normalized fetched listing pool used for 0ms local client-side filtering.
     pub listing_pool: Vec<Listing>,
@@ -186,7 +190,7 @@ impl PriceEngine {
             .collect();
         let mut est = estimate(&samples, now);
         apply_velocity_adjustment(&mut est, &base.velocity);
-        if base.socketable_value_ex > 0.0 {
+        if base.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
             est.quick_sell_ex += base.socketable_value_ex;
             est.fair_low_ex += base.socketable_value_ex;
             est.list_price_ex += base.socketable_value_ex;
@@ -196,7 +200,13 @@ impl PriceEngine {
             0,
             format!("Local filter: {} / {} comps (0 API calls)", matched_len, pool_len),
         );
-        let rec = compute_recommendation(&est, base.mode, &self.thresholds, base.divine_in_ex);
+        let rec = compute_recommendation_market(
+            &est,
+            base.mode,
+            &self.thresholds,
+            base.divine_in_ex,
+            base.chaos_in_ex,
+        );
         filtered.truncate(15);
 
         let mut out = base.clone();
@@ -254,6 +264,7 @@ impl PriceEngine {
     ) -> PriceResult {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
         let divine_in_ex = ninja_snap.divine_in_ex;
+        let chaos_in_ex = ninja_snap.chaos_in_ex();
         let triage = triage_item(item);
 
         if let Some(ninja_res) = self.try_ninja(item, mode, &ninja_snap) {
@@ -302,7 +313,7 @@ impl PriceEngine {
                 est.list_price_ex += user_norm.socketable_value_ex;
                 est.high_ex += user_norm.socketable_value_ex;
             }
-            let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
+            let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
             return PriceResult {
                 item: item.clone(),
                 mode,
@@ -310,6 +321,7 @@ impl PriceEngine {
                 estimate: est,
                 knn_estimate: None,
                 divine_in_ex,
+                chaos_in_ex,
                 listings: Vec::new(),
                 listing_pool: Vec::new(),
                 live_filters: Vec::new(),
@@ -362,13 +374,13 @@ impl PriceEngine {
         };
 
         apply_velocity_adjustment(&mut est, &velocity);
-        if user_norm.socketable_value_ex > 0.0 {
+        if user_norm.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
             est.quick_sell_ex += user_norm.socketable_value_ex;
             est.fair_low_ex += user_norm.socketable_value_ex;
             est.list_price_ex += user_norm.socketable_value_ex;
             est.high_ex += user_norm.socketable_value_ex;
         }
-        let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
+        let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
 
         PriceResult {
             item: item.clone(),
@@ -377,6 +389,7 @@ impl PriceEngine {
             estimate: est,
             knn_estimate: None,
             divine_in_ex,
+            chaos_in_ex,
             listings: Vec::new(),
             listing_pool: Vec::new(),
             live_filters: Vec::new(),
@@ -405,6 +418,7 @@ impl PriceEngine {
             return None;
         }
         let divine_in_ex = ninja_snap.divine_in_ex;
+        let chaos_in_ex = ninja_snap.chaos_in_ex();
         let (each_ex, chg_opt, label) =
             if let Some((ex, chg)) = ninja_snap.lookup_item_exchange(item) {
                 (ex, chg, "poe.ninja exchange rate")
@@ -434,7 +448,10 @@ impl PriceEngine {
         let rec = if total_ex < self.thresholds.vendor_threshold_ex {
             "Vendor / salvage".to_string()
         } else {
-            format!("List at {}", format_price(total_ex, divine_in_ex))
+            format!(
+                "List at {}",
+                format_price_market(total_ex, divine_in_ex, chaos_in_ex)
+            )
         };
         Some(PriceResult {
             item: item.clone(),
@@ -443,6 +460,7 @@ impl PriceEngine {
             estimate: est,
             knn_estimate: None,
             divine_in_ex,
+            chaos_in_ex,
             listings: Vec::new(),
             listing_pool: Vec::new(),
             live_filters: Vec::new(),
@@ -722,6 +740,7 @@ impl PriceEngine {
         cfg: &SearchConfig,
     ) -> PriceResult {
         let divine_in_ex = ninja_snap.divine_in_ex;
+        let chaos_in_ex = ninja_snap.chaos_in_ex();
         let triage = triage_item(&item);
 
         let user_norm = normalize_user_item(&item, ninja_snap);
@@ -856,46 +875,27 @@ impl PriceEngine {
                         }
                     }
                 }
-                let mut used_thin_market_ml = false;
+                let used_thin_market_ml = false;
                 let mut used_ninja_floor = false;
-                if est.n_used < 3 {
-                    if let Some((q25, q50, q75, n)) = ml_estimate.filter(|m| m.3 >= 15) {
-                        est = PriceEstimate {
-                            quick_sell_ex: (q50 * 0.90).max(0.2),
-                            fair_low_ex: q25,
-                            list_price_ex: q50,
-                            high_ex: q75,
-                            n_raw: est.n_raw,
-                            n_used: n,
-                            confidence: Confidence::Low,
-                            confidence_pct: 38,
-                            stale_count: est.stale_count,
-                            notes: vec![format!(
-                                "Model Estimate (Thin Market — {} slot samples)",
-                                n
-                            )],
-                        };
-                        used_thin_market_ml = true;
-                    } else if est.n_used == 0 {
-                        if let Some((floor_ex, chg)) = ninja_snap.lookup_stash_item(&item) {
-                            let mut note =
-                                "0 live Trade2 listings — showing poe.ninja floor".to_string();
-                            if let Some(c) = chg {
-                                note.push_str(&format!(" ({:+.1}% 7d)", c));
-                            }
-                            est = PriceEstimate::from_single(floor_ex, note);
-                            used_ninja_floor = true;
+                if est.n_used == 0 {
+                    if let Some((floor_ex, chg)) = ninja_snap.lookup_stash_item(&item) {
+                        let mut note =
+                            "0 live Trade2 listings — showing poe.ninja floor".to_string();
+                        if let Some(c) = chg {
+                            note.push_str(&format!(" ({:+.1}% 7d)", c));
                         }
+                        est = PriceEstimate::from_single(floor_ex, note);
+                        used_ninja_floor = true;
                     }
                 }
                 apply_velocity_adjustment(&mut est, &velocity);
-                if user_norm.socketable_value_ex > 0.0 {
+                if user_norm.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
                     est.quick_sell_ex += user_norm.socketable_value_ex;
                     est.fair_low_ex += user_norm.socketable_value_ex;
                     est.list_price_ex += user_norm.socketable_value_ex;
                     est.high_ex += user_norm.socketable_value_ex;
                 }
-                let rec = compute_recommendation(&est, mode, &self.thresholds, divine_in_ex);
+                let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
 
                 // Ingest snapshot into delisted-velocity tracker.
                 let q_key = format!("{}::{}::{}", self.league, mode.label(), query_json);
@@ -986,6 +986,7 @@ impl PriceEngine {
                     estimate: est,
                     knn_estimate,
                     divine_in_ex,
+                    chaos_in_ex,
                     listings,
                     listing_pool,
                     live_filters,
@@ -1026,7 +1027,7 @@ impl PriceEngine {
                         e.list_price_ex += user_norm.socketable_value_ex;
                         e.high_ex += user_norm.socketable_value_ex;
                     }
-                    let r = compute_recommendation(&e, mode, &self.thresholds, divine_in_ex);
+                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
                     return PriceResult {
                         item,
                         mode,
@@ -1034,6 +1035,7 @@ impl PriceEngine {
                         estimate: e,
                         knn_estimate,
                         divine_in_ex,
+                        chaos_in_ex,
                         listings: Vec::new(),
                         listing_pool: Vec::new(),
                         live_filters: Vec::new(),
@@ -1065,11 +1067,11 @@ impl PriceEngine {
                         stale_count: 0,
                         notes: vec![format!("Fallback to local KNN ({} neighbors)", n)],
                     };
-                    let r = compute_recommendation(&e, mode, &self.thresholds, divine_in_ex);
+                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
                     (PriceSource::Knn, e, r)
                 } else {
                     let e = PriceEstimate::empty(0, err.to_string());
-                    let r = "Price uncertain – try Broad".to_string();
+                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
                     (PriceSource::Trade, e, r)
                 };
 
@@ -1080,6 +1082,7 @@ impl PriceEngine {
                     estimate: est,
                     knn_estimate,
                     divine_in_ex,
+                    chaos_in_ex,
                     listings: Vec::new(),
                     listing_pool: Vec::new(),
                     live_filters: Vec::new(),
@@ -1446,16 +1449,44 @@ pub fn compute_recommendation(
     thresholds: &PriceThresholds,
     divine_in_ex: Option<f64>,
 ) -> String {
-    if matches!(est.confidence, Confidence::Low | Confidence::None) {
-        return "Price uncertain – try Broad".to_string();
+    compute_recommendation_market(est, mode, thresholds, divine_in_ex, None)
+}
+
+pub fn compute_recommendation_market(
+    est: &PriceEstimate,
+    mode: SearchMode,
+    thresholds: &PriceThresholds,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> String {
+    if est.n_used == 0 || est.confidence == Confidence::None {
+        return "Too few listings (0) — cannot price definitively. Try Relax & Retry, Broad, or Trade ↗"
+            .to_string();
+    }
+    if est.n_used < 3 && est.confidence == Confidence::Low {
+        return format!(
+            "Sample too low ({} listing{}) — cannot price definitively. Try Relax & Retry or Broad",
+            est.n_used,
+            if est.n_used == 1 { "" } else { "s" }
+        );
+    }
+    if est.confidence == Confidence::Low {
+        return "Low confidence — wide spread or thin market. Verify in Compare or try Broad"
+            .to_string();
     }
     if est.list_price_ex < thresholds.vendor_threshold_ex {
         return "Vendor / salvage".to_string();
     }
     if est.list_price_ex >= thresholds.narrow_threshold_ex && mode != SearchMode::Narrow {
-        return "Worth it – run Narrow search for exact list price".to_string();
+        return format!(
+            "Worth it (~{}) – run Narrow search for exact list price",
+            format_price_short_market(est.list_price_ex, divine_in_ex, chaos_in_ex)
+        );
     }
-    format!("List at {}", format_price(est.list_price_ex, divine_in_ex))
+    format!(
+        "List at {}",
+        format_price_market(est.list_price_ex, divine_in_ex, chaos_in_ex)
+    )
 }
 
 /// Checks whether a parsed item is a rare/unique/etc. worth keeping note of its rarity label.

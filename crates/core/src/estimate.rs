@@ -314,11 +314,11 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     let spread_score = (1.0 - (log_width / 1.4)).clamp(0.0, 1.0);
     let stale_ratio = (stale_count as f64) / (n_used as f64);
     let freshness_score = (1.0 - stale_ratio * 0.4).clamp(0.5, 1.0);
-    let conf_pct = ((0.45 * sample_score + 0.35 * spread_score + 0.20 * freshness_score) * 100.0)
+    let mut conf_pct = ((0.45 * sample_score + 0.35 * spread_score + 0.20 * freshness_score) * 100.0)
         .round()
         .clamp(0.0, 100.0) as u8;
 
-    let confidence = if n_eff >= 7.0 && log_width < 0.65 {
+    let mut confidence = if n_eff >= 7.0 && log_width < 0.65 {
         Confidence::High
     } else if n_eff >= 3.5 || n_used >= 5 {
         Confidence::Medium
@@ -327,6 +327,25 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     } else {
         Confidence::None
     };
+
+    if n_used == 1 {
+        conf_pct = conf_pct.min(25);
+        confidence = Confidence::Low;
+        notes.push("Only 1 listing found — too few comps for a reliable price".to_string());
+    } else if n_used == 2 {
+        conf_pct = conf_pct.min(38);
+        confidence = Confidence::Low;
+        notes.push("Only 2 listings found — sample too small for a reliable price".to_string());
+    } else if n_used <= 4 {
+        if confidence == Confidence::High {
+            confidence = Confidence::Medium;
+        }
+        conf_pct = conf_pct.min(62);
+        notes.push(format!(
+            "Small sample ({} comps) — verify in Compare or try Broad",
+            n_used
+        ));
+    }
 
     if n_used >= 8 && spread >= 0.6 {
         notes.push(format!("wide price spread (IQR/median = {:.2})", spread));
@@ -424,7 +443,7 @@ pub fn format_price(ex: f64, divine_in_ex: Option<f64>) -> String {
     }
 }
 
-/// Formats an Exalted Orb value compactly for tables.
+/// Compact formatter for tables.
 pub fn format_price_short(ex: f64, divine_in_ex: Option<f64>) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "—".to_string();
@@ -434,6 +453,69 @@ pub fn format_price_short(ex: f64, divine_in_ex: Option<f64>) -> String {
         _ if ex < 10.0 => format!("{:.1} ex", ex),
         _ => format!("{} ex", ex.round() as i64),
     }
+}
+
+/// Returns true when a mid-tier Exalted value should be displayed primarily in Chaos Orbs
+/// (below 1 Divine, Chaos worth >= 2 ex, and price >= max(3 * chaos_in_ex, 30 ex)).
+pub fn should_display_chaos(
+    ex: f64,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> bool {
+    if !ex.is_finite() || ex <= 0.0 {
+        return false;
+    }
+    if let Some(d) = divine_in_ex.filter(|d| d.is_finite() && *d > 0.0) {
+        if ex >= d {
+            return false;
+        }
+    }
+    if let Some(c) = chaos_in_ex.filter(|c| c.is_finite() && *c >= 2.0) {
+        return ex >= (c * 3.0).max(30.0);
+    }
+    false
+}
+
+/// Formats a price in the currency PoE 2 players actually list in: Exalted (<30 ex / <3 c),
+/// Chaos (mid-tier up to 1 div, with Exalted in parens), or Divine (>= 1 div, with Exalted in parens).
+pub fn format_price_market(
+    ex: f64,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> String {
+    if !ex.is_finite() || ex <= 0.0 {
+        return "—".to_string();
+    }
+    if should_display_chaos(ex, divine_in_ex, chaos_in_ex) {
+        let c = ex / chaos_in_ex.unwrap();
+        let c_str = if c < 10.0 {
+            format!("{:.1} c", c)
+        } else {
+            format!("{} c", c.round() as i64)
+        };
+        return format!("{} ({} ex)", c_str, ex.round() as i64);
+    }
+    format_price(ex, divine_in_ex)
+}
+
+/// Compact market formatter for KPI tiles, tables, and History: `12 ex`, `15 c`, `1.2 div`.
+pub fn format_price_short_market(
+    ex: f64,
+    divine_in_ex: Option<f64>,
+    chaos_in_ex: Option<f64>,
+) -> String {
+    if !ex.is_finite() || ex <= 0.0 {
+        return "—".to_string();
+    }
+    if should_display_chaos(ex, divine_in_ex, chaos_in_ex) {
+        let c = ex / chaos_in_ex.unwrap();
+        return if c < 10.0 {
+            format!("{:.1} c", c)
+        } else {
+            format!("{} c", c.round() as i64)
+        };
+    }
+    format_price_short(ex, divine_in_ex)
 }
 
 fn fmt_cur_val(val: f64, unit: &str) -> String {

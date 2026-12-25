@@ -709,6 +709,33 @@ pub fn slot_mod_weight_scored(
         } else {
             20.0
         }
+    } else if slot.contains("flask") || slot.contains("charm") {
+        if l.contains("recovery applied instantly") || l.contains("instant recovery") {
+            96.0
+        } else if l.contains("charges per second") {
+            94.0
+        } else if l.contains("increased amount recovered") {
+            if has_val && value >= 60.0 {
+                90.0
+            } else if has_val && value >= 40.0 {
+                82.0
+            } else {
+                58.0
+            }
+        } else if l.contains("reduced charges per use")
+            || l.contains("increased charges")
+            || l.contains("charges gained")
+        {
+            88.0
+        } else if l.contains("duration") {
+            84.0
+        } else if l.contains("increased recovery rate") {
+            80.0
+        } else if l.contains("guard") || l.contains("immunity") || l.contains("removes") {
+            78.0
+        } else {
+            35.0
+        }
     } else {
         // Helmets, Body Armours, Shields, Foci.
         if l.contains("total elemental resistance") || l.contains("resistance") {

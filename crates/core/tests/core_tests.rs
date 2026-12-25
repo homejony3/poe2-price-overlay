@@ -647,10 +647,9 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
             }
         }
     }
-    // 4+ enabled filters on weapon -> count group.
-    let enabled_n = rows.iter().filter(|r| r.enabled).count();
-    if enabled_n >= 4 {
-        assert_eq!(q["query"]["stats"][0]["type"], "count");
+    // Standard mode ALWAYS requires all checked filters ("and"), never dropping chase mods via "count".
+    if rows.iter().any(|r| r.enabled && r.kind != "equip") {
+        assert_eq!(q["query"]["stats"][0]["type"], "and");
     }
 
     // Complexity budgeter drops excess filters.
@@ -2974,4 +2973,247 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
     assert!(!w_rows.iter().any(|r| r.kind == "equip"));
     assert!(wq.pointer("/query/filters/equipment_filters/filters/pdps").is_none());
     assert!(wq.pointer("/query/filters/equipment_filters/filters/dps").is_none());
+}
+
+#[test]
+fn magic_flasks_use_exact_base_flask_category_and_decimal_breakpoints() {
+    let db = StatDb::from_json_str(
+        r##"{
+            "result": [
+                { "label": "Explicit", "entries": [
+                    { "id": "explicit.stat_700317374", "text": "#% increased Amount Recovered", "type": "explicit" },
+                    { "id": "explicit.stat_1873752457", "text": "Gains # Charges per Second", "type": "explicit" },
+                    { "id": "explicit.stat_2503377690", "text": "#% of Recovery applied Instantly", "type": "explicit" }
+                ] }
+            ]
+        }"##,
+    )
+    .unwrap();
+    let bases = vec![
+        "Ultimate Life Flask".to_string(),
+        "Ultimate Mana Flask".to_string(),
+    ];
+    let cfg = SearchConfig::default();
+
+    let life_raw = "Item Class: Life Flasks\nRarity: Magic\nFull-bodied Ultimate Life Flask of the Sylvan\n--------\nRecovers 1398 (augmented) Life over 3 Seconds\nConsumes 10 of 75 Charges on use\nCurrently has 0 Charges\n--------\nRequires: Level 60\n--------\nItem Level: 79\n--------\n{ Prefix Modifier \"Full-bodied\" (Tier: 6) }\n52(51-55)% increased Amount Recovered\n{ Suffix Modifier \"of the Sylvan\" (Tier: 1) }\nGains 0.25 Charges per Second\n--------\nRight click to drink. Can only hold charges while in belt. Refill at Wells or by killing monsters.\n";
+    let life_item = parse_item_text_with_bases(life_raw, &bases).unwrap();
+    assert_eq!(life_item.base_type, "Ultimate Life Flask");
+    assert!(
+        !life_item.mods.iter().any(|m| m.text.contains("Currently has")),
+        "Currently has 0 Charges must not parse as a mod"
+    );
+    let (lq, l_rows) = build_query(&life_item, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(lq["query"]["type"], "Ultimate Life Flask");
+    assert_eq!(lq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "magic");
+    let chg = l_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_1873752457")
+        .expect("charges/sec row");
+    assert!(chg.enabled, "T1 charges/sec must stay enabled");
+    let cmin = chg.min.expect("charges/sec min");
+    assert!(
+        (0.20..=0.25).contains(&cmin),
+        "expected decimal min in 0.20..=0.25, got {}",
+        cmin
+    );
+    let (lbq, _) = build_query(&life_item, &db, SearchMode::Broad, &cfg, None);
+    assert_eq!(
+        lbq["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+        "flask.life"
+    );
+
+    let mana_raw = "Item Class: Mana Flasks\nRarity: Magic\nBubbling Ultimate Mana Flask of the Foliage\n--------\nRecovers 310 Mana over 3 Seconds\nConsumes 10 of 75 Charges on use\nCurrently has 0 Charges\n--------\nRequires: Level 60\n--------\nItem Level: 79\n--------\n{ Prefix Modifier \"Bubbling\" (Tier: 1) }\n29(28-30)% of Recovery applied Instantly\n{ Suffix Modifier \"of the Foliage\" (Tier: 3) }\nGains 0.15 Charges per Second\n--------\nRight click to drink. Can only hold charges while in belt. Refill at Wells or by killing monsters.\n";
+    let mana_item = parse_item_text_with_bases(mana_raw, &bases).unwrap();
+    assert_eq!(mana_item.base_type, "Ultimate Mana Flask");
+    let (mq, m_rows) = build_query(&mana_item, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(mq["query"]["type"], "Ultimate Mana Flask");
+    assert_eq!(mq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "magic");
+    let inst = m_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_2503377690")
+        .expect("instant recovery row");
+    assert!(inst.enabled, "T1 instant recovery must be enabled");
+    let mchg = m_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_1873752457")
+        .expect("mana charges/sec row");
+    let mmin = mchg.min.expect("mana charges/sec min");
+    let mmax = mchg.max.expect("mana charges/sec max");
+    assert!(
+        (0.11..=0.15).contains(&mmin),
+        "expected decimal min in 0.11..=0.15, got {}",
+        mmin
+    );
+    assert!(
+        (0.15..=0.25).contains(&mmax),
+        "expected decimal max in 0.15..=0.25, got {}",
+        mmax
+    );
+    let (mbq, _) = build_query(&mana_item, &db, SearchMode::Broad, &cfg, None);
+    assert_eq!(
+        mbq["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+        "flask.mana"
+    );
+}
+
+#[test]
+fn unidentified_tier5_and_exceptional_normal_bases_build_valid_queries() {
+    let db = StatDb::from_json_str(r#"{"result":[]}"#).unwrap();
+    let cfg = SearchConfig::default();
+
+    let unid_raw = "Item Class: Body Armours\nRarity: Rare\nExceptional Warlord Cuirass\n--------\nItem Level: 81\n--------\nUnidentified (Tier 5)\n";
+    let unid = parse_item_text(unid_raw).unwrap();
+    assert_eq!(unid.base_type, "Warlord Cuirass");
+    assert!(unid.unidentified);
+    assert_eq!(unid.unidentified_tier, Some(5));
+    let (uq, _) = build_query(&unid, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(uq["query"]["type"], "Warlord Cuirass");
+    assert_eq!(uq["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"], "false");
+    assert_eq!(uq["query"]["filters"]["misc_filters"]["filters"]["unidentified_tier"]["min"], 5);
+    assert_eq!(uq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 81);
+
+    let norm_raw = "Item Class: Belts\nRarity: Normal\nSuperior Heavy Belt\n--------\nQuality: +25% (augmented)\n--------\nItem Level: 78\n";
+    let norm = parse_item_text(norm_raw).unwrap();
+    assert_eq!(norm.base_type, "Heavy Belt");
+    let (nq, _) = build_query(&norm, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(nq["query"]["type"], "Heavy Belt");
+    assert!(nq.pointer("/query/filters/type_filters/filters/category").is_none());
+    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "normal");
+    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 78);
+    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["quality"]["min"], 25);
+}
+
+#[test]
+fn standard_mode_requires_all_checked_mods_and_skips_redundant_hybrid_phys_weapon_mod() {
+    let db = StatDb::from_json_str(
+        r##"{
+            "result": [
+                { "id": "explicit", "entries": [
+                    { "id": "explicit.stat_phys_pct", "text": "#% increased Physical Damage", "type": "explicit" },
+                    { "id": "explicit.stat_acc", "text": "+# to Accuracy Rating", "type": "explicit" },
+                    { "id": "explicit.stat_ele_atk", "text": "#% increased Elemental Damage with Attacks", "type": "explicit" },
+                    { "id": "explicit.stat_flat_phys", "text": "Adds # to # Physical Damage", "type": "explicit" },
+                    { "id": "explicit.stat_mana_kill", "text": "Gain # Mana per enemy killed", "type": "explicit" },
+                    { "id": "explicit.stat_melee_lvl", "text": "+# to Level of all Melee Skills", "type": "explicit" },
+                    { "id": "explicit.stat_as", "text": "#% increased Attack Speed (Local)", "type": "explicit" }
+                ] },
+                { "id": "implicit", "entries": [
+                    { "id": "implicit.stat_range", "text": "#% increased Melee Strike Range with this weapon", "type": "implicit" }
+                ] }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let raw = "Item Class: Two Hand Swords\nRarity: Rare\nFate Beak\nGreatsword\n--------\nQuality: +20% (augmented)\nPhysical Damage: 196-461 (augmented)\nCritical Hit Chance: 7.50%\nAttacks per Second: 1.10 (augmented)\n--------\nRequires: Level 73, 171 (augmented) Str, 62 (augmented) Dex\n--------\nSockets: S S \n--------\nItem Level: 81\n--------\n36% increased Physical Damage (rune)\n--------\n{ Implicit Modifier — Attack }\n25% increased Melee Strike Range with this weapon\n--------\n{ Fractured Prefix Modifier \"Conqueror's\" (Tier: 3) — Damage, Physical, Attack }\n61(55-64)% increased Physical Damage\n+126(124-149) to Accuracy Rating\n{ Prefix Modifier \"Devastating\" (Tier: 1) — Damage, Elemental, Fire, Cold, Lightning }\n129(120-139)% increased Elemental Damage with Attacks\n{ Desecrated Prefix Modifier \"Glinting\" (Tier: 9) — Damage, Physical, Attack }\nAdds 2(2-3) to 5(5-7) Physical Damage\n{ Fractured Suffix Modifier \"of Assimilation\" (Tier: 1) — Mana }\nGain 37(36-45) Mana per enemy killed\n{ Suffix Modifier \"of Conflict\" (Tier: 3) — Attack }\n+3 to Level of all Melee Skills\n{ Suffix Modifier \"of Ease\" (Tier: 7) — Attack, Speed }\n10(8-10)% increased Attack Speed\n--------\nFractured Item\n";
+    let item = parse_item_text(raw).unwrap();
+    let cfg = SearchConfig::default();
+
+    let (std_q, std_rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(std_q["query"]["stats"][0]["type"], "and");
+
+    let melee_row = std_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_melee_lvl")
+        .expect("melee skills row");
+    assert!(melee_row.enabled, "+3 Melee Skills must stay enabled");
+
+    let ele_row = std_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_ele_atk")
+        .expect("ele attack row");
+    assert!(ele_row.enabled, "T1 Ele Damage with Attacks must stay enabled");
+
+    let phys_row = std_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_phys_pct")
+        .expect("Conqueror's hybrid phys row");
+    assert!(
+        !phys_row.enabled,
+        "redundant hybrid local phys/acc must not be re-enabled by its accuracy line"
+    );
+
+    let filters = std_q["query"]["stats"][0]["filters"].as_array().unwrap();
+    let melee_f = filters
+        .iter()
+        .find(|f| f["id"] == "explicit.stat_melee_lvl")
+        .expect("+3 Melee Skills must be required in Standard AND group");
+    assert_eq!(melee_f["value"]["min"], 3.0);
+    assert_eq!(melee_f["value"]["max"], 3.0);
+
+    // Broad mode must ALSO keep +3 Melee Skills inside a mandatory "and" group.
+    let (brd_q, _) = build_query(&item, &db, SearchMode::Broad, &cfg, None);
+    assert_eq!(brd_q["query"]["stats"][0]["type"], "and");
+    assert!(
+        brd_q["query"]["stats"][0]["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "explicit.stat_melee_lvl"),
+        "Broad mode must keep +3 Melee Skills mandatory"
+    );
+}
+
+#[test]
+fn market_currency_formatter_converts_high_exalted_to_chaos_and_divine() {
+    use poe2_price_core::{
+        format_price_market, format_price_short_market, should_display_chaos,
+    };
+    let div = Some(300.0);
+    let chaos = Some(12.5);
+
+    assert!(!should_display_chaos(15.0, div, chaos));
+    assert_eq!(format_price_market(15.0, div, chaos), "15 ex (0.05 div)");
+    assert_eq!(format_price_short_market(15.0, div, chaos), "15 ex");
+
+    assert!(should_display_chaos(58.0, div, chaos));
+    assert_eq!(format_price_market(58.0, div, chaos), "4.6 c (58 ex)");
+    assert_eq!(format_price_short_market(58.0, div, chaos), "4.6 c");
+
+    assert!(should_display_chaos(186.0, div, chaos));
+    assert_eq!(format_price_market(186.0, div, chaos), "15 c (186 ex)");
+    assert_eq!(format_price_short_market(186.0, div, chaos), "15 c");
+
+    assert!(!should_display_chaos(360.0, div, chaos));
+    assert_eq!(format_price_market(360.0, div, chaos), "1.2 div (360 ex)");
+    assert_eq!(format_price_short_market(360.0, div, chaos), "1.2 div");
+
+    // Without chaos rate, gracefully falls back to ex/div.
+    assert!(!should_display_chaos(186.0, div, None));
+    assert_eq!(format_price_market(186.0, div, None), "186 ex (0.62 div)");
+}
+
+#[test]
+fn low_sample_size_caps_confidence_and_warns_not_definitive() {
+    use poe2_price_core::{compute_recommendation, PriceThresholds};
+    let now = Utc::now();
+    let cfg_t = PriceThresholds::default();
+    let mk = |i: usize, p: f64| ListingSample {
+        price_ex: Some(p),
+        indexed: Some(now),
+        account: format!("acct_{}", i),
+        buyout_kind: BuyoutKind::InstantBuyout,
+        similarity_weight: 1.0,
+    };
+
+    let e0 = estimate(&[], now);
+    assert_eq!(e0.confidence, Confidence::None);
+    let r0 = compute_recommendation(&e0, SearchMode::Standard, &cfg_t, Some(300.0));
+    assert!(r0.contains("Too few listings") && r0.contains("cannot price definitively"));
+
+    let e1 = estimate(&[mk(0, 50.0)], now);
+    assert_eq!(e1.confidence, Confidence::Low);
+    assert!(e1.confidence_pct <= 25, "got {}", e1.confidence_pct);
+    let r1 = compute_recommendation(&e1, SearchMode::Standard, &cfg_t, Some(300.0));
+    assert!(r1.contains("Sample too low (1 listing)") && r1.contains("cannot price definitively"));
+
+    let e2 = estimate(&[mk(0, 50.0), mk(1, 52.0)], now);
+    assert_eq!(e2.confidence, Confidence::Low);
+    assert!(e2.confidence_pct <= 38, "got {}", e2.confidence_pct);
+    let r2 = compute_recommendation(&e2, SearchMode::Standard, &cfg_t, Some(300.0));
+    assert!(r2.contains("Sample too low (2 listings)"));
+
+    let e3 = estimate(&[mk(0, 50.0), mk(1, 51.0), mk(2, 52.0)], now);
+    assert_ne!(e3.confidence, Confidence::High);
+    assert!(e3.confidence_pct <= 62, "got {}", e3.confidence_pct);
 }

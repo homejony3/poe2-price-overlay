@@ -267,6 +267,9 @@ pub fn round_human_breakpoint(val: f64, pct: f64, tight: bool) -> f64 {
     if scaled <= 0.0 {
         return scaled.floor();
     }
+    if val > 0.0 && val < 5.0 && (val - val.round()).abs() >= 1e-6 {
+        return ((scaled * 100.0).floor() / 100.0).max(0.01);
+    }
     if tight {
         return scaled.floor().max(if val > 0.0 { 1.0 } else { 0.0 });
     }
@@ -299,6 +302,9 @@ pub fn round_up_breakpoint(val: f64, pct: f64) -> f64 {
     let scaled = val * (pct / 100.0);
     if scaled <= 0.0 {
         return scaled.ceil();
+    }
+    if val > 0.0 && val < 5.0 && (val - val.round()).abs() >= 1e-6 {
+        return (scaled * 100.0).ceil() / 100.0;
     }
     if scaled >= 100.0 {
         (scaled / 10.0).ceil() * 10.0
@@ -348,6 +354,16 @@ pub fn enforce_complexity_budget(rows: &mut [FilterRow], item_class: &str) {
             None => break,
         }
     }
+}
+
+fn is_mandatory_chase_stat(label: &str) -> bool {
+    let l = label.to_ascii_lowercase();
+    l.contains("to level of ")
+        || l.contains("additional arrow")
+        || l.contains("additional projectile")
+        || l.contains("movement speed")
+        || l.contains("to spirit")
+        || l.contains("charm slot")
 }
 
 fn is_count_slot(item_class: &str) -> bool {
@@ -459,10 +475,20 @@ pub fn build_query_with_meta(
             }
         }
         _ => {
+            let cls_low = item.item_class.to_ascii_lowercase();
+            let is_flask_or_charm = cls_low.contains("flask") || cls_low.contains("charm");
+            let has_any_active_stat = rows.iter().any(|r| r.enabled && r.kind != "equip");
+            let has_any_equip_dps = rows.iter().any(|r| r.enabled && r.kind == "equip");
+            let force_exact_base = item.rarity == Rarity::Normal
+                || item.unidentified
+                || (is_flask_or_charm && mode != SearchMode::Broad);
+
             // WearableRare in Broad/Standard searches by category (e.g. ALL Two-Handed Swords).
-            // CraftingBase and Narrow search by exact base type.
-            let use_category =
-                mode == SearchMode::Broad || (route == ItemRoute::WearableRare && mode == SearchMode::Standard);
+            // Normal bases, Unidentified (Tier N), Flasks/Charms (non-Broad), CraftingBase, and Narrow use exact base.
+            let use_category = !force_exact_base
+                && (mode == SearchMode::Broad
+                    || (route == ItemRoute::WearableRare && mode == SearchMode::Standard))
+                && (has_any_active_stat || has_any_equip_dps || item.base_type.is_empty());
             if use_category {
                 if let Some(cat) = trade_category_for_item_class(&item.item_class) {
                     type_f.insert("category".to_string(), json!({ "option": cat }));
@@ -488,8 +514,47 @@ pub fn build_query_with_meta(
                 if !item.is_fractured && !item.mods.iter().any(|m| m.kind == ModKind::Fractured) {
                     misc_f.insert("fractured_item".to_string(), json!({ "option": "false" }));
                 }
+            } else if item.rarity == Rarity::Normal
+                || item.unidentified
+                || (is_flask_or_charm && matches!(item.rarity, Rarity::Magic | Rarity::Normal))
+            {
+                let r_opt = match item.rarity {
+                    Rarity::Normal => "normal",
+                    Rarity::Magic => "magic",
+                    Rarity::Rare => "rare",
+                    _ => "nonunique",
+                };
+                type_f.insert("rarity".to_string(), json!({ "option": r_opt }));
             } else {
                 type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+            }
+
+            if item.unidentified {
+                misc_f.insert("identified".to_string(), json!({ "option": "false" }));
+                if let Some(ut) = item.unidentified_tier {
+                    misc_f.insert("unidentified_tier".to_string(), json!({ "min": ut }));
+                }
+                if !type_f.contains_key("ilvl") {
+                    if let Some(ilvl) = item.ilvl {
+                        if max_ilvl > 1 && ilvl >= 70 {
+                            type_f.insert("ilvl".to_string(), json!({ "min": ilvl.min(max_ilvl) }));
+                        }
+                    }
+                }
+            }
+            if item.rarity == Rarity::Normal && !type_f.contains_key("ilvl") {
+                if let Some(ilvl) = item.ilvl {
+                    if max_ilvl > 1 && ilvl >= 70 {
+                        type_f.insert("ilvl".to_string(), json!({ "min": ilvl.min(max_ilvl) }));
+                    }
+                }
+            }
+            if is_flask_or_charm && mode != SearchMode::Broad {
+                if let Some(q) = item.quality {
+                    if q >= 20 {
+                        type_f.insert("quality".to_string(), json!({ "min": q }));
+                    }
+                }
             }
 
             if item.corrupted {
@@ -607,69 +672,83 @@ pub fn build_query_with_meta(
     }
 
     // Stat filters (emit primary + any unified hybrid component stats; skip equipment rows).
-    let active_filters: Vec<Value> = rows
-        .iter()
-        .filter(|r| r.enabled && r.kind != "equip")
-        .flat_map(|r| {
-            let mut out = Vec::with_capacity(1 + r.extra_stats.len());
-            let mut val_obj = Map::new();
-            if let Some(opt) = &r.option {
-                val_obj.insert("option".to_string(), opt.clone());
-            } else {
-                if let Some(min) = r.min {
-                    val_obj.insert("min".to_string(), json!(min));
-                }
-                if let Some(max) = r.max {
-                    val_obj.insert("max".to_string(), json!(max));
-                }
+    let row_to_filters = |r: &FilterRow| -> Vec<Value> {
+        let mut out = Vec::with_capacity(1 + r.extra_stats.len());
+        let mut val_obj = Map::new();
+        if let Some(opt) = &r.option {
+            val_obj.insert("option".to_string(), opt.clone());
+        } else {
+            if let Some(min) = r.min {
+                val_obj.insert("min".to_string(), json!(min));
+            }
+            if let Some(max) = r.max {
+                val_obj.insert("max".to_string(), json!(max));
+            }
+        }
+        out.push(json!({
+            "id": r.stat_id,
+            "value": Value::Object(val_obj),
+            "disabled": false
+        }));
+        for es in &r.extra_stats {
+            let mut evo = Map::new();
+            if let Some(min) = es.min {
+                evo.insert("min".to_string(), json!(min));
+            }
+            if let Some(max) = es.max {
+                evo.insert("max".to_string(), json!(max));
             }
             out.push(json!({
-                "id": r.stat_id,
-                "value": Value::Object(val_obj),
+                "id": es.stat_id,
+                "value": Value::Object(evo),
                 "disabled": false
             }));
-            for es in &r.extra_stats {
-                let mut evo = Map::new();
-                if let Some(min) = es.min {
-                    evo.insert("min".to_string(), json!(min));
-                }
-                if let Some(max) = es.max {
-                    evo.insert("max".to_string(), json!(max));
-                }
-                out.push(json!({
-                    "id": es.stat_id,
-                    "value": Value::Object(evo),
-                    "disabled": false
-                }));
-            }
-            out
-        })
-        .collect();
+        }
+        out
+    };
 
-    if !active_filters.is_empty() {
-        let use_count_group = (mode == SearchMode::Broad && active_filters.len() >= 2)
-            || (mode == SearchMode::Standard
-                && route == ItemRoute::WearableRare
-                && is_count_slot(&item.item_class)
-                && active_filters.len() >= 4);
-        let stats_block = if use_count_group {
-            let min_count = if mode == SearchMode::Broad {
-                (active_filters.len() - 1).max(1)
+    if mode != SearchMode::Broad {
+        // Standard & Narrow ALWAYS require every checked modifier ("and"), so price-asc
+        // never drops expensive mods like "+3 to Level of all Melee Skills".
+        let active_filters: Vec<Value> = rows
+            .iter()
+            .filter(|r| r.enabled && r.kind != "equip")
+            .flat_map(row_to_filters)
+            .collect();
+        if !active_filters.is_empty() {
+            query.insert(
+                "stats".to_string(),
+                json!([{ "type": "and", "filters": active_filters }]),
+            );
+        }
+    } else {
+        // Broad mode keeps mandatory chase mods in an "and" group and relaxes only secondary mods.
+        let mut mand: Vec<Value> = Vec::new();
+        let mut opt: Vec<Value> = Vec::new();
+        for r in rows.iter().filter(|r| r.enabled && r.kind != "equip") {
+            let fs = row_to_filters(r);
+            if is_mandatory_chase_stat(&r.label) {
+                mand.extend(fs);
             } else {
-                (active_filters.len() - 1).max(2)
-            };
-            json!([{
+                opt.extend(fs);
+            }
+        }
+        let mut groups: Vec<Value> = Vec::new();
+        if !mand.is_empty() {
+            groups.push(json!({ "type": "and", "filters": mand }));
+        }
+        if opt.len() >= 2 {
+            groups.push(json!({
                 "type": "count",
-                "value": { "min": min_count },
-                "filters": active_filters
-            }])
-        } else {
-            json!([{
-                "type": "and",
-                "filters": active_filters
-            }])
-        };
-        query.insert("stats".to_string(), stats_block);
+                "value": { "min": (opt.len() - 1).max(1) },
+                "filters": opt
+            }));
+        } else if !opt.is_empty() {
+            groups.push(json!({ "type": "and", "filters": opt }));
+        }
+        if !groups.is_empty() {
+            query.insert("stats".to_string(), Value::Array(groups));
+        }
     }
 
     let body = json!({
@@ -1095,7 +1174,12 @@ fn build_default_rows(
                 let max_v = if mode == SearchMode::Broad || crafting_base || m.tier == Some(1) {
                     None
                 } else if line_ranges.len() == 1 && line_ranges[0].1 > line_ranges[0].0 {
-                    Some(line_ranges[0].1.ceil())
+                    let (lo, hi) = line_ranges[0];
+                    if hi < 5.0 && ((hi - hi.round()).abs() >= 1e-6 || (lo - lo.round()).abs() >= 1e-6) {
+                        Some((hi * 100.0).ceil() / 100.0)
+                    } else {
+                        Some(hi.ceil())
+                    }
                 } else if line_ranges.len() == 2 {
                     Some(((line_ranges[0].1 + line_ranges[1].1) / 2.0).ceil())
                 } else if mode == SearchMode::Standard {
@@ -1132,9 +1216,9 @@ fn build_default_rows(
             let rest: Vec<MatchedComp> = it.collect();
             let mut label_lines = vec![first.label];
             let mut extra_stats = Vec::with_capacity(rest.len());
-            let mut any_enabled = first.enabled;
+            let mut all_enabled = first.enabled;
             for c in rest {
-                any_enabled |= c.enabled;
+                all_enabled &= c.enabled;
                 label_lines.push(c.label.clone());
                 extra_stats.push(HybridStatPart {
                     stat_id: c.stat_id,
@@ -1151,7 +1235,7 @@ fn build_default_rows(
                 min: first.min,
                 max: first.max,
                 option: first.option,
-                enabled: any_enabled,
+                enabled: all_enabled,
                 kind: m.kind.label().to_string(),
                 affix_tag: tag,
                 extra_stats,

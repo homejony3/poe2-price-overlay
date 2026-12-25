@@ -32,6 +32,8 @@ static RE_STACK: Lazy<Regex> = Lazy::new(|| Regex::new(r"Stack Size:\s*([\d,\.]+
 static RE_LEVEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^Level:\s*(\d+)").unwrap());
 static RE_MAP_TIER: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:Waystone|Map)\s+Tier:\s*(\d+)").unwrap());
+static RE_UNIDENTIFIED: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^Unidentified(?:\s*\(Tier\s*(\d+)\))?$").unwrap());
 
 /// Strips PoE2 bracket markup like `[Physical|Physical]` or `[Hit]` and collapses whitespace.
 pub fn strip_markup(s: &str) -> String {
@@ -107,6 +109,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     let mut sockets = 0u32;
     let mut corrupted = false;
     let mut unidentified = false;
+    let mut unidentified_tier = None;
     let mut mirrored = false;
     let mut sanctified = false;
     let mut is_fractured = false;
@@ -205,17 +208,19 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                 continue;
             }
 
+            if let Some(cap) = RE_UNIDENTIFIED.captures(line) {
+                flush_pending(&active_header, &mut pending_lines, &mut mods);
+                unidentified = true;
+                unidentified_tier = cap.get(1).and_then(|m| m.as_str().parse::<u8>().ok());
+                section_had_props = true;
+                continue;
+            }
+
             // Status flags.
             match line.as_str() {
                 "Corrupted" => {
                     flush_pending(&active_header, &mut pending_lines, &mut mods);
                     corrupted = true;
-                    section_had_props = true;
-                    continue;
-                }
-                "Unidentified" => {
-                    flush_pending(&active_header, &mut pending_lines, &mut mods);
-                    unidentified = true;
                     section_had_props = true;
                     continue;
                 }
@@ -310,17 +315,28 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     }
     let (open_prefixes, open_suffixes) = compute_open_affixes(rarity, &item_class, &mods);
 
+    let mut clean_base = base_type;
+    if rarity == Rarity::Normal || unidentified {
+        for pfx in ["Superior ", "Exceptional "] {
+            if let Some(stripped) = clean_base.strip_prefix(pfx) {
+                clean_base = stripped.trim().to_string();
+                break;
+            }
+        }
+    }
+
     Ok(ParsedItem {
         item_class,
         rarity,
         name,
-        base_type,
+        base_type: clean_base,
         ilvl,
         quality,
         catalyst_type,
         sockets,
         corrupted,
         unidentified,
+        unidentified_tier,
         mirrored,
         sanctified,
         is_fractured,
@@ -796,6 +812,7 @@ fn is_untracked_property_line(line: &str, suffix_kind: Option<ModKind>) -> bool 
         "Revives Available:",
         "Area Level:",
         "Charges:",
+        "Currently has ",
         "Uses:",
         "Recovers ",
         "Lasts ",

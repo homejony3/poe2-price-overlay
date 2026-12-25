@@ -7,9 +7,10 @@ use crate::win;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use global_hotkey::GlobalHotKeyManager;
 use poe2_price_core::{
-    app_data_dir, filter_listing_pool, format_price, format_price_short, format_price_tooltip,
-    format_range_tooltip, is_magic_or_normal_crafting_base, is_safe_auto_skip_trash,
-    is_safe_auto_skip_unique, parse_item_text_with_bases, rarity_label, triage_item, BuyoutKind,
+    app_data_dir, filter_listing_pool, format_price, format_price_market, format_price_short,
+    format_price_short_market, format_price_tooltip, format_range_tooltip,
+    is_magic_or_normal_crafting_base, is_safe_auto_skip_trash, is_safe_auto_skip_unique,
+    parse_item_text_with_bases, rarity_label, should_display_chaos, triage_item, BuyoutKind,
     Confidence, FilterRow, ItemRoute, ParsedItem, PriceEngine, PriceEstimate, PriceResult,
     PriceSource, Rarity, RateLimitStatus, SearchMode, TradeClient, TriageBadge,
 };
@@ -1544,9 +1545,10 @@ impl OverlayApp {
                                                                         );
                                                                         let lbl = ui.label(
                                                                             RichText::new(
-                                                                                format_price_short(
+                                                                                format_price_short_market(
                                                                                     v,
                                                                                     divine_in_ex,
+                                                                                    self.chaos_in_ex,
                                                                                 ),
                                                                             )
                                                                             .size(11.5)
@@ -1572,9 +1574,10 @@ impl OverlayApp {
                                                                     ui.label(
                                                                         RichText::new(format!(
                                                                             "~{} …",
-                                                                            format_price_short(
+                                                                            format_price_short_market(
                                                                                 v,
-                                                                                divine_in_ex
+                                                                                divine_in_ex,
+                                                                                self.chaos_in_ex
                                                                             )
                                                                         ))
                                                                         .size(10.5)
@@ -1681,6 +1684,7 @@ impl OverlayApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         exalt_icon: Option<egui::TextureId>,
+        chaos_icon: Option<egui::TextureId>,
         divine_icon: Option<egui::TextureId>,
     ) {
         let item_opt = self.current_item.clone();
@@ -1860,7 +1864,11 @@ impl OverlayApp {
                                         theme::meta_pill(ui, "Corrupted", theme::STATUS_BAD);
                                     }
                                     if item.unidentified {
-                                        theme::meta_pill(ui, "Unidentified", theme::STATUS_WARN);
+                                        let unid_lbl = match item.unidentified_tier {
+                                            Some(t) => format!("Unidentified (Tier {})", t),
+                                            None => "Unidentified".to_string(),
+                                        };
+                                        theme::meta_pill(ui, &unid_lbl, theme::STATUS_WARN);
                                     }
                                     let triage = triage_item(&item);
                                     theme::meta_pill(ui, triage.route.label(), theme::GOLD);
@@ -1888,11 +1896,29 @@ impl OverlayApp {
 
                     if let Some(res) = res_opt {
                         let est = &res.estimate;
+                        let chaos_ex = res.chaos_in_ex.or(self.chaos_in_ex);
                         let is_div = res
                             .divine_in_ex
                             .map(|d| est.list_price_ex >= d)
                             .unwrap_or(false);
-                        let hero_orb = if is_div { divine_icon } else { exalt_icon };
+                        let is_chaos = should_display_chaos(
+                            est.list_price_ex,
+                            res.divine_in_ex,
+                            chaos_ex,
+                        );
+                        let hero_orb = if is_div {
+                            divine_icon
+                        } else if is_chaos {
+                            chaos_icon.or(exalt_icon)
+                        } else {
+                            exalt_icon
+                        };
+                        let thin_live = res.source == PriceSource::Trade && est.n_used < 3;
+                        let hero_tip = format_price_tooltip(
+                            est.list_price_ex,
+                            res.divine_in_ex,
+                            chaos_ex,
+                        );
 
                         // Hero price card.
                         theme::gothic_card(ui, theme::GOTHIC_FILIGREE, |ui| {
@@ -1906,20 +1932,28 @@ impl OverlayApp {
                             }
 
                             ui.horizontal(|ui| {
-                                icons::draw_inline_icon(ui, hero_orb, 22.0);
-                                let hero_lbl = ui.label(
-                                    RichText::new(format_price(est.list_price_ex, res.divine_in_ex))
+                                if est.list_price_ex > 0.0 {
+                                    icons::draw_inline_icon(ui, hero_orb, 22.0);
+                                    let hero_lbl = ui.label(
+                                        RichText::new(format_price_market(
+                                            est.list_price_ex,
+                                            res.divine_in_ex,
+                                            chaos_ex,
+                                        ))
                                         .size(23.0)
                                         .strong()
                                         .color(theme::GOLD),
-                                );
-                                let hero_tip = format_price_tooltip(
-                                    est.list_price_ex,
-                                    res.divine_in_ex,
-                                    self.chaos_in_ex,
-                                );
-                                if !hero_tip.is_empty() {
-                                    hero_lbl.on_hover_text(hero_tip);
+                                    );
+                                    if !hero_tip.is_empty() {
+                                        hero_lbl.on_hover_text(&hero_tip);
+                                    }
+                                } else if !self.loading {
+                                    ui.label(
+                                        RichText::new("Not enough data")
+                                            .size(20.0)
+                                            .strong()
+                                            .color(theme::TEXT_MUTED),
+                                    );
                                 }
                                 if self.loading {
                                     ui.spinner();
@@ -1960,11 +1994,11 @@ impl OverlayApp {
                                     _ => theme::TEXT_MUTED,
                                 };
                                 theme::meta_pill(ui, &res.velocity.label, vel_col);
-                                if res.used_thin_market_ml {
+                                if thin_live && !self.loading {
                                     theme::meta_pill(
                                         ui,
-                                        "Model Estimate (Thin Market)",
-                                        theme::GOLD,
+                                        &format!("Low Sample ({} comps)", est.n_used),
+                                        theme::STATUS_WARN,
                                     );
                                 }
                                 if let Some(ms) = self.last_check_ms {
@@ -1977,41 +2011,67 @@ impl OverlayApp {
                             ui.add_space(6.0);
 
                             // Uniform 3-tile KPI strip.
-                            let fair_range = if est.high_ex > est.fair_low_ex && est.fair_low_ex > 0.0 {
+                            let quick_txt = if thin_live {
+                                "—".to_string()
+                            } else {
+                                format_price_short_market(
+                                    est.quick_sell_ex,
+                                    res.divine_in_ex,
+                                    chaos_ex,
+                                )
+                            };
+                            let quick_tip = if thin_live {
+                                "Need at least 3 live listings for a reliable quick-sell price"
+                                    .to_string()
+                            } else {
+                                format_price_tooltip(est.quick_sell_ex, res.divine_in_ex, chaos_ex)
+                            };
+                            let no_fair_range = res.source == PriceSource::Trade && est.n_used < 2;
+                            let fair_range = if no_fair_range {
+                                "—".to_string()
+                            } else if est.high_ex > est.fair_low_ex && est.fair_low_ex > 0.0 {
                                 format!(
                                     "{} – {}",
-                                    format_price_short(est.fair_low_ex, res.divine_in_ex),
-                                    format_price_short(est.high_ex, res.divine_in_ex)
+                                    format_price_short_market(
+                                        est.fair_low_ex,
+                                        res.divine_in_ex,
+                                        chaos_ex
+                                    ),
+                                    format_price_short_market(
+                                        est.high_ex,
+                                        res.divine_in_ex,
+                                        chaos_ex
+                                    )
                                 )
                             } else {
-                                format_price_short(est.list_price_ex, res.divine_in_ex)
+                                format_price_short_market(
+                                    est.list_price_ex,
+                                    res.divine_in_ex,
+                                    chaos_ex,
+                                )
                             };
-                            let quick_tip = format_price_tooltip(
-                                est.quick_sell_ex,
-                                res.divine_in_ex,
-                                self.chaos_in_ex,
-                            );
-                            let fair_tip = if est.high_ex > est.fair_low_ex && est.fair_low_ex > 0.0
-                            {
+                            let fair_tip = if no_fair_range {
+                                "Need at least 2 live listings for a fair market range".to_string()
+                            } else if est.high_ex > est.fair_low_ex && est.fair_low_ex > 0.0 {
                                 format_range_tooltip(
                                     est.fair_low_ex,
                                     est.high_ex,
                                     res.divine_in_ex,
-                                    self.chaos_in_ex,
+                                    chaos_ex,
                                 )
                             } else {
-                                format_price_tooltip(
-                                    est.list_price_ex,
-                                    res.divine_in_ex,
-                                    self.chaos_in_ex,
-                                )
+                                format_price_tooltip(est.list_price_ex, res.divine_in_ex, chaos_ex)
                             };
                             ui.columns(3, |cols| {
                                 kpi_mini_tile(
                                     &mut cols[0],
                                     "QUICK SELL",
-                                    &format_price_short(est.quick_sell_ex, res.divine_in_ex),
-                                    theme::TEXT_PRIMARY,
+                                    &quick_txt,
+                                    if thin_live {
+                                        theme::TEXT_MUTED
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    },
                                     theme::BG_ELEVATED,
                                     theme::BORDER,
                                     (!quick_tip.is_empty()).then_some(quick_tip.as_str()),
@@ -2020,7 +2080,11 @@ impl OverlayApp {
                                     &mut cols[1],
                                     "FAIR MARKET",
                                     &fair_range,
-                                    theme::GOLD,
+                                    if no_fair_range {
+                                        theme::TEXT_MUTED
+                                    } else {
+                                        theme::GOLD
+                                    },
                                     theme::GOLD_BG,
                                     theme::GOLD_DIM,
                                     (!fair_tip.is_empty()).then_some(fair_tip.as_str()),
@@ -2036,7 +2100,7 @@ impl OverlayApp {
                                 );
                             });
 
-                            if est.high_ex > est.quick_sell_ex {
+                            if !thin_live && est.high_ex > est.quick_sell_ex {
                                 ui.add_space(6.0);
                                 theme::draw_price_range_bar(
                                     ui,
@@ -2051,7 +2115,11 @@ impl OverlayApp {
                             // Uniform recommendation banner.
                             let rec_col = if res.recommendation.contains("Vendor") {
                                 theme::STATUS_BAD
-                            } else if res.recommendation.contains("uncertain") {
+                            } else if res.recommendation.contains("uncertain")
+                                || res.recommendation.contains("Too few")
+                                || res.recommendation.contains("Sample too low")
+                                || res.recommendation.contains("Low confidence")
+                            {
                                 theme::STATUS_WARN
                             } else {
                                 theme::STATUS_GOOD
@@ -2063,40 +2131,101 @@ impl OverlayApp {
                                 .inner_margin(Margin::symmetric(9, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(
+                                    let rec_lbl = ui.label(
                                         RichText::new(&res.recommendation)
                                             .strong()
                                             .color(rec_col),
                                     );
+                                    if !hero_tip.is_empty() {
+                                        rec_lbl.on_hover_text(&hero_tip);
+                                    }
                                 });
 
                             if res.socketable_value_ex >= 0.5 && est.list_price_ex > 0.0 {
                                 ui.add_space(3.0);
                                 let base_ex = (est.list_price_ex - res.socketable_value_ex).max(0.0);
+                                let sock_tip = format!(
+                                    "Base item:\n{}\n\nSocketed runes/cores:\n{}\n\nTotal:\n{}",
+                                    format_price_tooltip(base_ex, res.divine_in_ex, chaos_ex),
+                                    format_price_tooltip(
+                                        res.socketable_value_ex,
+                                        res.divine_in_ex,
+                                        chaos_ex
+                                    ),
+                                    hero_tip
+                                );
                                 ui.label(
                                     RichText::new(format!(
                                         "Item: {}  +  Sockets: {}  =  {}",
-                                        format_price_short(base_ex, res.divine_in_ex),
-                                        format_price_short(res.socketable_value_ex, res.divine_in_ex),
-                                        format_price_short(est.list_price_ex, res.divine_in_ex)
+                                        format_price_short_market(
+                                            base_ex,
+                                            res.divine_in_ex,
+                                            chaos_ex
+                                        ),
+                                        format_price_short_market(
+                                            res.socketable_value_ex,
+                                            res.divine_in_ex,
+                                            chaos_ex
+                                        ),
+                                        format_price_short_market(
+                                            est.list_price_ex,
+                                            res.divine_in_ex,
+                                            chaos_ex
+                                        )
                                     ))
                                     .size(theme::FONT_SM)
                                     .color(theme::GOLD),
-                                );
+                                )
+                                .on_hover_text(sock_tip);
                             }
-                            if !res.used_thin_market_ml && res.source == PriceSource::Trade {
+                            if res.source == PriceSource::Trade {
                                 if let Some((q25, _q50, q75, n)) = res.ml_estimate {
                                     if n >= 15 {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "ML model: {} – {} ({} slot samples)",
-                                                format_price_short(q25, res.divine_in_ex),
-                                                format_price_short(q75, res.divine_in_ex),
-                                                n
-                                            ))
-                                            .size(theme::FONT_SM)
-                                            .color(theme::TEXT_SECONDARY),
+                                        let ml_tip = format_range_tooltip(
+                                            q25,
+                                            q75,
+                                            res.divine_in_ex,
+                                            chaos_ex,
                                         );
+                                        let ml_txt = if est.n_used < 3 {
+                                            format!(
+                                                "Rough slot ML ballpark: {} – {} ({} slot samples — not enough live comps)",
+                                                format_price_short_market(
+                                                    q25,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                ),
+                                                format_price_short_market(
+                                                    q75,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                ),
+                                                n
+                                            )
+                                        } else {
+                                            format!(
+                                                "ML reference: {} – {} ({} slot samples)",
+                                                format_price_short_market(
+                                                    q25,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                ),
+                                                format_price_short_market(
+                                                    q75,
+                                                    res.divine_in_ex,
+                                                    chaos_ex
+                                                ),
+                                                n
+                                            )
+                                        };
+                                        let ml_lbl = ui.label(
+                                            RichText::new(ml_txt)
+                                                .size(theme::FONT_SM)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        if !ml_tip.is_empty() {
+                                            ml_lbl.on_hover_text(ml_tip);
+                                        }
                                     }
                                 }
                             }
@@ -2487,19 +2616,40 @@ impl OverlayApp {
                                                                 .on_hover_text(&hover);
                                                         }
                                                     });
+                                                    let is_decimal = row.value > 0.0
+                                                        && row.value < 5.0
+                                                        && (row.value - row.value.round()).abs()
+                                                            >= 1e-6;
+                                                    let drag_speed =
+                                                        if is_decimal { 0.01 } else { 1.0 };
+                                                    let fmt_filter_val = |v: f64| -> String {
+                                                        if (v - v.round()).abs() < 1e-6 {
+                                                            format!("{:.0}", v)
+                                                        } else {
+                                                            format!("{:.2}", v)
+                                                                .trim_end_matches('0')
+                                                                .trim_end_matches('.')
+                                                                .to_string()
+                                                        }
+                                                    };
                                                     if row.extra_stats.is_empty() {
-                                                        ui.label(format!("{:.0}", row.value));
+                                                        ui.label(fmt_filter_val(row.value));
                                                     } else {
-                                                        let mut vals = vec![format!("{:.0}", row.value)];
+                                                        let mut vals =
+                                                            vec![fmt_filter_val(row.value)];
                                                         let mut mins = vec![format!(
                                                             "min {}",
-                                                            row.min.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                                                            row.min
+                                                                .map(fmt_filter_val)
+                                                                .unwrap_or_else(|| "—".into())
                                                         )];
                                                         for es in &row.extra_stats {
-                                                            vals.push(format!("{:.0}", es.value));
+                                                            vals.push(fmt_filter_val(es.value));
                                                             mins.push(format!(
                                                                 "min {}",
-                                                                es.min.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                                                                es.min
+                                                                    .map(fmt_filter_val)
+                                                                    .unwrap_or_else(|| "—".into())
                                                             ));
                                                         }
                                                         ui.label(vals.join("/"))
@@ -2511,16 +2661,12 @@ impl OverlayApp {
                                                         .add(
                                                             egui::DragValue::new(&mut min_v)
                                                                 .range(0.0..=99999.0)
-                                                                .speed(1.0)
+                                                                .speed(drag_speed)
                                                                 .custom_formatter(|v, _| {
                                                                     if v <= 0.0 {
                                                                         "—".to_string()
-                                                                    } else if (v - v.round()).abs()
-                                                                        < 1e-6
-                                                                    {
-                                                                        format!("{:.0}", v)
                                                                     } else {
-                                                                        format!("{:.1}", v)
+                                                                        fmt_filter_val(v)
                                                                     }
                                                                 }),
                                                         )
@@ -2535,16 +2681,12 @@ impl OverlayApp {
                                                         .add(
                                                             egui::DragValue::new(&mut max_v)
                                                                 .range(0.0..=99999.0)
-                                                                .speed(1.0)
+                                                                .speed(drag_speed)
                                                                 .custom_formatter(|v, _| {
                                                                     if v <= 0.0 {
                                                                         "—".to_string()
-                                                                    } else if (v - v.round()).abs()
-                                                                        < 1e-6
-                                                                    {
-                                                                        format!("{:.0}", v)
                                                                     } else {
-                                                                        format!("{:.1}", v)
+                                                                        fmt_filter_val(v)
                                                                     }
                                                                 }),
                                                         )
@@ -2701,7 +2843,13 @@ impl OverlayApp {
                                             });
                                             let eq_val = l.adjusted_price_ex.or(l.price_ex);
                                             let eq_txt = eq_val
-                                                .map(|ex| format_price_short(ex, res.divine_in_ex))
+                                                .map(|ex| {
+                                                    format_price_short_market(
+                                                        ex,
+                                                        res.divine_in_ex,
+                                                        chaos_ex,
+                                                    )
+                                                })
                                                 .unwrap_or_else(|| "—".to_string());
                                             let eq_lbl = ui.label(RichText::new(eq_txt).color(theme::GOLD));
                                             let mut eq_tip = eq_val
@@ -2906,7 +3054,7 @@ impl OverlayApp {
                 kpi_mini_tile(
                     &mut cols[0],
                     "TOTAL LIST VALUE",
-                    &format_price(total_list, self.divine_in_ex),
+                    &format_price_market(total_list, self.divine_in_ex, self.chaos_in_ex),
                     theme::GOLD,
                     theme::GOLD_BG,
                     theme::GOLD_DIM,
@@ -2915,7 +3063,7 @@ impl OverlayApp {
                 kpi_mini_tile(
                     &mut cols[1],
                     "QUICK SELL TOTAL",
-                    &format_price_short(total_quick, self.divine_in_ex),
+                    &format_price_short_market(total_quick, self.divine_in_ex, self.chaos_in_ex),
                     theme::TEXT_PRIMARY,
                     theme::BG_ELEVATED,
                     theme::BORDER,
@@ -3002,7 +3150,13 @@ impl OverlayApp {
                                 ui.label(RichText::new(e.item.display_name()).strong().color(r_col));
                                 let price_str = e
                                     .list_price_ex
-                                    .map(|v| format_price_short(v, self.divine_in_ex))
+                                    .map(|v| {
+                                        format_price_short_market(
+                                            v,
+                                            self.divine_in_ex,
+                                            self.chaos_in_ex,
+                                        )
+                                    })
                                     .unwrap_or_else(|| "—".to_string());
                                 ui.horizontal_wrapped(|ui| {
                                     theme::meta_pill(ui, &price_str, theme::GOLD);
@@ -3579,6 +3733,7 @@ impl egui_software_backend::App for OverlayApp {
         self.was_focused = is_focused;
 
         let exalt_icon = self.resolve_named_icon("Exalted Orb", None, false, ctx);
+        let chaos_icon = self.resolve_named_icon("Chaos Orb", None, false, ctx);
         let divine_icon = self.resolve_named_icon("Divine Orb", None, false, ctx);
 
         let active_compare: Option<(ParsedItem, poe2_price_core::Listing, Option<f64>)> =
@@ -3641,7 +3796,7 @@ impl egui_software_backend::App for OverlayApp {
                 }
 
                 match self.active_tab {
-                    Tab::Item => self.render_item_tab(ui, ctx, exalt_icon, divine_icon),
+                    Tab::Item => self.render_item_tab(ui, ctx, exalt_icon, chaos_icon, divine_icon),
                     Tab::Session => self.render_session_tab(ui, ctx),
                     Tab::Settings => self.render_settings_tab(ui, ctx),
                 }

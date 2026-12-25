@@ -22,8 +22,9 @@ pub use classifier::{
     triage_item, ItemArchetype, ItemRoute, MetaWeightContext, TriageBadge, TriageReport,
 };
 pub use estimate::{
-    estimate, format_price, format_price_short, format_price_tooltip, format_range_tooltip,
-    Confidence, ListingSample, PriceEstimate,
+    estimate, format_price, format_price_market, format_price_short, format_price_short_market,
+    format_price_tooltip, format_range_tooltip, should_display_chaos, Confidence, ListingSample,
+    PriceEstimate,
 };
 pub use item::{AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps};
 pub use ml::{extract_listing_features, extract_slot_features, summarize_mod_lines, LocalMlModel, SlotGbdtModel, SlotGroup, FEATURE_DIM};
@@ -32,9 +33,9 @@ pub use normalizer::{lookup_socketable, normalize_listing_price, normalize_user_
 pub use observations::{ClassTrend, KnnPredictor, MarketModel, Observation, StatTrend, UniquePriceEntry};
 pub use parser::{parse_item_text, parse_item_text_with_bases, strip_markup, ParseError};
 pub use pricing::{
-    build_harvest_slice_query, compute_recommendation, extract_item_features, filter_listing_pool,
-    filters_loosened_vs_live, listing_matches_filter, rarity_label, score_listing_similarity,
-    PriceEngine, PriceResult, PriceSource, PriceThresholds,
+    build_harvest_slice_query, compute_recommendation, compute_recommendation_market,
+    extract_item_features, filter_listing_pool, filters_loosened_vs_live, listing_matches_filter,
+    rarity_label, score_listing_similarity, PriceEngine, PriceResult, PriceSource, PriceThresholds,
 };
 pub use query::{
     build_query, build_query_with_meta, is_junk_stat, is_magic_or_normal_crafting_base,

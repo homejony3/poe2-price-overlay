@@ -1,80 +1,67 @@
 # PoE2 Price Overlay
 
-A native Rust Windows overlay app for **Path of Exile 2** that gives you an **instant local price estimate** the moment you press `Alt+E`, optionally refines it live against the official **PoE2 Trade2 API** (single-fetch fast path for Standard/Broad), minimizes cleanly to the **system tray**, and avoids G-Sync flicker completely.
+A native Rust Windows overlay for **Path of Exile 2** that combines instant local pricing (`poe.ninja` + local ML/KNN trends) with official **PoE2 Trade2 API** buyout checks, side-by-side item comparison, loot session tracking, and zero G-Sync flicker.
 
-## Requirements & Setup
+## Features
 
-- **Windows 10/11** with Path of Exile 2 set to **Windowed Fullscreen** (borderless windowed).
-- **G-Sync / VRR friendly:** uses `egui_software_backend` (CPU rasterizer + Win32 GDI `softbuffer`). There is **no OpenGL/DXGI swapchain**, so NVIDIA G-Sync won't flicker and PoE2 keeps 100% of your GPU.
-- **No login / `POESESSID` required** — uses the public `poe.ninja` exchange API and the official `pathofexile.com/api/trade2` endpoints.
-- All Rust tooling stays in `C:\toolsAI` (run `. C:\toolsAI\env.ps1` in any shell before building).
+- **Instant + live pricing:** Immediate `poe.ninja` exchange/unique floor and local GBDT/KNN estimate on hotkey press, refined against live Instant Buyout (`securable`) Trade2 comps.
+- **Zero-429 rate limiting & caching:** Persistent multi-window GGG header rate limiter, disk-cached static data/leagues/searches, 0ms local pool filtering on checkbox changes, and 1-search-per-check budget.
+- **Smart PoE 2 mod selection:** Live `poe.ninja` ladder ascendancy meta + empirical Trade2 price-lift weights, automatic Q20-normalized weapon DPS filtering (with read-only header DPS pill), unified hybrid affix rows, prefix/suffix tier marks (`P1`/`S2`), CraftingBase & Unidentified (Tier N) detection, and proper flask/charm decimal modifiers.
+- **Side-by-side Item Compare & History:** Pop-out eye compare panel with paired modifier alignment, rune/socketable normalization, and recent price-check history.
+- **G-Sync / VRR friendly & low RAM:** Uses `egui_software_backend` (CPU rasterizer via `softbuffer`), avoiding OpenGL/DXGI swapchain flicker and keeping PoE2 GPU headroom untouched.
 
-### Build, Test, Run
+## Requirements
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\test.ps1
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
-powershell -ExecutionPolicy Bypass -File scripts\run.ps1
-```
+- **Windows 10/11 (x64)**
+- **Path of Exile 2** set to **Windowed Fullscreen** (borderless windowed)
+- Optional: Microsoft Edge or Google Chrome for the interactive **GGG Login** button (higher account rate limits)
 
-The release executable is written to `target\release\poe2-price-overlay.exe`.
+## Installation
+
+Download either installer from the [Releases](https://github.com/homejony3/poe2-price-overlay/releases) page:
+
+- `PoE2-Price-Overlay-*-Setup.exe` (NSIS per-user installer)
+- `PoE2-Price-Overlay-*-x64.msi` (WiX per-user MSI installer)
+
+> **Windows SmartScreen note:** Prebuilt installers are currently unsigned (code-signing certificates cost money). Windows Defender SmartScreen may show *"Windows protected your PC"*. You can click **More info → Run anyway**, verify the SHA256 hash on the release page, or build directly from source below.
 
 ## Hotkeys
 
 | Hotkey | Action |
 |---|---|
-| `Alt+E` | Price-check the hovered item in Path of Exile 2 (or current clipboard item outside the game). Shows an **instant local estimate** immediately, then refines live if enabled. |
-| `Alt+O` | Show / hide the overlay window (Item / Session / Settings) from the system tray. |
-| `Alt+K` | Toggle **Capture Mode** for the ToS-safe Loot Session. |
-| `Esc` | Hide the overlay to the system tray and return focus to PoE2. |
+| `Alt+E` | Price-check the hovered item in PoE2 (or clipboard text outside the game) |
+| `Alt+O` | Show / hide the overlay from the system tray |
+| `Alt+K` | Toggle **Capture Mode** for the Loot Session tab (`Ctrl+Alt+C` on items in-game) |
+| `Esc` | Hide the overlay to the system tray and return focus to PoE2 |
 
-All hotkeys can be customized in **Settings** (`config.json`, restart required to apply).
+All hotkeys, league, filter percentages, and UI sizes can be customized in **Settings**.
 
-## Instant Local Market-Trend Pricing
+## ToS Compliance & Privacy
 
-When you press `Alt+E`, you see a price immediately (< 5 ms) — no waiting on HTTP round-trips:
+- **ToS-safe input handling:** No memory reading, no packet sniffing, no DLL injection, no overlays drawn on top of game slots. One hotkey triggers one standard clipboard read (`Ctrl+Alt+C` / `Ctrl+C`).
+- **No telemetry or third-party servers:** All requests go directly from your PC to `pathofexile.com`, `poe.ninja`, and (for item art) `poe2db.tw` / GGG CDN.
+- **Optional `POESESSID` login:** The app works without signing in. If you choose **GGG Login** in Settings/top bar to raise Trade2 rate limits, an isolated Edge/Chrome window captures your `POESESSID` cookie over localhost CDP, stores it strictly in `%APPDATA%\poe2-price-overlay\config.json`, and sends it **only** to `pathofexile.com`.
+- **Opt-in background collector:** Disabled by default on fresh installs. When enabled *and* signed in, it runs at most 1 Instant Buyout (`securable`) slice every 45s while idle and backs off automatically on rate limits.
 
-1. **Stackables / currency / runes / essences / uncut gems:** instant lookup from cached **poe.ninja** rates (multiplied by stack size).
-2. **Uniques:** instant lookup from the local unique price index built from previously fetched trade listings (`market_model.json`).
-3. **Rare / Magic / Normal gear:** 3-layer local estimator combining:
-   - **Layer A (Local k-NN):** similarity-weighted quantiles over previously fetched listings from the same league & item class (using each listing's real mod values + DPS/AR/EV/ES/iLvl).
-   - **Layer B (Log-Price Ridge Regression):** per-class regularized regression over `ln(price_ex)` using the top 40 stats, weapon/armour totals, and base-type offsets — trained automatically in `< 1 ms` from `observations.jsonl` (capped at 4,000 recent listings).
-   - **Layer C (Cold-Start PoE2 Priors):** heuristic baseline for high-value PoE2 stats (resistances, life, boots move speed, `+level of all skills`, Spirit, weapon DPS, ES, high iLvl bases) so even a fresh install gives an instant ballpark.
-4. **Smart Auto-Refine & Speed Optimizations:**
-   - **Smart skip:** when **Smart skip live query on confident local / vendor hits** is enabled, skips the ~5s live Trade2 round-trip whenever your local model has `High` confidence (or `Medium` vendor-trash confidence). Click **Live** anytime to force a live lookup.
-   - **Background Market Trend Collector:** quietly fetches 1 slice (10 listings) every ~40s across 12 PoE2 categories + uniques (yielding immediately for 25s whenever you press `Alt+E`), and keeps TLS sockets warm via lightweight `HEAD` keep-alive.
-   - **Parallel `/fetch` chunks:** Narrow searches (20–30 listings) fetch chunks concurrently to cut latency roughly in half.
-   - **Top-4 Standard filters:** Standard mode keeps all matched mods editable but enables only the top 4 important ones by default, reducing 0-match fallbacks.
-   - **Tighter clipboard polling:** `12ms` initial delay + `5ms` polling when copying from PoE2.
-5. **Sync Market Trends:** click **Sync Market Trends** in **Settings** to seed the local trend DB immediately with recent online listings across Rings, Boots, Bows, Body Armours, and Uniques.
+## Build from Source
 
-## System Tray
+Requires Rust (stable, `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc`):
 
-Clicking `—`, `✕`, pressing `Esc`, or losing focus hides the overlay cleanly to the Windows **system tray** (gold orb icon).
+```powershell
+cargo test --workspace
+cargo build --release -p poe2-price-overlay
+```
 
-- **Left-click** the tray icon to toggle the overlay window.
-- **Right-click** the tray icon for **Open Overlay**, **Settings**, **Toggle Capture Mode**, **Clear Session**, and **Quit**.
-
-## Loot Session Workflow (ToS-Safe)
-
-1. Turn **Capture Mode ON** (`Alt+K`, tray menu, or **Session** tab).
-2. Hover items in-game and press `Ctrl+Alt+C` once per item (one keypress = one action).
-3. Items appear immediately in **Session** with their instant local estimate, then refine sequentially in the background via the rate-limited Trade API.
-4. Review totals, click **Narrow** on high-value items, or click **Export CSV**.
-
-## Three Search Modes
-
-- **Standard** *(default)*: exact base type, top 4 non-junk non-fixed-implicit mods at **85%** (all matched mods remain editable), resistances/attributes collapsed to pseudo totals. Falls back to **Broad** automatically if 0 exact listings exist.
-- **Narrow**: exact base type, **all** matched mods at **90%**, quality/sockets/DPS/defences filters, up to `max_listings` fetched.
-- **Broad**: item-class category instead of exact base, top 4 non-implicit mods at **70%** (`count` group with `min = n-1`).
+The release executable is output to `target\release\poe2-price-overlay.exe`.
 
 ## Data Locations
 
-Stored under `%APPDATA%\poe2-price-overlay\`:
+Stored locally under `%APPDATA%\poe2-price-overlay\`:
 
-- `config.json` — league, hotkeys, filter percentages, thresholds, and preferences.
-- `cache\stats.json`, `cache\items.json`, `cache\static.json` — Trade2 metadata (auto-refreshed every 24h).
-- `cache\ninja_<league>.json` — `poe.ninja` exchange rates (auto-refreshed every 30m).
-- `data\observations.jsonl` — locally logged trade listings (14-day retention) with each listing's actual stats.
-- `data\market_model.json` — derived unique price index and per-class/stat trend model.
-- `session_YYYYMMDD_HHMM.csv` — exported Loot Session snapshots.
+- `config.json` — settings, hotkeys, league, and optional `POESESSID`
+- `cache\` — Trade2 metadata (`stats.json`, `items.json`, `static.json`, `leagues.json`), `poe.ninja` prices + ladder meta, rate-limit state, and icon cache
+- `data\` — locally collected buyout observations (`observations.jsonl`), `market_model.json`, and cleared-sales velocity snapshots
+
+## License
+
+MIT License — unofficial community tool, not affiliated with Grinding Gear Games.

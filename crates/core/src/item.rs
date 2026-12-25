@@ -252,6 +252,8 @@ pub struct ParsedItem {
     pub sockets: u32,
     pub corrupted: bool,
     pub unidentified: bool,
+    #[serde(default)]
+    pub unidentified_tier: Option<u8>,
     pub mirrored: bool,
     #[serde(default)]
     pub sanctified: bool,

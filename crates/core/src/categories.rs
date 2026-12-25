@@ -45,8 +45,10 @@ pub fn trade_category_for_item_class(item_class: &str) -> Option<&'static str> {
 
         // Jewels / Flasks / Maps
         "jewels" | "jewel" => Some("jewel"),
-        "life flasks" | "mana flasks" | "flasks" | "flask" => Some("flask"),
-        "charms" | "charm" => Some("flask"),
+        "life flasks" | "life flask" => Some("flask.life"),
+        "mana flasks" | "mana flask" => Some("flask.mana"),
+        "flasks" | "flask" => Some("flask"),
+        "charms" | "charm" => Some("flask.charm"),
         "waystones" | "waystone" => Some("map.waystone"),
         "tablets" | "tablet" => Some("map.tablet"),
         "relics" | "relic" => Some("sanctum.relic"),
