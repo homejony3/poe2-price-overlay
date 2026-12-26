@@ -1,7 +1,11 @@
-use poe2_price_core::app_data_dir;
+use crate::config::{account_data_dir, valid_session};
+use reqwest::Url;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -45,19 +49,77 @@ pub fn find_browser_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub fn auth_profile_dir() -> PathBuf {
-    app_data_dir().join("auth-profile")
+pub fn clear_auth_profile() -> io::Result<()> {
+    if let Some(dir) = account_data_dir() {
+        remove_profile(&dir.join("auth-profile"))?;
+    }
+    // Previous versions could create a browser profile under the working directory.
+    remove_profile(Path::new("poe2-price-overlay-data/auth-profile"))
 }
 
-pub fn clear_auth_profile() {
-    let _ = std::fs::remove_dir_all(auth_profile_dir());
+fn remove_profile(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+struct LoginBrowser {
+    profile: PathBuf,
+    child: Option<Child>,
+}
+
+impl LoginBrowser {
+    fn new() -> Result<Self, String> {
+        static PROFILE_ID: AtomicU64 = AtomicU64::new(0);
+        let dir = account_data_dir()
+            .ok_or("The Windows AppData folder is unavailable.")?
+            .join("auth-profiles");
+        fs::create_dir_all(&dir).map_err(|_| "Could not create the login profile folder.")?;
+        loop {
+            let id = PROFILE_ID.fetch_add(1, Ordering::Relaxed);
+            let profile = dir.join(format!("{}-{id}", std::process::id()));
+            match fs::create_dir(&profile) {
+                Ok(()) => {
+                    return Ok(Self {
+                        profile,
+                        child: None,
+                    })
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("Could not create a temporary login profile.".to_string()),
+            }
+        }
+    }
+}
+
+impl Drop for LoginBrowser {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = remove_profile(&self.profile);
+    }
+}
+
+fn is_poe_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("pathofexile.com") || host.eq_ignore_ascii_case("www.pathofexile.com")
 }
 
 pub fn classify_poe_page(url: &str, title: &str) -> PageState {
-    let u = url.to_ascii_lowercase();
-    if !u.contains("pathofexile.com") {
+    let Ok(url) = Url::parse(url) else {
+        return PageState::Other;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.host_str().is_some_and(is_poe_host)
+    {
         return PageState::Other;
     }
+    let u = url.path().to_ascii_lowercase();
     let t = title.to_ascii_lowercase();
     if u.contains("/login")
         || u.contains("/oauth")
@@ -75,13 +137,12 @@ pub fn extract_poesessid_from_cdp_json(resp: &Value) -> Option<String> {
     let cookies = resp.pointer("/result/cookies")?.as_array()?;
     for c in cookies {
         let name = c.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-        let domain = c
-            .get("domain")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or_default();
         let value = c.get("value").and_then(|v| v.as_str()).unwrap_or_default();
-        if name == "POESESSID" && domain.ends_with("pathofexile.com") && value.len() >= 16 {
+        if name == "POESESSID"
+            && is_poe_host(domain.strip_prefix('.').unwrap_or(domain))
+            && valid_session(value)
+        {
             return Some(value.to_string());
         }
     }
@@ -140,38 +201,45 @@ fn decode_server_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
         if buf.len() < offset + 4 {
             return None;
         }
-        let k = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
+        let k = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
         offset += 4;
         Some(k)
     } else {
         None
     };
-    if buf.len() < offset + payload_len {
+    let end = offset.checked_add(payload_len)?;
+    if buf.len() < end {
         return None;
     }
-    let mut data = buf[offset..offset + payload_len].to_vec();
+    let mut data = buf[offset..end].to_vec();
     if let Some(k) = mask_key {
         for (i, b) in data.iter_mut().enumerate() {
             *b ^= k[i & 3];
         }
     }
-    Some((opcode, data, offset + payload_len))
+    Some((opcode, data, end))
 }
 
-fn parse_local_ws_url(ws_url: &str) -> Option<(u16, String)> {
-    let rest = ws_url.strip_prefix("ws://")?;
-    let (host_port, path_part) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let port_str = host_port.rsplit(':').next()?;
-    let port = port_str.parse::<u16>().ok()?;
-    Some((port, path_part.to_string()))
+fn parse_local_ws_url(ws_url: &str, port: u16) -> Option<String> {
+    let url = Url::parse(ws_url).ok()?;
+    (url.scheme() == "ws"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/devtools/")
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.path().to_string())
 }
 
-async fn cdp_get_poesessid(ws_url: &str) -> Result<Option<String>, String> {
-    let (port, path) =
-        parse_local_ws_url(ws_url).ok_or_else(|| format!("Invalid CDP ws URL: {}", ws_url))?;
+async fn cdp_get_poesessid(ws_url: &str, port: u16) -> Result<Option<String>, String> {
+    let path = parse_local_ws_url(ws_url, port).ok_or("Invalid login debugging endpoint.")?;
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| e.to_string())?;
@@ -238,32 +306,24 @@ async fn cdp_get_poesessid(ws_url: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Opens an isolated Edge/Chrome login window to pathofexile.com/login, waits for the user to
 /// sign in, captures `POESESSID` over localhost CDP, closes the window, and returns the session ID.
-pub async fn run_interactive_login(http: reqwest::Client) -> Result<String, String> {
+pub async fn run_interactive_login() -> Result<String, String> {
     let browser = find_browser_exe().ok_or_else(|| {
         "Microsoft Edge or Google Chrome not found. Paste POESESSID manually below.".to_string()
     })?;
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed to pick free local port: {}", e))?;
-        listener
-            .local_addr()
-            .map_err(|e| format!("Failed to read local port: {}", e))?
-            .port()
-    };
-    let profile = auth_profile_dir();
-    let _ = std::fs::create_dir_all(&profile);
-
-    let mut child = Command::new(&browser)
+    clear_auth_profile().map_err(|_| "Could not remove the previous browser login profile.")?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize browser login.")?;
+    let mut login = LoginBrowser::new()?;
+    let child = Command::new(&browser)
         .arg("--app=https://www.pathofexile.com/login")
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--remote-debugging-port={}", port))
+        .arg(format!("--user-data-dir={}", login.profile.display()))
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg("--remote-debugging-port=0")
         .arg("--window-size=540,780")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -273,32 +333,33 @@ pub async fn run_interactive_login(http: reqwest::Client) -> Result<String, Stri
         .spawn()
         .map_err(|e| format!("Failed to launch browser: {}", e))?;
 
-    let list_url = format!("http://127.0.0.1:{}/json", port);
-    let version_url = format!("http://127.0.0.1:{}/json/version", port);
+    login.child = Some(child);
+
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut guest_sid: Option<String> = None;
+    let active_port_file = login.profile.join("DevToolsActivePort");
 
     while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
+        if login
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
             return Err("Login window closed before sign-in finished.".to_string());
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
-
-        let browser_ws = http
-            .get(&version_url)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .ok()
-            .and_then(|r| if r.status().is_success() { Some(r) } else { None });
-        let browser_ws_url = match browser_ws {
-            Some(r) => r
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| v.get("webSocketDebuggerUrl").and_then(|s| s.as_str()).map(String::from)),
-            None => None,
+        let Ok(endpoint) = fs::read_to_string(&active_port_file) else {
+            continue;
         };
+        let mut lines = endpoint.lines();
+        let Some(port) = lines.next().and_then(|line| line.parse::<u16>().ok()) else {
+            continue;
+        };
+        let Some(path) = lines.next() else {
+            continue;
+        };
+        let ws_url = format!("ws://127.0.0.1:{port}{path}");
+        let list_url = format!("http://127.0.0.1:{port}/json");
 
         let Ok(resp) = http
             .get(&list_url)
@@ -318,29 +379,17 @@ pub async fn run_interactive_login(http: reqwest::Client) -> Result<String, Stri
             }
             let url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
             let title = t.get("title").and_then(|v| v.as_str()).unwrap_or_default();
-            let ws_target = browser_ws_url
-                .as_deref()
-                .or_else(|| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()));
-            let Some(ws_url) = ws_target else {
-                continue;
-            };
-
             match classify_poe_page(url, title) {
                 PageState::LoginOrChallenge => {
                     if guest_sid.is_none() {
-                        if let Ok(Some(sid)) = cdp_get_poesessid(ws_url).await {
+                        if let Ok(Some(sid)) = cdp_get_poesessid(&ws_url, port).await {
                             guest_sid = Some(sid);
                         }
                     }
                 }
                 PageState::LoggedInPoe => {
-                    if let Ok(Some(sid)) = cdp_get_poesessid(ws_url).await {
-                        let u = url.to_ascii_lowercase();
-                        let clearly_account = u.contains("/my-account")
-                            || u.contains("/account/")
-                            || u.contains("/trade2");
-                        if guest_sid.as_deref() != Some(sid.as_str()) || clearly_account {
-                            kill_child(&mut child);
+                    if let Ok(Some(sid)) = cdp_get_poesessid(&ws_url, port).await {
+                        if guest_sid.as_deref() != Some(sid.as_str()) {
                             return Ok(sid);
                         }
                     }
@@ -349,8 +398,6 @@ pub async fn run_interactive_login(http: reqwest::Client) -> Result<String, Stri
             }
         }
     }
-
-    kill_child(&mut child);
     Err("Login timed out after 5 minutes.".to_string())
 }
 
@@ -373,7 +420,10 @@ mod tests {
             PageState::LoginOrChallenge
         );
         assert_eq!(
-            classify_poe_page("https://www.pathofexile.com/my-account", "My Account - Path of Exile"),
+            classify_poe_page(
+                "https://www.pathofexile.com/my-account",
+                "My Account - Path of Exile"
+            ),
             PageState::LoggedInPoe
         );
         assert_eq!(
@@ -390,6 +440,9 @@ mod tests {
                 "cookies": [
                     { "name": "other", "domain": ".pathofexile.com", "value": "1234567890abcdef1234" },
                     { "name": "POESESSID", "domain": ".evil.com", "value": "1234567890abcdef1234" },
+                    { "name": "POESESSID", "domain": "notpathofexile.com", "value": "1234567890abcdef1234" },
+                    { "name": "POESESSID", "domain": ".pathofexile.com.example.org", "value": "1234567890abcdef1234" },
+                    { "name": "POESESSID", "domain": ".PATHOFEXILE.COM", "value": "abcdef01234567; broken" },
                     { "name": "POESESSID", "domain": ".pathofexile.com", "value": "short" },
                     { "name": "POESESSID", "domain": ".pathofexile.com", "value": "abcdef0123456789abcdef01" }
                 ]
@@ -399,6 +452,27 @@ mod tests {
             extract_poesessid_from_cdp_json(&j).as_deref(),
             Some("abcdef0123456789abcdef01")
         );
+    }
+
+    #[test]
+    fn login_rejects_lookalike_urls_and_untrusted_debugging_endpoints() {
+        for url in [
+            "https://notpathofexile.com/login",
+            "https://www.pathofexile.com.example.org/login",
+            "https://example.org/pathofexile.com",
+            "https://www.pathofexile.com@example.org/",
+            "https://example.org@www.pathofexile.com/",
+            "http://www.pathofexile.com/",
+            "https://www.pathofexile.com:1234/",
+        ] {
+            assert_eq!(classify_poe_page(url, "Account"), PageState::Other);
+        }
+        assert_eq!(
+            parse_local_ws_url("ws://127.0.0.1:1234/devtools/browser/test", 1234).as_deref(),
+            Some("/devtools/browser/test")
+        );
+        assert!(parse_local_ws_url("ws://example.org:1234/devtools/browser/test", 1234).is_none());
+        assert!(parse_local_ws_url("ws://127.0.0.1:5678/devtools/browser/test", 1234).is_none());
     }
 
     #[test]

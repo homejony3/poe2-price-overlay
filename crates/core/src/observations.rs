@@ -17,6 +17,10 @@ const RIDGE_ITERS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
+    #[serde(default)]
+    pub listing_key: Option<u64>,
+    #[serde(default)]
+    pub seller_key: Option<u64>,
     pub league: String,
     pub item_class: String,
     pub base_type: String,
@@ -30,6 +34,142 @@ pub struct Observation {
     pub corrupted: bool,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |digest, byte| {
+        (digest ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn legacy_key(obs: &Observation) -> u64 {
+    let mut stats = obs.stats.clone();
+    stats.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let key = serde_json::to_vec(&(
+        obs.league.to_ascii_lowercase(),
+        obs.item_class.to_ascii_lowercase(),
+        obs.base_type.to_ascii_lowercase(),
+        obs.rarity,
+        obs.ilvl,
+        obs.corrupted,
+        obs.indexed,
+        stats,
+    ))
+    .unwrap_or_default();
+    fingerprint(&key)
+}
+
+fn independent_observations(
+    existing: &[Observation],
+    mut candidates: Vec<Observation>,
+) -> Vec<Observation> {
+    let now = Utc::now();
+    let cutoff = now - Duration::days(RETENTION_DAYS);
+    // Keep the first evidence of a listing. Cache hits or replayed rows must
+    // never renew its age.
+    candidates.sort_by_key(|obs| obs.fetched_at);
+    let mut listing_keys = HashSet::new();
+    let mut legacy_keys = HashSet::new();
+    let mut unkeyed = HashSet::new();
+    for obs in existing {
+        if let Some(key) = obs.listing_key {
+            listing_keys.insert(key);
+        } else {
+            unkeyed.insert(legacy_key(obs));
+        }
+        legacy_keys.insert(legacy_key(obs));
+    }
+    candidates.retain(|obs| {
+        let legacy = legacy_key(obs);
+        let distinct = match obs.listing_key {
+            Some(key) => listing_keys.insert(key) && !unkeyed.contains(&legacy),
+            None => !legacy_keys.contains(&legacy) && unkeyed.insert(legacy),
+        };
+        legacy_keys.insert(legacy);
+        distinct
+            && obs.fetched_at >= cutoff
+            && obs.fetched_at <= now
+            && obs.price_ex.is_finite()
+            && obs.price_ex > 0.0
+    });
+    candidates
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    fn ask(now: DateTime<Utc>, key: Option<u64>) -> Observation {
+        Observation {
+            listing_key: key,
+            seller_key: key,
+            league: "Current".into(),
+            item_class: "Rings".into(),
+            base_type: "Ruby Ring".into(),
+            rarity: Rarity::Rare,
+            ilvl: Some(80),
+            stats: vec![("explicit.life".into(), 110.0)],
+            price_ex: 10.0,
+            indexed: Some(now - Duration::hours(3)),
+            fetched_at: now - Duration::hours(2),
+            corrupted: false,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn legacy_replays_and_known_ids_keep_earliest_observation() {
+        let now = Utc::now();
+        for id in [None, Some(99)] {
+            let first = ask(now, id);
+            let mut replay = first.clone();
+            replay.fetched_at = now - Duration::minutes(1);
+            replay.price_ex = 12.0;
+            let rows = independent_observations(&[], vec![replay.clone(), first.clone()]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].fetched_at, first.fetched_at);
+            assert!(independent_observations(&rows, vec![replay]).is_empty());
+        }
+    }
+
+    #[test]
+    fn market_premium_requires_same_base_same_league_and_independent_sellers() {
+        let now = Utc::now();
+        let item = crate::parse_item_text(
+            "Item Class: Rings\nRarity: Rare\nSample\nRuby Ring\n--------\nItem Level: 80\n--------\n+110 to maximum Life"
+        ).unwrap();
+        let ids = HashSet::from(["explicit.life".into(), "explicit.mana".into()]);
+        let mut rows = Vec::new();
+        for i in 0..10 {
+            let mut row = ask(now, Some(i));
+            if i >= 5 {
+                row.stats.push(("explicit.mana".into(), 110.0));
+                row.price_ex = 30.0;
+            }
+            rows.push(row);
+        }
+        let mut predictor = KnnPredictor {
+            path: PathBuf::new(),
+            model_path: PathBuf::new(),
+            observations: rows,
+            model: MarketModel::default(),
+        };
+        let positive = predictor.comparable_premiums("Current", &item, &ids, now);
+        assert!((0.0..=8.0).contains(&positive["explicit.mana"]));
+        assert!(positive["explicit.mana"] > 0.0);
+        assert!(predictor
+            .comparable_premiums("Other", &item, &ids, now)
+            .is_empty());
+        predictor.observations[5].base_type = "Breach Ring".into();
+        assert!(predictor
+            .comparable_premiums("Current", &item, &ids, now)
+            .is_empty());
+        predictor.observations[5].base_type = "Ruby Ring".into();
+        predictor.observations[5].seller_key = predictor.observations[6].seller_key;
+        assert!(predictor
+            .comparable_premiums("Current", &item, &ids, now)
+            .is_empty());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,7 +382,12 @@ impl MarketModel {
                 if sample_count >= 12 {
                     fit_log_ridge(&list, &feat_vals, &base_medians)
                 } else {
-                    (median_ex.max(0.1).ln(), HashMap::new(), HashMap::new(), HashMap::new())
+                    (
+                        median_ex.max(0.1).ln(),
+                        HashMap::new(),
+                        HashMap::new(),
+                        HashMap::new(),
+                    )
                 };
 
             class_baselines.insert(
@@ -269,11 +414,13 @@ impl MarketModel {
     }
 }
 
+type StatCoefficients = HashMap<String, f64>;
+
 fn fit_log_ridge(
     list: &[&Observation],
     feat_vals: &HashMap<String, Vec<f64>>,
     base_medians: &HashMap<String, f64>,
-) -> (f64, HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) {
+) -> (f64, StatCoefficients, StatCoefficients, StatCoefficients) {
     // Select synthetic equipment features + top frequent stat IDs (up to MAX_RIDGE_FEATURES).
     let mut feat_counts: Vec<(&String, usize, bool)> = feat_vals
         .iter()
@@ -334,10 +481,8 @@ fn fit_log_ridge(
 
     let mut intercept = ys.iter().sum::<f64>() / n as f64;
     let mut weights = vec![0.0_f64; f];
-    let mut base_offsets: HashMap<String, f64> = base_medians
-        .keys()
-        .map(|b| (b.clone(), 0.0))
-        .collect();
+    let mut base_offsets: HashMap<String, f64> =
+        base_medians.keys().map(|b| (b.clone(), 0.0)).collect();
 
     // Maintain residuals r_i = y_i - y_hat_i.
     let mut resid: Vec<f64> = ys.iter().map(|&y| y - intercept).collect();
@@ -456,18 +601,16 @@ impl KnnPredictor {
             .unwrap_or_else(|| PathBuf::from("market_model.json"));
         let mut observations = Vec::new();
         let mut raw_lines = 0usize;
-        let cutoff = Utc::now() - Duration::days(RETENTION_DAYS);
         if let Ok(file) = fs::File::open(&path) {
             let reader = BufReader::new(file);
             for line in reader.lines().map_while(Result::ok) {
                 raw_lines += 1;
                 if let Ok(obs) = serde_json::from_str::<Observation>(&line) {
-                    if obs.fetched_at >= cutoff && obs.price_ex.is_finite() && obs.price_ex > 0.0 {
-                        observations.push(obs);
-                    }
+                    observations.push(obs);
                 }
             }
         }
+        observations = independent_observations(&[], observations);
         if observations.len() > MAX_OBSERVATIONS {
             let drop_n = observations.len() - MAX_OBSERVATIONS;
             observations.drain(0..drop_n);
@@ -505,10 +648,12 @@ impl KnnPredictor {
             .count()
     }
 
-    pub fn record(&mut self, obs: Vec<Observation>) {
+    pub fn record(&mut self, obs: Vec<Observation>) -> usize {
+        let obs = independent_observations(&self.observations, obs);
         if obs.is_empty() {
-            return;
+            return 0;
         }
+        let accepted = obs.len();
         let _ = append_observations(&self.path, &obs);
         self.observations.extend(obs);
         if self.observations.len() > MAX_OBSERVATIONS {
@@ -517,6 +662,7 @@ impl KnnPredictor {
         }
         self.model = MarketModel::build(&self.observations);
         self.save_model();
+        accepted
     }
 
     fn save_model(&self) {
@@ -535,6 +681,75 @@ impl KnnPredictor {
             item_class.trim().to_ascii_lowercase()
         );
         self.model.class_baselines.get(&key)
+    }
+
+    /// Small directional boosts from seller-independent asking prices on the
+    /// same base, league and item condition. These are associations, not appraisals.
+    pub(crate) fn comparable_premiums(
+        &self,
+        league: &str,
+        item: &ParsedItem,
+        stat_ids: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> HashMap<String, f64> {
+        let cutoff = now - Duration::days(7);
+        let mut sellers = HashSet::new();
+        let mut rows: Vec<_> = self
+            .observations
+            .iter()
+            .filter(|obs| {
+                obs.listing_key.is_some()
+                    && obs.seller_key.is_some()
+                    && obs.fetched_at >= cutoff
+                    && obs.fetched_at <= now
+                    && obs.indexed.is_some_and(|at| at >= cutoff && at <= now)
+                    && obs.league.eq_ignore_ascii_case(league)
+                    && obs.item_class.eq_ignore_ascii_case(&item.item_class)
+                    && obs.base_type.eq_ignore_ascii_case(&item.base_type)
+                    && obs.rarity == item.rarity
+                    && obs.corrupted == item.corrupted
+                    && obs
+                        .ilvl
+                        .zip(item.ilvl)
+                        .is_some_and(|(a, b)| a.abs_diff(b) <= 5)
+            })
+            .collect();
+        rows.sort_unstable_by_key(|obs| std::cmp::Reverse(obs.fetched_at));
+        rows.retain(|obs| sellers.insert(obs.seller_key));
+        rows.truncate(128);
+        let mut premiums = HashMap::new();
+        for id in stat_ids {
+            let mut matched = Vec::new();
+            let mut unmatched = Vec::new();
+            for obs in &rows {
+                let comparable = obs.stats.iter().any(|(key, value)| {
+                    key != id && stat_ids.contains(key) && value.is_finite() && *value > 0.0
+                });
+                if !comparable || !obs.price_ex.is_finite() || obs.price_ex <= 0.0 {
+                    continue;
+                }
+                let has_stat = obs
+                    .stats
+                    .iter()
+                    .any(|(key, val)| key == id && val.is_finite() && *val > 0.0);
+                let group = if has_stat {
+                    &mut matched
+                } else {
+                    &mut unmatched
+                };
+                group.push(obs.price_ex);
+            }
+            let smaller = matched.len().min(unmatched.len());
+            if smaller < 5 {
+                continue;
+            }
+            matched.sort_unstable_by(f64::total_cmp);
+            unmatched.sort_unstable_by(f64::total_cmp);
+            let difference = (matched[matched.len() / 2] / unmatched[unmatched.len() / 2]).ln();
+            let weight = smaller as f64 / (smaller as f64 + 12.0);
+            premiums.insert(id.clone(), (difference * 10.0 * weight).clamp(-5.0, 8.0));
+        }
+        premiums
     }
 
     /// Secondary k-NN estimate shown alongside live Trade results (>= 8 neighbors, sim >= 0.6).
@@ -677,7 +892,11 @@ impl KnnPredictor {
         let layer_a = self.knn_stats(item_stats, &item.item_class, league, 0.45, 3);
 
         // Layer B: Log-price Ridge regression (falls back to base median + stat premiums).
-        let class_key = format!("{}::{}", league_low, item.item_class.trim().to_ascii_lowercase());
+        let class_key = format!(
+            "{}::{}",
+            league_low,
+            item.item_class.trim().to_ascii_lowercase()
+        );
         let layer_b = self
             .model
             .class_baselines
@@ -804,7 +1023,9 @@ impl KnnPredictor {
                         confidence: Confidence::Low,
                         confidence_pct: 20,
                         stale_count: 0,
-                        notes: vec!["Instant estimate (PoE2 priors — building local DB)".to_string()],
+                        notes: vec![
+                            "Instant estimate (PoE2 priors — building local DB)".to_string()
+                        ],
                     },
                     "PoE2 market priors".to_string(),
                 )
@@ -897,11 +1118,10 @@ fn cold_start_prior_ex(
                 score += 3.0;
                 strong_hits += 1;
             }
-        } else if (low.contains("critical hit chance") || low.contains("critical damage bonus"))
-            && v >= 20.0
+        } else if ((low.contains("critical hit chance") || low.contains("critical damage bonus"))
+            && v >= 20.0)
+            || ((low.contains("attack speed") || low.contains("cast speed")) && v >= 12.0)
         {
-            score += 2.0;
-        } else if (low.contains("attack speed") || low.contains("cast speed")) && v >= 12.0 {
             score += 2.0;
         }
     }

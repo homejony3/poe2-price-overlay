@@ -45,9 +45,9 @@ pub fn spawn_capture_thread(
                         let instant = eng.predict_instant(&item, SearchMode::Standard);
                         let _ = tx.send(AppEvent::SessionQueued {
                             id,
-                            item: item.clone(),
+                            item: Box::new(item.clone()),
                             raw_text: text,
-                            instant,
+                            instant: Box::new(instant),
                         });
                         let _ = session_tx.send(SessionJob { id, item });
                         ctx.request_repaint();

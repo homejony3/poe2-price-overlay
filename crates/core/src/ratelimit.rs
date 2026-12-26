@@ -238,7 +238,11 @@ impl RateLimiter {
             }
         }
         RateLimitStatus::Ready {
-            spare_tokens: if min_spare == usize::MAX { 1 } else { min_spare },
+            spare_tokens: if min_spare == usize::MAX {
+                1
+            } else {
+                min_spare
+            },
             max_tokens: tightest_max,
         }
     }
@@ -345,14 +349,22 @@ impl RateLimiter {
             prune_deque(dq, now, rule.window);
             let ts: Vec<u64> = dq
                 .iter()
-                .map(|&inst| unix_ms.saturating_sub(now.saturating_duration_since(inst).as_millis() as u64))
+                .map(|&inst| {
+                    unix_ms.saturating_sub(now.saturating_duration_since(inst).as_millis() as u64)
+                })
                 .collect();
             hits_ms.push(ts);
         }
         let rules = st
             .rules
             .iter()
-            .map(|r| (r.max_hits, r.window.as_millis() as u64, r.penalty.as_millis() as u64))
+            .map(|r| {
+                (
+                    r.max_hits,
+                    r.window.as_millis() as u64,
+                    r.penalty.as_millis() as u64,
+                )
+            })
             .collect();
         let to_future_ms = |opt: Option<Instant>| {
             opt.filter(|&u| u > now)
@@ -432,7 +444,10 @@ impl RateLimiter {
         let mut s = parts.join(", ");
         if let Some(until) = st.hard_429_until {
             if until > now {
-                s.push_str(&format!(" [429: {}s]", until.duration_since(now).as_secs().max(1)));
+                s.push_str(&format!(
+                    " [429: {}s]",
+                    until.duration_since(now).as_secs().max(1)
+                ));
             }
         }
         s

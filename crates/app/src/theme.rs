@@ -1,4 +1,6 @@
-use egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2, Visuals};
+use egui::{
+    self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2, Visuals,
+};
 use poe2_price_core::{Confidence, Rarity};
 
 // Unified Obsidian + Antique Brushed Gold design system.
@@ -214,7 +216,10 @@ pub fn paint_gothic_window_frame(ctx: &egui::Context) {
     let grip_st = Stroke::new(1.0_f32, GOTHIC_FILIGREE.gamma_multiply(0.75));
     for d in [6.0_f32, 10.0_f32, 14.0_f32] {
         painter.line_segment(
-            [Pos2::new(rb.x - d, rb.y - 3.0), Pos2::new(rb.x - 3.0, rb.y - d)],
+            [
+                Pos2::new(rb.x - d, rb.y - 3.0),
+                Pos2::new(rb.x - 3.0, rb.y - d),
+            ],
             grip_st,
         );
     }
@@ -343,10 +348,18 @@ pub fn segmented_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Resp
                 .strong()
                 .color(if active { GOLD } else { TEXT_SECONDARY }),
         )
-        .fill(if active { GOLD_BG } else { Color32::TRANSPARENT })
+        .fill(if active {
+            GOLD_BG
+        } else {
+            Color32::TRANSPARENT
+        })
         .stroke(Stroke::new(
             if active { 1.0_f32 } else { 0.0_f32 },
-            if active { GOLD_DIM } else { Color32::TRANSPARENT },
+            if active {
+                GOLD_DIM
+            } else {
+                Color32::TRANSPARENT
+            },
         ))
         .corner_radius(CornerRadius::same(2)),
     )
@@ -406,7 +419,8 @@ pub fn confidence_color(c: Confidence) -> Color32 {
 
 /// Uniform brushed-gold horizontal price distribution bar showing Quick -> List -> High.
 pub fn draw_price_range_bar(ui: &mut egui::Ui, quick_ex: f64, list_ex: f64, high_ex: f64) {
-    if !quick_ex.is_finite() || !list_ex.is_finite() || !high_ex.is_finite() || high_ex <= quick_ex {
+    if !quick_ex.is_finite() || !list_ex.is_finite() || !high_ex.is_finite() || high_ex <= quick_ex
+    {
         return;
     }
     let width = ui.available_width().max(120.0);
@@ -416,7 +430,10 @@ pub fn draw_price_range_bar(ui: &mut egui::Ui, quick_ex: f64, list_ex: f64, high
 
     let bar_h = 4.0;
     let bar_y = rect.center().y - bar_h / 2.0;
-    let track = Rect::from_min_size(Pos2::new(rect.left(), bar_y), Vec2::new(rect.width(), bar_h));
+    let track = Rect::from_min_size(
+        Pos2::new(rect.left(), bar_y),
+        Vec2::new(rect.width(), bar_h),
+    );
     painter.rect_filled(track, CornerRadius::same(2), BG_SLOT);
     painter.rect_stroke(
         track,

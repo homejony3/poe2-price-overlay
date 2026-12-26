@@ -9,7 +9,6 @@ use thiserror::Error;
 
 pub const NINJA_SCHEMA_VERSION: u32 = 3;
 
-const NINJA_BUILD_INDEX_URL: &str = "https://poe.ninja/poe2/api/data/build-index-state";
 const NINJA_OVERVIEW_URL: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
 const NINJA_CATEGORIES: &[&str] = &[
     "Currency",
@@ -148,7 +147,8 @@ impl NinjaPrices {
 
     /// Returns 1 Chaos Orb expressed in Exalted Orbs, when available.
     pub fn chaos_in_ex(&self) -> Option<f64> {
-        self.to_ex(1.0, "chaos").filter(|v| v.is_finite() && *v > 0.0)
+        self.to_ex(1.0, "chaos")
+            .filter(|v| v.is_finite() && *v > 0.0)
     }
 
     /// Looks up a stackable item's Exalted Orb price by exact item name (case-insensitive).
@@ -178,7 +178,12 @@ impl NinjaPrices {
 
     pub fn lookup_item_image(&self, item: &ParsedItem) -> Option<&str> {
         let base_low = item.base_type.trim().to_ascii_lowercase();
-        if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let name_low = name.to_ascii_lowercase();
             if !base_low.is_empty() {
                 let comp = format!("{}||{}", name_low, base_low);
@@ -204,7 +209,12 @@ impl NinjaPrices {
                 }
             }
         }
-        if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if let Some(v) = self.lookup(name) {
                 return Some((v, self.lookup_change_pct(name)));
             }
@@ -217,7 +227,12 @@ impl NinjaPrices {
     pub fn lookup_stash_item(&self, item: &ParsedItem) -> Option<(f64, Option<f64>)> {
         let base_low = item.base_type.trim().to_ascii_lowercase();
         if item.rarity == Rarity::Unique {
-            if let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let name_low = name.to_ascii_lowercase();
                 if !base_low.is_empty() {
                     let comp = format!("{}||{}", name_low, base_low);
@@ -262,7 +277,12 @@ impl NinjaPrices {
     pub fn load_cache(cache_dir: &Path, league: &str) -> Option<Self> {
         let path = Self::cache_path(cache_dir, league);
         let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        let mut cached: Self = serde_json::from_str(&raw).ok()?;
+        if !cached.league.trim().eq_ignore_ascii_case(league.trim()) {
+            return None;
+        }
+        cached.build_meta = None;
+        Some(cached)
     }
 
     pub fn save_cache(&self, cache_dir: &Path) -> Result<(), NinjaError> {
@@ -321,20 +341,32 @@ impl NinjaPrices {
             }));
         }
 
-        let build_meta_handle = {
-            let client_owned = client.clone();
-            let league_owned = league.to_string();
-            tokio::spawn(async move {
-                let resp = client_owned
-                    .get(NINJA_BUILD_INDEX_URL)
-                    .send()
-                    .await
-                    .ok()?
-                    .error_for_status()
-                    .ok()?;
-                let json = resp.json::<Value>().await.ok()?;
-                parse_build_index_state(&json, &league_owned)
-            })
+        let extract_div_in_ex = |json: &Value| -> Option<f64> {
+            let primary = json
+                .pointer("/core/primary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("divine")
+                .to_ascii_lowercase();
+            if primary == "exalted" {
+                json.pointer("/core/rates/divine")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|r| 1.0 / r)
+            } else if primary == "chaos" {
+                let ex_per_c = json
+                    .pointer("/core/rates/exalted")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)?;
+                let div_per_c = json
+                    .pointer("/core/rates/divine")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)?;
+                Some(ex_per_c / div_per_c)
+            } else {
+                json.pointer("/core/rates/exalted")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            }
         };
 
         let mut ok_count = 0usize;
@@ -344,13 +376,7 @@ impl NinjaPrices {
             if let Ok(Ok(json)) = h.await {
                 ok_count += 1;
                 if divine_in_ex.is_none() {
-                    if let Some(rate) = json
-                        .pointer("/core/rates/exalted")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                    {
-                        divine_in_ex = Some(rate);
-                    }
+                    divine_in_ex = extract_div_in_ex(&json);
                 }
                 raw_categories.push(json);
             }
@@ -361,13 +387,7 @@ impl NinjaPrices {
             if let Ok(Ok(json)) = h.await {
                 ok_count += 1;
                 if divine_in_ex.is_none() {
-                    if let Some(rate) = json
-                        .pointer("/core/rates/exalted")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                    {
-                        divine_in_ex = Some(rate);
-                    }
+                    divine_in_ex = extract_div_in_ex(&json);
                 }
                 raw_stash.push(json);
             }
@@ -445,7 +465,9 @@ impl NinjaPrices {
                         item.get("id").and_then(|v| v.as_str()),
                         item.get("name").and_then(|v| v.as_str()),
                     ) {
-                        id_to_name.entry(id.to_string()).or_insert_with(|| name.to_string());
+                        id_to_name
+                            .entry(id.to_string())
+                            .or_insert_with(|| name.to_string());
                         if let Some(img) = item
                             .get("image")
                             .and_then(|v| v.as_str())
@@ -462,12 +484,28 @@ impl NinjaPrices {
                 }
             }
 
+            let core_primary = json
+                .pointer("/core/primary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("divine")
+                .to_ascii_lowercase();
+            let primary_to_ex = match core_primary.as_str() {
+                "exalted" => 1.0,
+                "chaos" => json
+                    .pointer("/core/rates/exalted")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0),
+                _ => div_ex,
+            };
+
             if let Some(lines) = json.get("lines").and_then(|v| v.as_array()) {
                 for line in lines {
                     let Some(id) = line.get("id").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    let Some(primary_val) = line.get("primaryValue").and_then(|v| v.as_f64()) else {
+                    let Some(primary_val) = line.get("primaryValue").and_then(|v| v.as_f64())
+                    else {
                         continue;
                     };
                     if !primary_val.is_finite() || primary_val <= 0.0 {
@@ -478,7 +516,7 @@ impl NinjaPrices {
                     } else if id.eq_ignore_ascii_case("divine") {
                         div_ex
                     } else {
-                        primary_val * div_ex
+                        primary_val * primary_to_ex
                     };
 
                     let id_low = id.trim().to_ascii_lowercase();
@@ -517,16 +555,24 @@ impl NinjaPrices {
         };
 
         for json in raw_stash {
-            let stash_div_ex = json
-                .pointer("/core/rates/exalted")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(div_ex);
             let core_primary = json
                 .pointer("/core/primary")
                 .and_then(|v| v.as_str())
-                .unwrap_or("divine");
-            let is_exalted_primary = core_primary.eq_ignore_ascii_case("exalted");
+                .unwrap_or("divine")
+                .to_ascii_lowercase();
+            let stash_primary_to_ex = match core_primary.as_str() {
+                "exalted" => 1.0,
+                "chaos" => json
+                    .pointer("/core/rates/exalted")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0),
+                _ => json
+                    .pointer("/core/rates/exalted")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(div_ex),
+            };
 
             if let Some(lines) = json.get("lines").and_then(|v| v.as_array()) {
                 for line in lines {
@@ -537,11 +583,7 @@ impl NinjaPrices {
                     else {
                         continue;
                     };
-                    let price_ex = if is_exalted_primary {
-                        primary_val
-                    } else {
-                        primary_val * stash_div_ex
-                    };
+                    let price_ex = primary_val * stash_primary_to_ex;
                     let name_low = line
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -641,10 +683,6 @@ impl NinjaPrices {
             }
         }
 
-        if let Ok(Some(meta)) = build_meta_handle.await {
-            out.build_meta = Some(meta);
-        }
-
         if ok_count > 0 {
             out.schema_version = NINJA_SCHEMA_VERSION;
             out.last_fetched_utc = Some(Utc::now());
@@ -662,32 +700,26 @@ pub fn parse_build_index_state(json: &Value, league: &str) -> Option<BuildMetaSn
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
 
-    let entry = builds
-        .iter()
-        .find(|b| {
-            let ln = b
-                .get("leagueName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let lu = b
-                .get("leagueUrl")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            ln == target_name || (!target_slug.is_empty() && lu == target_slug)
-        })
-        .or_else(|| {
-            builds.iter().find(|b| {
-                !b.get("hardcore").and_then(|v| v.as_bool()).unwrap_or(false)
-                    && !b.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false)
-                    && b.get("total").and_then(|v| v.as_u64()).unwrap_or(0) > 0
-            })
-        })?;
+    let entry = builds.iter().find(|b| {
+        let ln = b
+            .get("leagueName")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let lu = b
+            .get("leagueUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        ln == target_name || (!target_slug.is_empty() && lu == target_slug)
+    })?;
 
     let total_characters = entry.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    if total_characters < 100 {
+        return None;
+    }
     let stats = entry.get("statistics")?.as_array()?;
     let mut ascendancy_shares = HashMap::new();
     for s in stats {

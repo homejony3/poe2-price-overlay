@@ -2,13 +2,14 @@ use crate::item::Rarity;
 use crate::ninja::NinjaPrices;
 use crate::parser::strip_markup;
 use crate::ratelimit::{RateLimitStatus, RateLimiter, RateLimiterSnapshot};
-use crate::stats::DEFAULT_USER_AGENT;
+use crate::stats::{StatDb, DEFAULT_USER_AGENT};
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -22,13 +23,62 @@ const MAX_SEARCH_CACHE: usize = 128;
 const MAX_LISTING_CACHE: usize = 1024;
 const MAX_PERSIST_SEARCHES: usize = 64;
 const MAX_PERSIST_LISTINGS: usize = 300;
+const LISTING_CACHE_VERSION: u32 = 2;
 const SOFT_PACE_MAX: Duration = Duration::from_secs(10);
+const FETCH_PAGE_SIZE: usize = 10;
+const INTERACTIVE_FETCH_LIMIT: usize = 100;
+const ADEQUATE_SELLERS: usize = 6;
 const LEAGUES_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 static RE_STAT_NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
+const MOD_GROUPS: [(&str, &str); 7] = [
+    ("implicit", "implicitMods"),
+    ("rune", "runeMods"),
+    ("explicit", "explicitMods"),
+    ("fractured", "fracturedMods"),
+    ("desecrated", "desecratedMods"),
+    ("crafted", "craftedMods"),
+    ("enchant", "enchantMods"),
+];
+
+fn is_trade_api_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("www.pathofexile.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/api/trade2/")
+}
+
+fn is_trade_static_url(url: &reqwest::Url) -> bool {
+    is_trade_api_url(url)
+        && url
+            .path()
+            .strip_prefix("/api/trade2/data/")
+            .is_some_and(|endpoint| {
+                !endpoint.is_empty()
+                    && endpoint
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+}
+
+fn trade_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if let Some(source) = attempt.previous().first() {
+        let destination = attempt.url();
+        if (is_trade_api_url(source) && !is_trade_api_url(destination))
+            || (is_trade_static_url(source) && !is_trade_static_url(destination))
+        {
+            return attempt.stop();
+        }
+    }
+    reqwest::redirect::Policy::default().redirect(attempt)
+}
 
 #[derive(Debug, Error)]
 pub enum TradeError {
+    #[error("Invalid Trade2 static data destination")]
+    InvalidStaticUrl,
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Trade API returned {status}: {body}")]
@@ -70,6 +120,8 @@ pub struct ItemSummary {
     pub ev: Option<f64>,
     #[serde(default)]
     pub es: Option<f64>,
+    #[serde(default)]
+    pub spirit: Option<f64>,
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
@@ -190,6 +242,8 @@ struct ListingCacheEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedTradeCache {
     searches: Vec<(String, u64, SearchResult)>,
+    #[serde(default)]
+    listing_version: u32,
     listings: Vec<(String, u64, Listing)>,
 }
 
@@ -212,6 +266,8 @@ pub struct TradeClient {
     pub fetch_limiter: Arc<RateLimiter>,
     search_cache: Mutex<HashMap<String, SearchCacheEntry>>,
     listing_cache: Mutex<HashMap<String, ListingCacheEntry>>,
+    stats: RwLock<Option<Arc<RwLock<StatDb>>>>,
+    pub(crate) ask_validation: Mutex<crate::validation::AskValidation>,
     state_path: Option<PathBuf>,
     cache_path: Option<PathBuf>,
     poesessid: RwLock<Option<String>>,
@@ -231,6 +287,7 @@ impl TradeClient {
     ) -> Result<Self, TradeError> {
         let http = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::custom(trade_redirect))
             .gzip(true)
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -240,6 +297,9 @@ impl TradeClient {
         let fetch_limiter = Arc::new(RateLimiter::fetch_default());
         let state_path = cache_dir.as_ref().map(|d| d.join("ratelimit_state.json"));
         let cache_path = cache_dir.as_ref().map(|d| d.join("trade_cache.json"));
+        let ask_path = cache_dir
+            .as_ref()
+            .map(|dir| dir.join("asking_price_validation_v2.json"));
         if let Some(ref p) = state_path {
             if let Ok(raw) = std::fs::read_to_string(p) {
                 if let Ok(saved) = serde_json::from_str::<PersistedRateLimits>(&raw) {
@@ -267,7 +327,9 @@ impl TradeClient {
                         }
                     }
                     for (k, exp_ms, lst) in saved.listings {
-                        if exp_ms > unix_ms {
+                        // Older caches contain inferred values without provenance.
+                        // Their search IDs remain usable for the next normal fetch.
+                        if saved.listing_version == LISTING_CACHE_VERSION && exp_ms > unix_ms {
                             init_listings.insert(
                                 k,
                                 ListingCacheEntry {
@@ -289,6 +351,8 @@ impl TradeClient {
             fetch_limiter,
             search_cache: Mutex::new(init_searches),
             listing_cache: Mutex::new(init_listings),
+            stats: RwLock::new(None),
+            ask_validation: Mutex::new(crate::validation::AskValidation::load(ask_path)),
             state_path,
             cache_path,
             poesessid: RwLock::new(sid),
@@ -311,11 +375,17 @@ impl TradeClient {
             c.iter()
                 .filter_map(|(k, v)| {
                     let rem = v.expires_at.checked_duration_since(now)?;
-                    (rem > min_rem).then(|| (k.clone(), unix_ms + rem.as_millis() as u64, v.search.clone()))
+                    (rem > min_rem).then(|| {
+                        (
+                            k.clone(),
+                            unix_ms + rem.as_millis() as u64,
+                            v.search.clone(),
+                        )
+                    })
                 })
                 .collect()
         };
-        searches.sort_by(|a, b| b.1.cmp(&a.1));
+        searches.sort_by_key(|a| std::cmp::Reverse(a.1));
         searches.truncate(MAX_PERSIST_SEARCHES);
 
         let mut listings: Vec<(String, u64, Listing)> = {
@@ -323,23 +393,35 @@ impl TradeClient {
             c.iter()
                 .filter_map(|(k, v)| {
                     let rem = v.expires_at.checked_duration_since(now)?;
-                    (rem > min_rem).then(|| (k.clone(), unix_ms + rem.as_millis() as u64, v.listing.clone()))
+                    (rem > min_rem).then(|| {
+                        (
+                            k.clone(),
+                            unix_ms + rem.as_millis() as u64,
+                            v.listing.clone(),
+                        )
+                    })
                 })
                 .collect()
         };
-        listings.sort_by(|a, b| b.1.cmp(&a.1));
+        listings.sort_by_key(|a| std::cmp::Reverse(a.1));
         listings.truncate(MAX_PERSIST_LISTINGS);
 
-        let payload = PersistedTradeCache { searches, listings };
+        let payload = PersistedTradeCache {
+            searches,
+            listing_version: LISTING_CACHE_VERSION,
+            listings,
+        };
         if let Ok(json) = serde_json::to_string(&payload) {
             let _ = std::fs::write(path, json);
         }
     }
 
+    pub(crate) fn set_listing_stat_db(&self, stats: Arc<RwLock<StatDb>>) {
+        *self.stats.write().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+
     pub fn set_poesessid(&self, sid: Option<String>) {
-        let cleaned = sid
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let cleaned = sid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         *self.poesessid.write().unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
@@ -494,6 +576,10 @@ impl TradeClient {
     /// Protected GET for GGG static trade2 data endpoints (`/api/trade2/data/*`).
     /// Respects active 429 locks, attaches `POESESSID`, and propagates any 429 Retry-After to both limiters.
     pub async fn fetch_static_json(&self, url: &str) -> Result<String, TradeError> {
+        let url = reqwest::Url::parse(url).map_err(|_| TradeError::InvalidStaticUrl)?;
+        if !is_trade_static_url(&url) {
+            return Err(TradeError::InvalidStaticUrl);
+        }
         for status in [self.search_limiter.status(), self.fetch_limiter.status()] {
             if let RateLimitStatus::RateLimited { retry_after_secs } = status {
                 return Err(TradeError::RateLimited(retry_after_secs));
@@ -665,6 +751,28 @@ impl TradeClient {
         ninja: &NinjaPrices,
         ttl: Duration,
     ) -> Result<(SearchResult, Vec<Listing>), TradeError> {
+        let (_, listings, search) = self
+            .search_market(
+                league,
+                query_json,
+                max_listings.clamp(1, 50),
+                false,
+                ninja,
+                ttl,
+            )
+            .await?;
+        Ok((search, listings))
+    }
+
+    pub(crate) async fn search_market(
+        &self,
+        league: &str,
+        query_json: &Value,
+        max_listings: usize,
+        interactive: bool,
+        ninja: &NinjaPrices,
+        ttl: Duration,
+    ) -> Result<(HashSet<String>, Vec<Listing>, SearchResult), TradeError> {
         let search = if let Some(hit) = self.get_cached_search(league, query_json) {
             hit
         } else {
@@ -681,73 +789,39 @@ impl TradeClient {
             s
         };
 
-        let limit = max_listings.clamp(1, 50);
-        if search.ids.is_empty() {
-            return Ok((search, Vec::new()));
-        }
-
-        let target_ids = &search.ids[..search.ids.len().min(limit)];
-        let missing_ids: Vec<String> = target_ids
-            .iter()
-            .filter(|id| self.get_cached_listing(id).is_none())
-            .cloned()
-            .collect();
-
-        if !missing_ids.is_empty() {
-            let fetched = self
-                .fetch(&missing_ids, missing_ids.len(), &search.id, ninja)
-                .await?;
-            self.cache_listings_with_ttl(&fetched, ttl);
-        }
-
-        let mut listings = Vec::with_capacity(target_ids.len());
-        for id in target_ids {
-            if let Some(mut l) = self.get_cached_listing(id) {
-                l.price_ex = ninja.to_ex(l.price_amount, &l.currency);
-                l.adjusted_price_ex = l.price_ex.map(|p| (p - l.socketable_value_ex).max(0.0));
-                listings.push(l);
-            }
-        }
-
-        // Fetch-past-spammer loop (Awakened PoE Trade pattern): if batch collapses
-        // to < 6 distinct priced sellers, pull additional 10-ID pages (up to 30 IDs) on same search_id.
-        let mut fetched_end = target_ids.len();
-        let max_expand = search.ids.len().min(30);
-        while count_distinct_priced_sellers(&listings) < 6
-            && fetched_end < max_expand
-            && self.fetch_limiter.spare_tokens() >= 2
-        {
-            let extra_end = (fetched_end + 10).min(max_expand);
-            let extra_ids = &search.ids[fetched_end..extra_end];
-            fetched_end = extra_end;
-            let extra_missing: Vec<String> = extra_ids
-                .iter()
-                .filter(|id| self.get_cached_listing(id).is_none())
-                .cloned()
-                .collect();
-            if !extra_missing.is_empty() {
-                if let Ok(fetched) = self
-                    .fetch(&extra_missing, extra_missing.len(), &search.id, ninja)
-                    .await
-                {
-                    self.cache_listings_with_ttl(&fetched, ttl);
-                } else {
-                    break;
-                }
-            }
-            for id in extra_ids {
-                if let Some(mut l) = self.get_cached_listing(id) {
-                    l.price_ex = ninja.to_ex(l.price_amount, &l.currency);
-                    l.adjusted_price_ex = l.price_ex.map(|p| (p - l.socketable_value_ex).max(0.0));
-                    listings.push(l);
-                }
-            }
-        }
-
-        Ok((search, listings))
+        let limit = if interactive {
+            INTERACTIVE_FETCH_LIMIT
+        } else {
+            max_listings
+        };
+        let currency = listing_currency_option(query_json);
+        let query_id = &search.id;
+        let (fresh, listings) = collect_listing_pages(
+            &search.ids[..search.ids.len().min(limit)],
+            interactive,
+            || self.fetch_limiter.spare_tokens() >= 2,
+            |id| {
+                let mut listing = self.get_cached_listing(id)?;
+                listing.price_ex = ninja.to_ex(listing.price_amount, &listing.currency);
+                listing.adjusted_price_ex = listing.price_ex;
+                Some(listing)
+            },
+            |missing| async move {
+                let fetched = self.fetch(&missing, missing.len(), query_id, ninja).await?;
+                self.cache_listings_with_ttl(&fetched, ttl);
+                Ok(fetched)
+            },
+            |listing| currency.is_none_or(|option| listing.currency.eq_ignore_ascii_case(option)),
+        )
+        .await?;
+        Ok((fresh, listings, search))
     }
 
-    pub async fn search(&self, league: &str, query_json: &Value) -> Result<SearchResult, TradeError> {
+    pub async fn search(
+        &self,
+        league: &str,
+        query_json: &Value,
+    ) -> Result<SearchResult, TradeError> {
         self.search_limiter
             .acquire_or_fail_fast(SOFT_PACE_MAX)
             .await
@@ -828,6 +902,7 @@ impl TradeClient {
 
         let chunks: Vec<Vec<String>> = ids[..take_n].chunks(10).map(|c| c.to_vec()).collect();
         let cookie = self.current_cookie();
+        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut out = Vec::new();
         let mut first_err: Option<TradeError> = None;
         // Always fetch sequentially (no parallel same-millisecond bursts).
@@ -843,6 +918,7 @@ impl TradeClient {
                 search_id,
                 ninja,
                 cookie.as_deref(),
+                stats.as_deref(),
             )
             .await
             {
@@ -870,6 +946,71 @@ impl TradeClient {
     }
 }
 
+pub(crate) fn listing_currency_option(query: &Value) -> Option<&str> {
+    query
+        .pointer("/query/filters/trade_filters/filters/price/option")?
+        .as_str()
+}
+
+async fn collect_listing_pages<F, Pending>(
+    ids: &[String],
+    adaptive: bool,
+    can_fetch_more: impl Fn() -> bool,
+    cached: impl Fn(&str) -> Option<Listing>,
+    fetch: F,
+    eligible: impl Fn(&Listing) -> bool,
+) -> Result<(HashSet<String>, Vec<Listing>), TradeError>
+where
+    F: Fn(Vec<String>) -> Pending,
+    Pending: Future<Output = Result<Vec<Listing>, TradeError>>,
+{
+    let mut listings = Vec::new();
+    let mut fresh = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut fetch_error = None;
+    for (index, page) in ids.chunks(FETCH_PAGE_SIZE).enumerate() {
+        let mut page_ids = Vec::new();
+        let mut seen_listings = HashMap::new();
+        let mut missing = Vec::new();
+        for id in page.iter().filter(|id| visited.insert(id.as_str())) {
+            page_ids.push(id);
+            if let Some(listing) = cached(id) {
+                seen_listings.insert(id.clone(), listing);
+            } else {
+                missing.push(id.clone());
+            }
+        }
+
+        if fetch_error.is_none() && !missing.is_empty() && (index == 0 || can_fetch_more()) {
+            match fetch(missing).await {
+                Ok(fetched) => {
+                    for listing in fetched.into_iter().filter(&eligible) {
+                        fresh.insert(listing.listing_id.clone());
+                        seen_listings.insert(listing.listing_id.clone(), listing);
+                    }
+                }
+                Err(error) => fetch_error = Some(error),
+            }
+        }
+        listings.extend(
+            page_ids
+                .into_iter()
+                .filter_map(|id| seen_listings.remove(id))
+                .filter(&eligible),
+        );
+        if adaptive && count_distinct_real_priced_sellers(&listings) >= ADEQUATE_SELLERS {
+            break;
+        }
+    }
+    if listings.is_empty() {
+        if let Some(error) = fetch_error {
+            return Err(error);
+        }
+    }
+    Ok((fresh, listings))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_chunk(
     http: &reqwest::Client,
     limiter: &RateLimiter,
@@ -878,6 +1019,7 @@ async fn fetch_chunk(
     search_id: &str,
     ninja: &NinjaPrices,
     cookie_hdr: Option<&str>,
+    stats: Option<&RwLock<StatDb>>,
 ) -> Result<Vec<Listing>, TradeError> {
     limiter
         .acquire_or_fail_fast(SOFT_PACE_MAX)
@@ -923,9 +1065,10 @@ async fn fetch_chunk(
 
     let mut out = Vec::new();
     let v: Value = serde_json::from_str(&text)?;
+    let stats = stats.map(|db| db.read().unwrap_or_else(|e| e.into_inner()));
     if let Some(arr) = v.get("result").and_then(|x| x.as_array()) {
         for entry in arr {
-            if let Some(listing) = parse_listing(entry, ninja) {
+            if let Some(listing) = parse_listing(entry, ninja, stats.as_deref()) {
                 out.push(listing);
             }
         }
@@ -997,7 +1140,11 @@ fn update_limiter_from_resp(limiter: &RateLimiter, resp: &reqwest::Response) {
 }
 
 fn parse_item_rarity(v: Option<&Value>) -> Rarity {
-    match v.and_then(|x| x.as_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+    match v
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("normal") => Rarity::Normal,
         Some("magic") => Rarity::Magic,
         Some("unique") => Rarity::Unique,
@@ -1026,6 +1173,13 @@ fn extract_stat_value(desc: &str) -> Option<f64> {
     }
 }
 
+fn mod_description(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .or_else(|| value.get("description").and_then(Value::as_str))
+        .map(strip_markup)
+}
+
 /// Exposed helper for parsing a single GGG Trade2 fetch item JSON entry.
 /// Counts distinct sellers among listings with finite positive prices.
 pub fn count_distinct_priced_sellers(listings: &[Listing]) -> usize {
@@ -1049,11 +1203,53 @@ pub fn count_distinct_priced_sellers(listings: &[Listing]) -> usize {
     seen.len() + anon
 }
 
-pub fn parse_listing_json(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
-    parse_listing(entry, ninja)
+/// Returns true for low-value barter currencies that flood `sort: { price: "asc" }`
+/// when GGG's internal currency ratios lag live Chaos/Exalted/Divine pricing.
+pub fn is_junk_currency(currency: &str) -> bool {
+    matches!(
+        currency.trim().to_ascii_lowercase().as_str(),
+        "regal" | "transmute" | "aug" | "alch" | "chance"
+    )
 }
 
-fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
+/// Counts distinct sellers with valid prices, ignoring junk-currency listings <= 2.5 ex
+/// so `1 regal` / `1 transmute` floods trigger fetch-past-spammer pagination.
+pub fn count_distinct_real_priced_sellers(listings: &[Listing]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for l in listings {
+        let Some(p) = l.adjusted_price_ex.or(l.price_ex) else {
+            continue;
+        };
+        if !p.is_finite() || p <= 0.0 {
+            continue;
+        }
+        if is_junk_currency(&l.currency) && p <= 2.5 {
+            continue;
+        }
+        let acct = l.account.trim().to_ascii_lowercase();
+        if !acct.is_empty() {
+            seen.insert(acct);
+        }
+    }
+    seen.len()
+}
+
+pub fn parse_listing_json(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
+    parse_listing(entry, ninja, None)
+}
+
+pub fn parse_listing_json_with_stats(
+    entry: &Value,
+    ninja: &NinjaPrices,
+    stats: &StatDb,
+) -> Option<Listing> {
+    parse_listing(entry, ninja, Some(stats))
+}
+
+fn parse_listing(entry: &Value, ninja: &NinjaPrices, stats: Option<&StatDb>) -> Option<Listing> {
+    if entry.get("gone").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
     let price_obj = entry.pointer("/listing/price")?;
     let price_amount = price_obj.get("amount").and_then(|v| v.as_f64())?;
     let currency = price_obj
@@ -1062,7 +1258,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .unwrap_or_default()
         .to_string();
     let price_ex = ninja.to_ex(price_amount, &currency);
-    let has_fee = entry.pointer("/listing/fee").is_some();
+    let has_fee = entry.pointer("/listing/fee").is_some_and(|v| !v.is_null());
     let price_type = price_obj
         .get("type")
         .and_then(|v| v.as_str())
@@ -1073,7 +1269,11 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         .unwrap_or_default();
     let buyout_kind = if has_fee {
         BuyoutKind::InstantBuyout
-    } else if price_type.eq_ignore_ascii_case("~b/o") || item_note.contains("~b/o") {
+    } else if price_type.eq_ignore_ascii_case("~b/o")
+        || price_type.eq_ignore_ascii_case("~price")
+        || item_note.contains("~b/o")
+        || item_note.contains("~price")
+    {
         BuyoutKind::WhisperBuyout
     } else {
         BuyoutKind::DumpTab
@@ -1152,7 +1352,9 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                         .and_then(|pair| pair.as_array())
                         .and_then(|pair| pair.first())
                         .and_then(|x| x.as_str())?;
-                    s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok()
+                    s.trim_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<u32>()
+                        .ok()
                 } else {
                     None
                 }
@@ -1172,7 +1374,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                     si.get("typeLine")
                         .or_else(|| si.get("baseType"))
                         .and_then(|x| x.as_str())
-                        .map(|s| strip_markup(s))
+                        .map(strip_markup)
                         .filter(|s| !s.is_empty())
                 })
                 .collect()
@@ -1250,24 +1452,10 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     let mut crafted_mods = Vec::new();
     let mut enchant_mods = Vec::new();
     let mut stat_values = Vec::new();
-    for key in [
-        "implicitMods",
-        "runeMods",
-        "explicitMods",
-        "fracturedMods",
-        "desecratedMods",
-        "craftedMods",
-        "enchantMods",
-    ] {
+    for (group, key) in MOD_GROUPS {
         if let Some(arr) = item.and_then(|i| i.get(key)).and_then(|v| v.as_array()) {
             for (idx, m) in arr.iter().enumerate() {
-                let txt = if let Some(s) = m.as_str() {
-                    Some(strip_markup(s))
-                } else {
-                    m.get("description")
-                        .and_then(|d| d.as_str())
-                        .map(strip_markup)
-                };
+                let txt = mod_description(m);
                 if let Some(t) = txt {
                     if !t.is_empty() {
                         match key {
@@ -1275,24 +1463,24 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                             "runeMods" => rune_mods.push(t.clone()),
                             "fracturedMods" => {
                                 fractured_mods.push(t.clone());
-                                fractured_tiers.push(extract_mod_tier("fractured", idx, m));
+                                fractured_tiers.push(extract_mod_tier(group, idx, m));
                             }
                             "desecratedMods" => {
                                 desecrated_mods.push(t.clone());
                                 explicit_mods.push(t.clone());
-                                explicit_tiers.push(extract_mod_tier("desecrated", idx, m));
+                                explicit_tiers.push(extract_mod_tier(group, idx, m));
                             }
                             "craftedMods" => {
                                 crafted_mods.push(t.clone());
                                 explicit_mods.push(t.clone());
-                                explicit_tiers.push(extract_mod_tier("crafted", idx, m));
+                                explicit_tiers.push(extract_mod_tier(group, idx, m));
                             }
                             "enchantMods" => {
                                 enchant_mods.push(t.clone());
                             }
                             "explicitMods" => {
                                 explicit_mods.push(t.clone());
-                                explicit_tiers.push(extract_mod_tier("explicit", idx, m));
+                                explicit_tiers.push(extract_mod_tier(group, idx, m));
                             }
                             _ => {}
                         }
@@ -1302,37 +1490,6 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             }
         }
     }
-
-    // Read raw per-group arrays aligned with `extended.hashes` indices.
-    let raw_group_lines = |group: &str| -> Vec<String> {
-        let field = match group {
-            "explicit" => "explicitMods",
-            "implicit" => "implicitMods",
-            "fractured" => "fracturedMods",
-            "desecrated" => "desecratedMods",
-            "rune" => "runeMods",
-            "enchant" => "enchantMods",
-            "crafted" => "craftedMods",
-            _ => return Vec::new(),
-        };
-        item.and_then(|i| i.get(field))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| {
-                        m.as_str()
-                            .map(strip_markup)
-                            .or_else(|| {
-                                m.get("description")
-                                    .and_then(|d| d.as_str())
-                                    .map(strip_markup)
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
 
     // Extract crit chance & APS from item properties when present.
     let get_prop_f64 = |needle: &str| -> Option<f64> {
@@ -1358,6 +1515,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     };
     let crit = get_prop_f64("critical hit chance");
     let aps = get_prop_f64("attacks per second");
+    let prop_spirit = get_prop_f64("spirit");
 
     // Extract real prefix/suffix counts from `extended.mods` (tiers like "P1", "S2").
     let mut prefix_cnt: u32 = 0;
@@ -1387,8 +1545,14 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         3
     };
     if saw_ext_mods {
-        stat_values.push(("__open_p".to_string(), max_per_side.saturating_sub(prefix_cnt) as f64));
-        stat_values.push(("__open_s".to_string(), max_per_side.saturating_sub(suffix_cnt) as f64));
+        stat_values.push((
+            "__open_p".to_string(),
+            max_per_side.saturating_sub(prefix_cnt) as f64,
+        ));
+        stat_values.push((
+            "__open_s".to_string(),
+            max_per_side.saturating_sub(suffix_cnt) as f64,
+        ));
     }
     if !fractured_mods.is_empty() {
         stat_values.push(("__fractured".to_string(), 1.0));
@@ -1426,10 +1590,9 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
         stat_values.push(("__ilvl".to_string(), l as f64));
     }
 
-    // Extract exact (hash, avg_val) from `extended.mods.<group>[].magnitudes[]` first
-    // because `item.<group>Mods` line order does NOT match `extended.hashes` indices.
-    let mut stat_ids = Vec::new();
-    let mut mag_totals: HashMap<String, f64> = HashMap::new();
+    // Magnitudes carry an explicit hash and take precedence over display text.
+    let mut stat_ids = BTreeSet::new();
+    let mut mag_totals: HashMap<&str, f64> = HashMap::new();
     if let Some(emods) = ext.and_then(|e| e.get("mods")).and_then(|v| v.as_object()) {
         for (_group, list) in emods {
             if let Some(arr) = list.as_array() {
@@ -1450,50 +1613,94 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
                             if !val.is_finite() {
                                 continue;
                             }
-                            *mag_totals.entry(hash.to_string()).or_insert(0.0) += val;
+                            *mag_totals.entry(hash).or_insert(0.0) += val;
                         }
                     }
                 }
             }
         }
     }
-    let has_mag_hash: std::collections::HashSet<String> = mag_totals.keys().cloned().collect();
-    for (hash, total) in mag_totals {
-        stat_ids.push(hash.clone());
-        stat_values.push((hash, total));
+    for (&hash, &total) in &mag_totals {
+        stat_ids.insert(hash);
+        stat_values.push((hash.to_string(), total));
     }
 
-    // Fallback: extract hashes/values from `extended.hashes` only for IDs not covered by `magnitudes`.
-    if let Some(hashes) = ext
-        .and_then(|e| e.get("hashes"))
-        .and_then(|v| v.as_object())
-    {
-        for (group, list) in hashes {
-            let lines = raw_group_lines(group);
-            if let Some(arr) = list.as_array() {
-                for pair in arr {
-                    let Some(pair_arr) = pair.as_array() else {
-                        continue;
-                    };
-                    let Some(id) = pair_arr.first().and_then(|x| x.as_str()) else {
-                        continue;
-                    };
-                    if has_mag_hash.contains(id) {
-                        continue;
-                    }
-                    stat_ids.push(id.to_string());
-                    if let Some(indices) = pair_arr.get(1).and_then(|x| x.as_array()) {
-                        for idx_v in indices {
-                            if let Some(idx) = idx_v.as_u64() {
-                                if let Some(line) = lines.get(idx as usize) {
-                                    if let Some(val) = extract_stat_value(line) {
-                                        stat_values.push((id.to_string(), val));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    let hashes = ext.and_then(|e| e.get("hashes")).and_then(Value::as_object);
+    let mut display_values = HashMap::new();
+    let mut inferred_values = HashMap::new();
+    for (group, field) in MOD_GROUPS.into_iter().chain([("pseudo", "pseudoMods")]) {
+        let legacy_ids = hashes
+            .and_then(|h| h.get(group))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| pair.get(0).and_then(Value::as_str));
+        let lines: Vec<_> = item
+            .and_then(|i| i.get(field))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let description = mod_description(m)?;
+                Some((m.get("hash").and_then(Value::as_str), description))
+            })
+            .collect();
+        let group_ids: BTreeSet<_> = legacy_ids
+            .chain(lines.iter().filter_map(|(id, _)| *id))
+            .collect();
+        for &id in &group_ids {
+            stat_ids.insert(id);
+            let Some(db) = stats.filter(|_| !mag_totals.contains_key(id)) else {
+                continue;
+            };
+            // Legacy hash indices refer to affix metadata, never to display lines.
+            // Inline hashes identify their own lines directly. For legacy lines,
+            // require a unique template match within this modifier group.
+            let has_inline_id = lines.iter().any(|(line_id, _)| *line_id == Some(id));
+            let mut values = lines
+                .iter()
+                .filter(|(line_id, _)| {
+                    *line_id == Some(id) || (line_id.is_none() && !has_inline_id)
+                })
+                .filter_map(|(_, text)| db.listing_mod_value(id, text));
+            if let Some(value) = values.next() {
+                let unique_value = values.next().is_none().then_some(value);
+                display_values
+                    .entry(id)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(unique_value);
+            }
+        }
+
+        // Some payloads omit both keyed magnitudes and hashes.
+        // Recover numeric values from unkeyed lines within their own group.
+        if let Some(db) = stats {
+            for (_, text) in lines.iter().filter(|(id, _)| id.is_none()) {
+                let Some((id, value)) = db.unambiguous_listing_stat(group, text) else {
+                    continue;
+                };
+                inferred_values
+                    .entry(id)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(value));
+            }
+        }
+    }
+    for (id, value) in inferred_values {
+        if let Some(value) = value.filter(|_| !stat_ids.contains(id)) {
+            stat_ids.insert(id);
+            stat_values.push((id.to_string(), value));
+        }
+    }
+    stat_values.extend(
+        display_values
+            .into_iter()
+            .filter_map(|(id, value)| Some((id.to_string(), value?))),
+    );
+    if let Some(stats) = stats {
+        for (id, value) in stats.item_pseudos(mods.iter().map(String::as_str)).totals {
+            if !stat_values.iter().any(|(key, _)| *key == id) {
+                stat_values.push((id, value));
             }
         }
     }
@@ -1501,6 +1708,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     // Compute canonical summary chase stats so ML training matches inference identically.
     let (ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase) =
         crate::ml::summarize_mod_lines(&mods, sockets);
+    let eff_spirit = prop_spirit.unwrap_or(spirit);
     if ele_res > 0.0 {
         stat_values.push(("__ele_res".to_string(), ele_res));
     }
@@ -1516,8 +1724,8 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
     if skills > 0.0 {
         stat_values.push(("__skills".to_string(), skills));
     }
-    if spirit > 0.0 {
-        stat_values.push(("__spirit".to_string(), spirit));
+    if eff_spirit > 0.0 {
+        stat_values.push(("__spirit".to_string(), eff_spirit));
     }
     if rarity_iir > 0.0 {
         stat_values.push(("__rarity".to_string(), rarity_iir));
@@ -1549,6 +1757,7 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             ar,
             ev,
             es,
+            spirit: prop_spirit,
             icon,
             quality,
             sockets,
@@ -1561,10 +1770,170 @@ fn parse_listing(entry: &Value, ninja: &NinjaPrices) -> Option<Listing> {
             fractured_tiers,
             explicit_tiers,
         },
-        stat_ids,
+        stat_ids: stat_ids.into_iter().map(str::to_string).collect(),
         stat_values,
         buyout_kind,
         similarity_score: 1.0,
         diff_summary: None,
     })
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{cell::Cell, future::ready};
+
+    #[tokio::test]
+    async fn static_data_fetch_rejects_untrusted_destinations() {
+        let client = TradeClient::with_options(None, Some("fixture".to_string())).unwrap();
+        for url in [
+            "https://example.com/api/trade2/data/stats",
+            "https://www.pathofexile.com.example.com/api/trade2/data/stats",
+            "https://www.pathofexile.com@example.com/api/trade2/data/stats",
+            "https://user@www.pathofexile.com/api/trade2/data/stats",
+            "http://www.pathofexile.com:443/api/trade2/data/stats",
+            "https://www.pathofexile.com:444/api/trade2/data/stats",
+            "https://www.pathofexile.com/api/trade2/data/../search",
+            "https://www.pathofexile.com/api/trade2/data/stats%2fother",
+            "https://www.pathofexile.com/api/trade2/data/",
+        ] {
+            assert!(
+                matches!(
+                    client.fetch_static_json(url).await,
+                    Err(TradeError::InvalidStaticUrl)
+                ),
+                "{url}"
+            );
+        }
+        assert!(is_trade_static_url(
+            &reqwest::Url::parse(LEAGUES_URL).unwrap()
+        ));
+    }
+
+    fn listing(id: &str, seller: &str, currency: &str) -> Listing {
+        parse_listing_json(
+            &json!({
+                "id": id,
+                "listing": {
+                    "account": { "name": seller },
+                    "price": { "amount": 1, "currency": currency },
+                },
+                "item": {}
+            }),
+            &NinjaPrices::default(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn adaptive_fetch_pages_past_thirty_and_stops_when_sellers_are_adequate() {
+        let ids: Vec<_> = (0..100).map(|id| id.to_string()).collect();
+        let pages = Cell::new(0);
+        let (fresh, rows) = collect_listing_pages(
+            &ids,
+            true,
+            || true,
+            |_| None,
+            |page| {
+                let page_number = pages.get() + 1;
+                pages.set(page_number);
+                assert_eq!(page.len(), FETCH_PAGE_SIZE);
+                let fetched = page
+                    .iter()
+                    .map(|id| {
+                        if page_number <= 4 {
+                            listing(id, "repeat", "exalted")
+                        } else {
+                            listing(id, id, "exalted")
+                        }
+                    })
+                    .collect();
+                ready(Ok(fetched))
+            },
+            |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pages.get(), 5);
+        assert_eq!(rows.len(), 50);
+        assert_eq!(fresh.len(), rows.len());
+        assert_eq!(rows[49].listing_id, "49");
+    }
+
+    #[tokio::test]
+    async fn token_gate_and_fetch_error_preserve_cached_and_partial_rows() {
+        let ids: Vec<_> = (0..30).map(|id| id.to_string()).collect();
+        for spare in [false, true] {
+            let calls = Cell::new(0);
+            let (fresh, rows) = collect_listing_pages(
+                &ids,
+                true,
+                || spare,
+                |id| (id == "24").then(|| listing(id, "cached", "exalted")),
+                |page| {
+                    calls.set(calls.get() + 1);
+                    ready(if calls.get() == 1 {
+                        Ok(vec![listing(&page[0], "fresh", "exalted")])
+                    } else {
+                        Err(TradeError::RateLimited(60))
+                    })
+                },
+                |_| true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), if spare { 2 } else { 1 });
+            assert_eq!(fresh, HashSet::from(["0".into()]));
+            assert_eq!(
+                rows.iter()
+                    .map(|l| l.listing_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["0", "24"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn market_keeps_all_search_ids_but_limits_pages_and_filters_cached_currency() {
+        let market = TradeClient::new().unwrap();
+        let divine = json!({"query":{"filters":{"trade_filters":{"filters":{"price":{"option":"divine"}}}}}});
+        let any = json!({"query":{}});
+        let ids: Vec<_> = (0..110).map(|id| id.to_string()).collect();
+        market.cache_search_result_with_ttl(
+            "Test",
+            &divine,
+            SearchResult {
+                id: "Query".into(),
+                total: 110,
+                ids: ids.clone(),
+                inexact: false,
+            },
+            CACHE_TTL,
+        );
+        assert!(market.get_cached_search("Test", &any).is_none());
+        let rows: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| listing(id, "same seller", if i == 0 { "exalted" } else { "divine" }))
+            .collect();
+        market.cache_listings_with_ttl(&rows, CACHE_TTL);
+        let ninja = NinjaPrices {
+            divine_in_ex: Some(50.0),
+            ..NinjaPrices::default()
+        };
+        let (fresh, found, search) = market
+            .search_market("Test", &divine, 10, true, &ninja, CACHE_TTL)
+            .await
+            .unwrap();
+        assert_eq!(search.ids, ids);
+        assert!(fresh.is_empty());
+        assert_eq!(found.len(), 99);
+        assert!(found.iter().all(|l| l.currency == "divine"));
+        let (_, limited) = market
+            .search_and_fetch("Test", &divine, 6, &ninja)
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 5);
+    }
 }

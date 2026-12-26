@@ -60,10 +60,7 @@ impl IconCache {
         width: u32,
         height: u32,
     ) {
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [width as usize, height as usize],
-            rgba,
-        );
+        let img = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
         let tex = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
         self.textures.insert(key.clone(), tex);
         self.last_used.insert(key, self.frame_id);
@@ -227,8 +224,7 @@ async fn fetch_and_decode(
 async fn scrape_poe2db_icon_url(item_name: &str, http: &reqwest::Client) -> Option<String> {
     let cleaned: String = item_name
         .trim()
-        .replace('\'', "")
-        .replace(',', "")
+        .replace(['\'', ','], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join("_");
@@ -356,8 +352,12 @@ mod tests {
         for _ in 0..5 {
             cache.begin_frame();
         }
-        cache.last_used.insert("exalted_orb".to_string(), cache.frame_id);
-        cache.last_used.insert("divine_orb".to_string(), cache.frame_id);
+        cache
+            .last_used
+            .insert("exalted_orb".to_string(), cache.frame_id);
+        cache
+            .last_used
+            .insert("divine_orb".to_string(), cache.frame_id);
         for i in 0..(MAX_TEXTURES + 10) {
             cache.insert_loaded_texture(&ctx, format!("item_{}", i), &px, 1, 1);
         }
@@ -365,14 +365,21 @@ mod tests {
         assert!(cache.textures.contains_key("exalted_orb"));
         assert!(cache.textures.contains_key("divine_orb"));
         assert!(!cache.textures.contains_key("cold_0"));
-        assert!(cache.textures.len() > MAX_TEXTURES, "same-frame icons must not evict each other");
+        assert!(
+            cache.textures.len() > MAX_TEXTURES,
+            "same-frame icons must not evict each other"
+        );
 
         // Advance 3 frames with no touches, then load one new icon to evict stale ones down to cap.
         for _ in 0..3 {
             cache.begin_frame();
         }
-        cache.last_used.insert("exalted_orb".to_string(), cache.frame_id);
-        cache.last_used.insert("divine_orb".to_string(), cache.frame_id);
+        cache
+            .last_used
+            .insert("exalted_orb".to_string(), cache.frame_id);
+        cache
+            .last_used
+            .insert("divine_orb".to_string(), cache.frame_id);
         cache.insert_loaded_texture(&ctx, "fresh_final".to_string(), &px, 1, 1);
 
         assert_eq!(cache.textures.len(), MAX_TEXTURES);

@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
-. C:\toolsAI\env.ps1
+if (Test-Path -LiteralPath 'C:\toolsAI\env.ps1' -PathType Leaf) {
+    . C:\toolsAI\env.ps1
+}
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 cargo test --workspace

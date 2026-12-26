@@ -75,11 +75,18 @@ fn load_divine_orb_tray_icon(hinst: HINSTANCE) -> HICON {
     unsafe {
         let cx = GetSystemMetrics(SM_CXSMICON);
         let cy = GetSystemMetrics(SM_CYSMICON);
-        let h = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        let h = LoadImageW(
+            hinst,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        );
         if !h.is_null() {
             return h as HICON;
         }
-        let icon = LoadIconW(hinst, 1 as *const u16);
+        let icon = LoadIconW(hinst, std::ptr::without_provenance(1));
         if !icon.is_null() {
             return icon;
         }
@@ -117,7 +124,8 @@ fn run_tray_loop() {
             return;
         }
         if let Some(tc) = TRAY_CTX.get() {
-            tc.tray_hwnd.store(win::hwnd_to_isize(hwnd), Ordering::Relaxed);
+            tc.tray_hwnd
+                .store(win::hwnd_to_isize(hwnd), Ordering::Relaxed);
         }
 
         let mut nid: NOTIFYICONDATAW = zeroed();
@@ -208,8 +216,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let (px, py) = win::cursor_pos();
     let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, px, py, 0, hwnd, null_mut())
-        as usize;
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        px,
+        py,
+        0,
+        hwnd,
+        null_mut(),
+    ) as usize;
     let _ = DestroyMenu(menu);
 
     let oh = win::ensure_hwnd(&tc.overlay_hwnd);

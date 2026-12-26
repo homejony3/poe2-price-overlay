@@ -232,10 +232,10 @@ impl LocalMlModel {
     /// with Conformalized Quantile Regression (CQR) calibration.
     pub fn train(observations: &[Observation], cleared_sales: &[ClearedSale]) -> Self {
         let now = Utc::now();
-        let mut buckets: HashMap<(String, SlotGroup), Vec<([f64; FEATURE_DIM], f64, f64)>> =
-            HashMap::new();
+        type TrainingBuckets = HashMap<(String, SlotGroup), Vec<([f64; FEATURE_DIM], f64, f64)>>;
+        let mut buckets = TrainingBuckets::new();
 
-        let push_row = |map: &mut HashMap<(String, SlotGroup), Vec<([f64; FEATURE_DIM], f64, f64)>>,
+        let push_row = |map: &mut TrainingBuckets,
                         league: &str,
                         slot: SlotGroup,
                         feat: [f64; FEATURE_DIM],
@@ -260,12 +260,8 @@ impl LocalMlModel {
                 .max(0) as f64
                 / 24.0;
             let recency_w = (-age_days / 7.0).exp().clamp(0.25, 1.0);
-            let (slot, feat) = extract_stat_slice_features(
-                &obs.item_class,
-                obs.ilvl,
-                obs.corrupted,
-                &obs.stats,
-            );
+            let (slot, feat) =
+                extract_stat_slice_features(&obs.item_class, obs.ilvl, obs.corrupted, &obs.stats);
             if slot == SlotGroup::Other {
                 continue;
             }
@@ -359,7 +355,10 @@ impl LocalMlModel {
 
 /// Canonical mod-line summary shared across parser/trade/ML so training matches inference 1:1.
 /// Returns `(ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase_score)`.
-pub fn summarize_mod_lines(lines: &[String], sockets: u32) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+pub fn summarize_mod_lines(
+    lines: &[String],
+    sockets: u32,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
     let mut ele_res: f64 = 0.0;
     let mut chaos_res: f64 = 0.0;
     let mut life: f64 = 0.0;
@@ -419,7 +418,9 @@ pub fn summarize_mod_lines(lines: &[String], sockets: u32) -> (f64, f64, f64, f6
             }
         }
     }
-    (ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase)
+    (
+        ele_res, chaos_res, life, ms, skills, spirit, rarity_iir, chase,
+    )
 }
 
 pub fn first_number_pub(s: &str) -> Option<f64> {
@@ -464,7 +465,11 @@ pub fn extract_slot_features(
         .as_ref()
         .and_then(|w| w.crit_chance)
         .unwrap_or(0.0);
-    x[8] = item.weapon_props.as_ref().and_then(|w| w.aps).unwrap_or(0.0);
+    x[8] = item
+        .weapon_props
+        .as_ref()
+        .and_then(|w| w.aps)
+        .unwrap_or(0.0);
     x[9] = norm.q20_ar.unwrap_or(0.0);
     x[10] = norm.q20_ev.unwrap_or(0.0);
     x[11] = norm.q20_es.unwrap_or(0.0);

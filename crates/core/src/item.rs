@@ -172,10 +172,10 @@ impl WeaponProps {
         Some(((lo + hi) / 2.0) * aps)
     }
 
-    /// Physical DPS normalized to 20% quality when uncorrupted (matching EE2 calc-q20).
-    pub fn q20_pdps(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+    /// Physical DPS normalized to 20% quality when modifiable (matching EE2 calc-q20).
+    pub fn q20_pdps(&self, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
         let pdps = self.pdps()?;
-        if corrupted {
+        if unmodifiable {
             return Some(pdps);
         }
         let q = quality.unwrap_or(0) as f64;
@@ -187,13 +187,13 @@ impl WeaponProps {
     }
 
     /// Total DPS normalized to 20% quality (only scales physical component).
-    pub fn q20_dps(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
+    pub fn q20_dps(&self, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
         let dps = self.dps()?;
-        if corrupted {
+        if unmodifiable {
             return Some(dps);
         }
         let pdps = self.pdps().unwrap_or(0.0);
-        let q20_pdps = self.q20_pdps(quality, corrupted).unwrap_or(pdps);
+        let q20_pdps = self.q20_pdps(quality, unmodifiable).unwrap_or(pdps);
         Some(dps - pdps + q20_pdps)
     }
 }
@@ -214,21 +214,21 @@ impl ArmourProps {
             || self.block.is_some()
     }
 
-    pub fn q20_ar(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
-        scale_q20(self.armour?, quality, corrupted)
+    pub fn q20_ar(&self, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
+        scale_q20(self.armour?, quality, unmodifiable)
     }
 
-    pub fn q20_ev(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
-        scale_q20(self.evasion?, quality, corrupted)
+    pub fn q20_ev(&self, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
+        scale_q20(self.evasion?, quality, unmodifiable)
     }
 
-    pub fn q20_es(&self, quality: Option<u32>, corrupted: bool) -> Option<f64> {
-        scale_q20(self.energy_shield?, quality, corrupted)
+    pub fn q20_es(&self, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
+        scale_q20(self.energy_shield?, quality, unmodifiable)
     }
 }
 
-fn scale_q20(val: f64, quality: Option<u32>, corrupted: bool) -> Option<f64> {
-    if corrupted {
+fn scale_q20(val: f64, quality: Option<u32>, unmodifiable: bool) -> Option<f64> {
+    if unmodifiable {
         return Some(val);
     }
     let q = quality.unwrap_or(0) as f64;
@@ -251,6 +251,8 @@ pub struct ParsedItem {
     pub catalyst_type: Option<String>,
     pub sockets: u32,
     pub corrupted: bool,
+    #[serde(default)]
+    pub twice_corrupted: bool,
     pub unidentified: bool,
     #[serde(default)]
     pub unidentified_tier: Option<u8>,
@@ -265,6 +267,8 @@ pub struct ParsedItem {
     pub open_suffixes: u8,
     pub stack_size: Option<(u32, u32)>,
     pub gem_level: Option<u32>,
+    #[serde(default)]
+    pub spirit: Option<f64>,
     #[serde(default)]
     pub map_tier: Option<u32>,
     #[serde(default)]
@@ -315,6 +319,14 @@ impl ParsedItem {
             || c.contains("talisman")
     }
 
+    pub fn is_unmodifiable(&self) -> bool {
+        self.corrupted || self.mirrored || self.sanctified
+    }
+
+    pub fn q20_spirit(&self) -> Option<f64> {
+        scale_q20(self.spirit?, self.quality, self.is_unmodifiable())
+    }
+
     pub fn is_armour_class(&self) -> bool {
         let c = self.item_class.to_ascii_lowercase();
         c.contains("helmet")
@@ -323,6 +335,7 @@ impl ParsedItem {
             || c.contains("boots")
             || c.contains("shield")
             || c.contains("buckler")
+            || c.contains("targe")
             || c.contains("focus")
             || c.contains("foci")
     }

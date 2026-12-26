@@ -37,18 +37,42 @@ fn parse_rare_bow_advanced() {
     assert_eq!(wp.aps, Some(1.15));
     assert_eq!(wp.crit_chance, Some(5.0));
 
-    let implicits: Vec<_> = item.mods.iter().filter(|m| m.kind == ModKind::Implicit).collect();
-    let explicits: Vec<_> = item.mods.iter().filter(|m| m.kind == ModKind::Explicit).collect();
-    assert_eq!(implicits.len(), 1, "expected 1 implicit, got {:?}", implicits);
-    assert_eq!(explicits.len(), 6, "expected 6 explicits, got {:?}", explicits);
+    let implicits: Vec<_> = item
+        .mods
+        .iter()
+        .filter(|m| m.kind == ModKind::Implicit)
+        .collect();
+    let explicits: Vec<_> = item
+        .mods
+        .iter()
+        .filter(|m| m.kind == ModKind::Explicit)
+        .collect();
+    assert_eq!(
+        implicits.len(),
+        1,
+        "expected 1 implicit, got {:?}",
+        implicits
+    );
+    assert_eq!(
+        explicits.len(),
+        6,
+        "expected 6 explicits, got {:?}",
+        explicits
+    );
 
-    let phys = explicits.iter().find(|m| m.text.contains("Physical Damage")).unwrap();
+    let phys = explicits
+        .iter()
+        .find(|m| m.text.contains("Physical Damage"))
+        .unwrap();
     assert_eq!(phys.text, "19% increased Physical Damage");
     assert_eq!(phys.tier, Some(6));
     assert_eq!(phys.values, vec![19.0]);
     assert_eq!(phys.ranges, vec![(15.0, 19.0)]);
 
-    let dex = explicits.iter().find(|m| m.text.contains("Dexterity")).unwrap();
+    let dex = explicits
+        .iter()
+        .find(|m| m.text.contains("Dexterity"))
+        .unwrap();
     assert_eq!(dex.text, "+17 to Dexterity");
     assert_eq!(dex.tier, Some(7));
     assert_eq!(dex.ranges, vec![(13.0, 17.0)]);
@@ -64,8 +88,20 @@ fn parse_rare_ring_plain() {
     assert_eq!(item.name.as_deref(), Some("Viper Loop"));
     assert_eq!(item.base_type, "Ruby Ring");
     assert_eq!(item.ilvl, Some(68));
-    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Implicit).count(), 1);
-    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 5);
+    assert_eq!(
+        item.mods
+            .iter()
+            .filter(|m| m.kind == ModKind::Implicit)
+            .count(),
+        1
+    );
+    assert_eq!(
+        item.mods
+            .iter()
+            .filter(|m| m.kind == ModKind::Explicit)
+            .count(),
+        5
+    );
 }
 
 #[test]
@@ -95,7 +131,10 @@ fn parse_magic_item_base_resolution() {
 
     assert_eq!(item.rarity, Rarity::Magic);
     assert_eq!(item.base_type, "Dualstring Bow");
-    assert_eq!(item.name.as_deref(), Some("Heavy Dualstring Bow of the Fox"));
+    assert_eq!(
+        item.name.as_deref(),
+        Some("Heavy Dualstring Bow of the Fox")
+    );
 }
 
 #[test]
@@ -118,7 +157,10 @@ fn parse_unidentified_rare() {
     assert_eq!(item.rarity, Rarity::Rare);
     assert!(item.unidentified);
     assert_eq!(item.ilvl, Some(80));
-    assert_eq!(item.armour_props.as_ref().unwrap().energy_shield, Some(310.0));
+    assert_eq!(
+        item.armour_props.as_ref().unwrap().energy_shield,
+        Some(310.0)
+    );
 }
 
 #[test]
@@ -185,7 +227,11 @@ fn pseudo_totals_ring() {
     let item = parse_item_text(&raw).expect("parse failed");
     let totals = db.pseudo_totals(&item);
 
-    let ele_id = db.pseudo.total_ele_res.as_ref().expect("ele res pseudo id missing");
+    let ele_id = db
+        .pseudo
+        .total_ele_res
+        .as_ref()
+        .expect("ele res pseudo id missing");
     // 28 fire + 35 cold + 29 lightning + (14 * 3 all ele) = 134
     assert_eq!(totals.get(ele_id).copied(), Some(134.0));
 
@@ -203,28 +249,58 @@ fn query_builder_three_modes() {
     // Standard: WearableRare searches by category (not exact base), junk excluded.
     let (std_q, std_rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
     assert!(std_q["query"].get("type").is_none());
-    assert_eq!(std_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.bow");
-    assert!(std_rows.iter().any(|r| r.label.contains("reduced Attribute Requirements") && !r.enabled));
-    assert!(std_rows.iter().any(|r| r.label.contains("Life per Enemy Hit") && !r.enabled));
+    assert_eq!(
+        std_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+        "weapon.bow"
+    );
+    assert!(std_rows
+        .iter()
+        .any(|r| r.label.contains("reduced Attribute Requirements") && !r.enabled));
+    assert!(std_rows
+        .iter()
+        .any(|r| r.label.contains("Life per Enemy Hit") && !r.enabled));
 
     // Narrow: exact type, all mods enabled (including junk), quality/sockets/equipment filters included.
     let (nar_q, nar_rows) = build_query(&item, &db, SearchMode::Narrow, &cfg, None);
     assert_eq!(nar_q["query"]["type"], "Dualstring Bow");
     assert!(nar_rows.iter().all(|r| r.enabled));
-    assert_eq!(nar_q["query"]["filters"]["type_filters"]["filters"]["quality"]["min"], 20);
-    assert_eq!(nar_q["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
-    assert!(nar_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64().is_some());
+    assert_eq!(
+        nar_q["query"]["filters"]["type_filters"]["filters"]["quality"]["min"],
+        20
+    );
+    assert_eq!(
+        nar_q["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"],
+        2
+    );
+    assert!(
+        nar_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"]
+            .as_f64()
+            .is_some()
+    );
 
     // Broad: category instead of exact type, "count" group with max(1, n-1) and <= 4 stat rows enabled, plus DPS filter.
     let (brd_q, brd_rows) = build_query(&item, &db, SearchMode::Broad, &cfg, None);
     assert!(brd_q["query"].get("type").is_none());
-    assert_eq!(brd_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.bow");
-    assert!(brd_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"].as_f64().is_some());
-    let enabled_count = brd_rows.iter().filter(|r| r.enabled && r.kind != "equip").count();
-    assert!(enabled_count <= 4 && enabled_count >= 1);
+    assert_eq!(
+        brd_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+        "weapon.bow"
+    );
+    assert!(
+        brd_q["query"]["filters"]["equipment_filters"]["filters"]["pdps"]["min"]
+            .as_f64()
+            .is_some()
+    );
+    let enabled_count = brd_rows
+        .iter()
+        .filter(|r| r.enabled && r.kind != "equip")
+        .count();
+    assert!((1..=4).contains(&enabled_count));
     if enabled_count >= 2 {
         assert_eq!(brd_q["query"]["stats"][0]["type"], "count");
-        assert_eq!(brd_q["query"]["stats"][0]["value"]["min"], enabled_count - 1);
+        assert_eq!(
+            brd_q["query"]["stats"][0]["value"]["min"],
+            enabled_count - 1
+        );
     }
 }
 
@@ -233,26 +309,122 @@ fn estimator_dedup_anti_bait_and_time_decay() {
     let now = Utc::now();
     let samples = vec![
         // Price-fixer account with 3 bait listings
-        ListingSample { price_ex: Some(0.5), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(2.0), indexed: Some(now), account: "Fixer".into(), buyout_kind: BuyoutKind::WhisperBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(0.5),
+            indexed: Some(now),
+            account: "fixer".into(),
+            buyout_kind: BuyoutKind::WhisperBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(1.0),
+            indexed: Some(now),
+            account: "fixer".into(),
+            buyout_kind: BuyoutKind::WhisperBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(2.0),
+            indexed: Some(now),
+            account: "Fixer".into(),
+            buyout_kind: BuyoutKind::WhisperBuyout,
+            similarity_weight: 1.0,
+        },
         // Another suspiciously low bait listing
-        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "bait2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(1.0),
+            indexed: Some(now),
+            account: "bait2".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 1.0,
+        },
         // 10 real recent listings around 10-14 ex
-        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(1)), account: "a1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(10.0), indexed: Some(now - Duration::hours(2)), account: "a2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(3)), account: "a3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(11.0), indexed: Some(now - Duration::hours(4)), account: "a4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(5)), account: "a5".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::hours(6)), account: "a6".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(7)), account: "a7".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::hours(8)), account: "a8".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(9)), account: "a9".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::hours(10)), account: "a10".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(10.0),
+            indexed: Some(now - Duration::hours(1)),
+            account: "a1".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(10.0),
+            indexed: Some(now - Duration::hours(2)),
+            account: "a2".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(11.0),
+            indexed: Some(now - Duration::hours(3)),
+            account: "a3".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(11.0),
+            indexed: Some(now - Duration::hours(4)),
+            account: "a4".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now - Duration::hours(5)),
+            account: "a5".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now - Duration::hours(6)),
+            account: "a6".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now - Duration::hours(7)),
+            account: "a7".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now - Duration::hours(8)),
+            account: "a8".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(14.0),
+            indexed: Some(now - Duration::hours(9)),
+            account: "a9".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(14.0),
+            indexed: Some(now - Duration::hours(10)),
+            account: "a10".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
         // Stale overpriced listing (>5 days old)
-        ListingSample { price_ex: Some(50.0), indexed: Some(now - Duration::days(6)), account: "old1".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(50.0),
+            indexed: Some(now - Duration::days(6)),
+            account: "old1".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 1.0,
+        },
         // Unpriced listing
-        ListingSample { price_ex: None, indexed: Some(now), account: "noprice".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: None,
+            indexed: Some(now),
+            account: "noprice".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 1.0,
+        },
     ];
 
     let est = estimate(&samples, now);
@@ -276,7 +448,13 @@ fn estimator_edge_cases_and_format() {
     assert_eq!(empty.n_used, 0);
 
     let one = estimate(
-        &[ListingSample { price_ex: Some(5.0), indexed: Some(now), account: "solo".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 }],
+        &[ListingSample {
+            price_ex: Some(5.0),
+            indexed: Some(now),
+            account: "solo".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        }],
         now,
     );
     assert_eq!(one.confidence, Confidence::Low);
@@ -289,7 +467,9 @@ fn estimator_edge_cases_and_format() {
 
 #[test]
 fn instant_predictor_cold_start_and_speed() {
-    use poe2_price_core::{KnnPredictor, NinjaPrices, PriceEngine, PriceSource, PriceThresholds, TradeClient};
+    use poe2_price_core::{
+        KnnPredictor, NinjaPrices, PriceEngine, PriceSource, PriceThresholds, TradeClient,
+    };
     use std::sync::Arc;
 
     let db = load_stats_db();
@@ -323,11 +503,19 @@ fn instant_predictor_cold_start_and_speed() {
     let div_res = engine.predict_instant(&div, SearchMode::Standard);
     let elapsed_ms = t0.elapsed().as_millis();
 
-    assert!(elapsed_ms < 250, "instant predict too slow: {}ms", elapsed_ms);
+    assert!(
+        elapsed_ms < 250,
+        "instant predict too slow: {}ms",
+        elapsed_ms
+    );
     assert_eq!(bow_res.source, PriceSource::LocalModel);
     assert!(bow_res.estimate.list_price_ex > 0.0);
     assert_eq!(ring_res.source, PriceSource::LocalModel);
-    assert!(ring_res.estimate.list_price_ex > 5.0, "high-res life ring should price > 5 ex, got {}", ring_res.estimate.list_price_ex);
+    assert!(
+        ring_res.estimate.list_price_ex > 5.0,
+        "high-res life ring should price > 5 ex, got {}",
+        ring_res.estimate.list_price_ex
+    );
     assert_eq!(div_res.source, PriceSource::Ninja);
     assert_eq!(div_res.estimate.list_price_ex, 300.0);
 
@@ -353,6 +541,8 @@ fn instant_predictor_learns_from_observations() {
     let mut obs = Vec::new();
     for i in 0..12 {
         obs.push(Observation {
+            listing_key: Some(i),
+            seller_key: Some(i),
             league: "TestLeague".to_string(),
             item_class: "Rings".to_string(),
             base_type: "Ruby Ring".to_string(),
@@ -368,6 +558,8 @@ fn instant_predictor_learns_from_observations() {
     }
     for i in 0..6 {
         obs.push(Observation {
+            listing_key: Some(12 + i),
+            seller_key: Some(12 + i),
             league: "TestLeague".to_string(),
             item_class: "Amulets".to_string(),
             base_type: "Stellar Amulet".to_string(),
@@ -383,15 +575,29 @@ fn instant_predictor_learns_from_observations() {
     }
     pred.record(obs);
 
-    let (ring_est, ring_src) = pred.predict_instant_gear(&ring, &ring_stats, &ring_pseudos, "TestLeague", Some(300.0));
-    assert!(ring_src.contains("Local Trend"), "unexpected source: {}", ring_src);
-    assert!(ring_est.list_price_ex >= 35.0 && ring_est.list_price_ex <= 55.0, "got {}", ring_est.list_price_ex);
+    let (ring_est, ring_src) =
+        pred.predict_instant_gear(&ring, &ring_stats, &ring_pseudos, "TestLeague", Some(300.0));
+    assert!(
+        ring_src.contains("Local Trend"),
+        "unexpected source: {}",
+        ring_src
+    );
+    assert!(
+        ring_est.list_price_ex >= 35.0 && ring_est.list_price_ex <= 55.0,
+        "got {}",
+        ring_est.list_price_ex
+    );
     assert_eq!(ring_est.confidence, Confidence::High);
 
     let unique = parse_item_text(&load_fixture("unique_item.txt")).unwrap();
-    let (u_est, u_src) = pred.predict_instant_gear(&unique, &[], &Default::default(), "TestLeague", Some(300.0));
+    let (u_est, u_src) =
+        pred.predict_instant_gear(&unique, &[], &Default::default(), "TestLeague", Some(300.0));
     assert_eq!(u_src, "Local unique trend");
-    assert!(u_est.list_price_ex >= 1170.0 && u_est.list_price_ex <= 1250.0, "got {}", u_est.list_price_ex);
+    assert!(
+        u_est.list_price_ex >= 1170.0 && u_est.list_price_ex <= 1250.0,
+        "got {}",
+        u_est.list_price_ex
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -411,6 +617,8 @@ fn ridge_regression_learns_multiplicative_pricing() {
     // 15 cheap low-life rings (~1.5 ex) and 15 high-life/res rings (~40-60 ex).
     for i in 0..15 {
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "TestLeague".to_string(),
             item_class: "Rings".to_string(),
             base_type: "Iron Ring".to_string(),
@@ -427,6 +635,8 @@ fn ridge_regression_learns_multiplicative_pricing() {
             name: None,
         });
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "TestLeague".to_string(),
             item_class: "Rings".to_string(),
             base_type: "Ruby Ring".to_string(),
@@ -495,11 +705,25 @@ fn magic_plate_belt_crafting_base_ee2_query() {
 
     assert_eq!(q["query"]["status"]["option"], "securable");
     assert_eq!(q["query"]["type"], "Plate Belt");
-    assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "magic");
-    assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 80);
-    assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "false");
-    assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"], "false");
-    assert!(q["query"]["filters"]["trade_filters"]["filters"].get("collapse").is_none());
+    assert_eq!(
+        q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "magic"
+    );
+    assert_eq!(
+        q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        80
+    );
+    assert_eq!(
+        q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+        "false"
+    );
+    assert_eq!(
+        q["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"],
+        "false"
+    );
+    assert!(q["query"]["filters"]["trade_filters"]["filters"]
+        .get("collapse")
+        .is_none());
 
     let charm = rows
         .iter()
@@ -561,14 +785,23 @@ fn waystone_tier_and_standard_armour_weapon_filters() {
     let ws = parse_item_text(ws_raw).expect("waystone parse");
     assert_eq!(ws.map_tier, Some(15));
     let (ws_q, _) = build_query(&ws, &db, SearchMode::Standard, &cfg, None);
-    assert_eq!(ws_q["query"]["filters"]["map_filters"]["filters"]["map_tier"]["min"], 15);
-    assert_eq!(ws_q["query"]["filters"]["map_filters"]["filters"]["map_tier"]["max"], 15);
+    assert_eq!(
+        ws_q["query"]["filters"]["map_filters"]["filters"]["map_tier"]["min"],
+        15
+    );
+    assert_eq!(
+        ws_q["query"]["filters"]["map_filters"]["filters"]["map_tier"]["max"],
+        15
+    );
 
     let es_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n+90 to maximum Life\n";
     let chest = parse_item_text(es_raw).expect("chest parse");
     let (es_q, es_rows) = build_query(&chest, &db, SearchMode::Standard, &cfg, None);
     // 0% quality 500 ES normalizes to Q20 = 600 ES -> 85% human breakpoint = 510.
-    assert_eq!(es_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 510.0);
+    assert_eq!(
+        es_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"],
+        510.0
+    );
     let es_eq = es_rows
         .iter()
         .find(|r| r.stat_id == "__es")
@@ -598,7 +831,10 @@ fn rate_limiter_desync_pad_and_fail_fast() {
         .build()
         .unwrap();
     let res = rt.block_on(rl.acquire_or_fail_fast(std::time::Duration::from_secs(2)));
-    assert!(res.is_err(), "expected immediate fail-fast error when blocked");
+    assert!(
+        res.is_err(),
+        "expected immediate fail-fast error when blocked"
+    );
     assert!(res.unwrap_err() >= 10);
 }
 
@@ -641,7 +877,10 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
     let sword = parse_item_text(sword_raw).unwrap();
     assert_eq!(classify_item(&sword), ItemRoute::WearableRare);
     let (q, rows) = build_query(&sword, &db, SearchMode::Standard, &cfg, None);
-    assert!(q["query"].get("type").is_none(), "WearableRare should search by category, not base name");
+    assert!(
+        q["query"].get("type").is_none(),
+        "WearableRare should search by category, not base name"
+    );
     assert_eq!(
         q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
         "weapon.twosword"
@@ -650,9 +889,21 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
     for r in rows.iter().filter(|r| r.enabled) {
         if let Some(min_v) = r.min {
             if min_v >= 100.0 {
-                assert_eq!((min_v as i64) % 10, 0, "expected multiple of 10 for {} ({})", r.label, min_v);
+                assert_eq!(
+                    (min_v as i64) % 10,
+                    0,
+                    "expected multiple of 10 for {} ({})",
+                    r.label,
+                    min_v
+                );
             } else if min_v >= 20.0 {
-                assert_eq!((min_v as i64) % 5, 0, "expected multiple of 5 for {} ({})", r.label, min_v);
+                assert_eq!(
+                    (min_v as i64) % 5,
+                    0,
+                    "expected multiple of 5 for {} ({})",
+                    r.label,
+                    min_v
+                );
             }
         }
     }
@@ -677,6 +928,7 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         })
         .collect::<Vec<_>>();
     poe2_price_core::query::enforce_complexity_budget(&mut many, "Boots");
@@ -688,11 +940,41 @@ fn wearable_rare_uses_category_and_human_breakpoints() {
 fn valuator_buyout_kind_weighting() {
     let now = Utc::now();
     let samples = vec![
-        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab1".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "tab2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "bo3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(10.0),
+            indexed: Some(now),
+            account: "tab1".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(10.0),
+            indexed: Some(now),
+            account: "tab2".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(20.0),
+            indexed: Some(now),
+            account: "bo1".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(20.0),
+            indexed: Some(now),
+            account: "bo2".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(20.0),
+            indexed: Some(now),
+            account: "bo3".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
     ];
     let est = estimate(&samples, now);
     // InstantBuyout weight (3.0) dominates DumpTab weight (0.8), so median is 20 ex.
@@ -704,7 +986,9 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
     use poe2_price_core::{normalize_listing_price, normalize_user_item, ItemSummary, Listing};
     let mut ninja = NinjaPrices::empty("Conquerors of Wraeclast");
     ninja.by_name.insert("iron rune".to_string(), 1.0);
-    ninja.by_name.insert("soul core of azcapa".to_string(), 15.0);
+    ninja
+        .by_name
+        .insert("soul core of azcapa".to_string(), 15.0);
 
     let bow_raw = "Item Class: Bows\nRarity: Rare\nStorm Reach\nDualstring Bow\n--------\nQuality: +10% (augmented)\nPhysical Damage: 100-200 (augmented)\nAttacks per Second: 1.2\n--------\nItem Level: 75\n--------\n40% increased Physical Damage (rune)\n--------\n100% increased Physical Damage\n";
     let bow = parse_item_text(bow_raw).unwrap();
@@ -712,7 +996,10 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
     // Two Iron Runes (20% each) inferred from 40% rune mod.
     assert_eq!(norm.socketed_names.len(), 2);
     assert_eq!(norm.socketable_value_ex, 2.0);
-    assert!(norm.q20_pdps.unwrap() < 180.0 * (1.20 / 1.10), "Iron Rune should be stripped from pDPS");
+    assert!(
+        norm.q20_pdps.unwrap() < 180.0 * (1.20 / 1.10),
+        "Iron Rune should be stripped from pDPS"
+    );
 
     let mut listing = Listing {
         listing_id: "l1".into(),
@@ -737,6 +1024,7 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
             ar: None,
             ev: None,
             es: None,
+            spirit: None,
             icon: None,
             quality: Some(20),
             sockets: 2,
@@ -757,7 +1045,8 @@ fn normalizer_strips_iron_rune_and_normalizes_q20() {
     };
     normalize_listing_price(&mut listing, &ninja);
     assert_eq!(listing.socketable_value_ex, 15.0);
-    assert_eq!(listing.adjusted_price_ex, Some(25.0));
+    // PoE 2 economics: socketable value is informational only, never subtracted from comp prices.
+    assert_eq!(listing.adjusted_price_ex, Some(40.0));
 }
 
 #[test]
@@ -792,6 +1081,7 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
             ar: None,
             ev: None,
             es: None,
+            spirit: None,
             icon: None,
             quality: None,
             sockets: 0,
@@ -819,7 +1109,9 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
         mk("dump3", "bob", 12.0, BuyoutKind::DumpTab),
         mk("keep1", "carol", 25.0, BuyoutKind::InstantBuyout),
     ];
-    assert!(tracker.ingest_snapshot("Test", "q1", "Rings", &snap1, t0).is_empty());
+    assert!(tracker
+        .ingest_snapshot("Test", "q1", "Rings", &snap1, t0)
+        .is_empty());
 
     let snap2 = vec![mk("keep1", "carol", 25.0, BuyoutKind::InstantBuyout)];
     let sales = tracker.ingest_snapshot("Test", "q1", "Rings", &snap2, now);
@@ -827,9 +1119,25 @@ fn velocity_tracker_infers_sold_and_computes_48h_momentum() {
     assert_eq!(sales.len(), 1);
     assert_eq!(sales[0].listing_id, "sold1");
 
-    let mut est = estimate(&[ListingSample { price_ex: Some(20.0), indexed: Some(now), account: "a".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 }], now);
+    let mut est = estimate(
+        &[ListingSample {
+            price_ex: Some(20.0),
+            indexed: Some(now),
+            account: "a".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        }],
+        now,
+    );
     let prev_qs = est.quick_sell_ex;
-    apply_velocity_adjustment(&mut est, &VelocitySignal { velocity_48h_pct: Some(-25.0), sample_count: 6, label: "▼ -25% (48h)".into() });
+    apply_velocity_adjustment(
+        &mut est,
+        &VelocitySignal {
+            velocity_48h_pct: Some(-25.0),
+            sample_count: 6,
+            label: "▼ -25% (48h)".into(),
+        },
+    );
     assert!(est.quick_sell_ex < prev_qs);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -843,6 +1151,8 @@ fn ml_gbdt_trains_and_predicts_under_2ms() {
     for i in 0..24 {
         let high = i % 2 == 1;
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "Test".into(),
             item_class: "Bows".into(),
             base_type: "Dualstring Bow".into(),
@@ -865,14 +1175,23 @@ fn ml_gbdt_trains_and_predicts_under_2ms() {
     high_feat[5] = 500.0;
 
     let t0 = std::time::Instant::now();
-    let (lq25, lq50, lq75, ln) = model.predict("Test", SlotGroup::Weapon, &low_feat).expect("low pred");
-    let (hq25, hq50, hq75, hn) = model.predict("Test", SlotGroup::Weapon, &high_feat).expect("high pred");
+    let (lq25, lq50, lq75, ln) = model
+        .predict("Test", SlotGroup::Weapon, &low_feat)
+        .expect("low pred");
+    let (hq25, hq50, hq75, hn) = model
+        .predict("Test", SlotGroup::Weapon, &high_feat)
+        .expect("high pred");
     assert!(t0.elapsed() < std::time::Duration::from_millis(5));
     assert_eq!(ln, 24);
     assert_eq!(hn, 24);
     assert!(lq25 <= lq50 && lq50 <= lq75);
     assert!(hq25 <= hq50 && hq50 <= hq75);
-    assert!(hq50 > lq50 * 5.0, "expected high-DPS bow ({}) >> low-DPS ({})", hq50, lq50);
+    assert!(
+        hq50 > lq50 * 5.0,
+        "expected high-DPS bow ({}) >> low-DPS ({})",
+        hq50,
+        lq50
+    );
 }
 
 #[test]
@@ -917,14 +1236,21 @@ fn tier_bounds_pin_discrete_skills_and_skip_local_armour_and_requires() {
         .iter()
         .find(|r| r.stat_id == "explicit.stat_3299347043")
         .expect("life row");
-    assert!(life.min.unwrap() >= 140.0, "life min {:?} below tier floor", life.min);
+    assert!(
+        life.min.unwrap() >= 140.0,
+        "life min {:?} below tier floor",
+        life.min
+    );
     assert_eq!(life.max, Some(159.0));
 
     let local_def = rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_2451402625")
         .expect("local armour/evasion row");
-    assert!(!local_def.enabled, "local armour/evasion should not double-filter with equipment_filters");
+    assert!(
+        !local_def.enabled,
+        "local armour/evasion should not double-filter with equipment_filters"
+    );
 
     let ele_res = rows
         .iter()
@@ -987,19 +1313,28 @@ fn essence_crafted_attack_skills_and_split_ele_weapon_dps() {
         .iter()
         .find(|r| r.stat_id == "explicit.stat_1509134228")
         .expect("fractured phys % mapped to explicit");
-    assert!(!phys.enabled, "local phys % should be skipped when pdps filter is set");
+    assert!(
+        !phys.enabled,
+        "local phys % should be skipped when pdps filter is set"
+    );
 
     let light = rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_3336890334")
         .expect("lightning flat damage row");
-    assert!(light.enabled, "T2 lightning prefix must stay enabled when only pdps is filtered");
+    assert!(
+        light.enabled,
+        "T2 lightning prefix must stay enabled when only pdps is filtered"
+    );
 
     let aspd = rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_210067635")
         .expect("attack speed row");
-    assert!(aspd.enabled, "T2 25% attack speed must stay enabled alongside pdps");
+    assert!(
+        aspd.enabled,
+        "T2 25% attack speed must stay enabled alongside pdps"
+    );
 
     // Low-tier Attack Speed (T6 8%) should still be skipped when pdps is filtered.
     let low_as = parse_item_text(
@@ -1035,9 +1370,7 @@ fn essence_crafted_attack_skills_and_split_ele_weapon_dps() {
 
 #[test]
 fn boots_ms_cliff_and_exceptional_sockets_and_archetype_pruning() {
-    use poe2_price_core::{
-        detect_item_archetype, has_exceptional_sockets, ItemArchetype,
-    };
+    use poe2_price_core::{detect_item_archetype, has_exceptional_sockets, ItemArchetype};
 
     let db = StatDb::from_json_str(
         r##"{"result":[
@@ -1058,10 +1391,26 @@ fn boots_ms_cliff_and_exceptional_sockets_and_archetype_pruning() {
     .unwrap();
     assert!(has_exceptional_sockets(&boots35));
     let t = triage_item(&boots35);
-    assert!(t.reason.contains("exceptional sockets"), "reason: {}", t.reason);
-    let (q35, rows35) = build_query(&boots35, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    assert_eq!(q35["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
-    let ms35 = rows35.iter().find(|r| r.stat_id == "explicit.stat_ms").unwrap();
+    assert!(
+        t.reason.contains("exceptional sockets"),
+        "reason: {}",
+        t.reason
+    );
+    let (q35, rows35) = build_query(
+        &boots35,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    assert_eq!(
+        q35["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"],
+        2
+    );
+    let ms35 = rows35
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_ms")
+        .unwrap();
     assert_eq!(ms35.min, Some(35.0));
     assert_eq!(ms35.max, None);
 
@@ -1070,8 +1419,17 @@ fn boots_ms_cliff_and_exceptional_sockets_and_archetype_pruning() {
     )
     .unwrap();
     assert!(!has_exceptional_sockets(&boots30));
-    let (_, rows30) = build_query(&boots30, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let ms30 = rows30.iter().find(|r| r.stat_id == "explicit.stat_ms").unwrap();
+    let (_, rows30) = build_query(
+        &boots30,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let ms30 = rows30
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_ms")
+        .unwrap();
     assert_eq!(ms30.min, Some(30.0));
     assert_eq!(ms30.max, Some(34.0));
 
@@ -1080,9 +1438,21 @@ fn boots_ms_cliff_and_exceptional_sockets_and_archetype_pruning() {
     )
     .unwrap();
     assert_eq!(detect_item_archetype(&wand), ItemArchetype::Caster);
-    let (_, w_rows) = build_query(&wand, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let atk_cold = w_rows.iter().find(|r| r.stat_id == "explicit.stat_atk_cold").unwrap();
-    assert!(!atk_cold.enabled, "flat attack damage should be pruned on a Caster wand");
+    let (_, w_rows) = build_query(
+        &wand,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let atk_cold = w_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_atk_cold")
+        .unwrap();
+    assert!(
+        !atk_cold.enabled,
+        "flat attack damage should be pruned on a Caster wand"
+    );
 }
 
 #[test]
@@ -1121,6 +1491,7 @@ fn post_fetch_similarity_and_stale_market_discount() {
             ar: None,
             ev: None,
             es: None,
+            spirit: None,
             icon: None,
             quality: None,
             sockets: 0,
@@ -1146,41 +1517,108 @@ fn post_fetch_similarity_and_stale_market_discount() {
         diff_summary: None,
     };
     let (sim, diff) = score_listing_similarity(&user, &inflated);
-    assert!(sim < 0.55, "expected low similarity for inflated ring, got {}", sim);
+    assert!(
+        sim < 0.55,
+        "expected low similarity for inflated ring, got {}",
+        sim
+    );
     assert!(diff.is_some());
 
     // Similarity weighting pulls estimate toward exact comps over inflated comps.
     let now = Utc::now();
     let est_sim = estimate(
         &[
-            ListingSample { price_ex: Some(10.0), indexed: Some(now), account: "e1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "e2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "e3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(100.0), indexed: Some(now), account: "hi1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: sim },
-            ListingSample { price_ex: Some(100.0), indexed: Some(now), account: "hi2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: sim },
+            ListingSample {
+                price_ex: Some(10.0),
+                indexed: Some(now),
+                account: "e1".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(12.0),
+                indexed: Some(now),
+                account: "e2".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(12.0),
+                indexed: Some(now),
+                account: "e3".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(100.0),
+                indexed: Some(now),
+                account: "hi1".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: sim,
+            },
+            ListingSample {
+                price_ex: Some(100.0),
+                indexed: Some(now),
+                account: "hi2".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: sim,
+            },
         ],
         now,
     );
-    assert!(est_sim.list_price_ex <= 15.0, "expected exact comps to dominate, got {}", est_sim.list_price_ex);
+    assert!(
+        est_sim.list_price_ex <= 15.0,
+        "expected exact comps to dominate, got {}",
+        est_sim.list_price_ex
+    );
 
     // Stale market (>= 120h median age) applies unsold-inventory Quick-Sell discount.
     let old_ts = now - Duration::days(6);
     let est_stale = estimate(
         &[
-            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-            ListingSample { price_ex: Some(20.0), indexed: Some(old_ts), account: "s4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+            ListingSample {
+                price_ex: Some(20.0),
+                indexed: Some(old_ts),
+                account: "s1".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(20.0),
+                indexed: Some(old_ts),
+                account: "s2".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(20.0),
+                indexed: Some(old_ts),
+                account: "s3".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
+            ListingSample {
+                price_ex: Some(20.0),
+                indexed: Some(old_ts),
+                account: "s4".into(),
+                buyout_kind: BuyoutKind::InstantBuyout,
+                similarity_weight: 1.0,
+            },
         ],
         now,
     );
-    assert!(est_stale.quick_sell_ex < 17.0, "expected stale discount on quick_sell, got {}", est_stale.quick_sell_ex);
+    assert!(
+        est_stale.quick_sell_ex < 17.0,
+        "expected stale discount on quick_sell, got {}",
+        est_stale.quick_sell_ex
+    );
     assert!(est_stale.notes.iter().any(|n| n.contains("Stale market")));
 }
 
 #[test]
 fn trade_extended_hashes_and_mods_populate_listing_features() {
-    use poe2_price_core::{extract_listing_features, parse_listing_json, SlotGroup};
+    use poe2_price_core::trade::parse_listing_json_with_stats;
+    use poe2_price_core::{extract_listing_features, SlotGroup};
     let mut ninja = NinjaPrices::empty("Test");
     ninja.divine_in_ex = Some(200.0);
     let entry = serde_json::json!({
@@ -1224,11 +1662,21 @@ fn trade_extended_hashes_and_mods_populate_listing_features() {
             }
         }
     });
-    let l = parse_listing_json(&entry, &ninja).expect("parsed listing");
+    let l =
+        parse_listing_json_with_stats(&entry, &ninja, &load_stats_db()).expect("parsed listing");
     assert_eq!(l.price_ex, Some(400.0));
-    assert!(l.stat_values.iter().any(|(k, v)| k == "explicit.stat_3299347043" && (*v - 145.0).abs() < 0.1));
-    assert!(l.stat_values.iter().any(|(k, v)| k == "__open_p" && (*v - 2.0).abs() < 0.1));
-    assert!(l.stat_values.iter().any(|(k, v)| k == "__open_s" && (*v - 1.0).abs() < 0.1));
+    assert!(l
+        .stat_values
+        .iter()
+        .any(|(k, v)| k == "explicit.stat_3299347043" && (*v - 145.0).abs() < 0.1));
+    assert!(l
+        .stat_values
+        .iter()
+        .any(|(k, v)| k == "__open_p" && (*v - 2.0).abs() < 0.1));
+    assert!(l
+        .stat_values
+        .iter()
+        .any(|(k, v)| k == "__open_s" && (*v - 1.0).abs() < 0.1));
     let (slot, feat) = extract_listing_features("Gloves", &l);
     assert_eq!(slot, SlotGroup::Gloves);
     assert!((feat[1] - 2.0).abs() < 0.1);
@@ -1246,6 +1694,8 @@ fn ml_fine_slot_depth2_cqr_and_hedonic_residual_comps() {
     for i in 0..30 {
         let high = i % 2 == 1;
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "Test".into(),
             item_class: "Gloves".into(),
             base_type: "Cultist Gauntlets".into(),
@@ -1262,6 +1712,8 @@ fn ml_fine_slot_depth2_cqr_and_hedonic_residual_comps() {
             name: None,
         });
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "Test".into(),
             item_class: "Body Armours".into(),
             base_type: "Vile Robe".into(),
@@ -1284,14 +1736,23 @@ fn ml_fine_slot_depth2_cqr_and_hedonic_residual_comps() {
     high_g[14] = 150.0;
     high_g[16] = 2.0;
 
-    let (q25, q50, q75, n) = model.predict("Test", SlotGroup::Gloves, &low_g).expect("gloves pred");
+    let (q25, q50, q75, n) = model
+        .predict("Test", SlotGroup::Gloves, &low_g)
+        .expect("gloves pred");
     assert_eq!(n, 30, "Gloves must not blend with BodyArmour");
     assert!(q25 <= q50 && q50 <= q75);
     assert!(q50 < 25.0, "low gloves skewed by 1500ex chests: {}", q50);
 
-    let (g_low, _) = model.predict_log("Test", SlotGroup::Gloves, &low_g).unwrap();
-    let (g_high, _) = model.predict_log("Test", SlotGroup::Gloves, &high_g).unwrap();
-    assert!(g_high > g_low + 1.5, "expected positive hedonic delta for +2 Skills & 150 Life");
+    let (g_low, _) = model
+        .predict_log("Test", SlotGroup::Gloves, &low_g)
+        .unwrap();
+    let (g_high, _) = model
+        .predict_log("Test", SlotGroup::Gloves, &high_g)
+        .unwrap();
+    assert!(
+        g_high > g_low + 1.5,
+        "expected positive hedonic delta for +2 Skills & 150 Life"
+    );
 }
 
 #[test]
@@ -1299,32 +1760,132 @@ fn estimator_multi_bait_upper_trim_and_neff_confidence() {
     let now = Utc::now();
     let samples = vec![
         // 3 coordinated low price-fixers
-        ListingSample { price_ex: Some(1.0), indexed: Some(now), account: "f1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(1.5), indexed: Some(now), account: "f2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(2.0), indexed: Some(now), account: "f3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(1.0),
+            indexed: Some(now),
+            account: "f1".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(1.5),
+            indexed: Some(now),
+            account: "f2".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(2.0),
+            indexed: Some(now),
+            account: "f3".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
         // Real cluster ~12 ex
-        ListingSample { price_ex: Some(11.0), indexed: Some(now), account: "a1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "a2".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "a3".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now), account: "a4".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now), account: "a5".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now), account: "a6".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(11.0),
+            indexed: Some(now),
+            account: "a1".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now),
+            account: "a2".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now),
+            account: "a3".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now),
+            account: "a4".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now),
+            account: "a5".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(14.0),
+            indexed: Some(now),
+            account: "a6".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
         // Extreme dreamer listing (> 5x median)
-        ListingSample { price_ex: Some(250.0), indexed: Some(now), account: "dreamer".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
+        ListingSample {
+            price_ex: Some(250.0),
+            indexed: Some(now),
+            account: "dreamer".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
     ];
     let est = estimate(&samples, now);
-    assert_eq!(est.n_used, 6, "expected 3 baits + 1 dreamer trimmed, got {} ({:?})", est.n_used, est.notes);
+    assert_eq!(
+        est.n_used, 6,
+        "expected 3 baits + 1 dreamer trimmed, got {} ({:?})",
+        est.n_used, est.notes
+    );
     assert!(est.notes.iter().any(|n| n.contains("extreme high")));
     assert!(est.high_ex <= 15.0);
 
     // Unequal weights lower N_eff and therefore confidence %.
     let skewed = vec![
-        ListingSample { price_ex: Some(12.0), indexed: Some(now), account: "u1".into(), buyout_kind: BuyoutKind::InstantBuyout, similarity_weight: 1.0 },
-        ListingSample { price_ex: Some(12.0), indexed: Some(now - Duration::days(5)), account: "u2".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::days(5)), account: "u3".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
-        ListingSample { price_ex: Some(13.0), indexed: Some(now - Duration::days(5)), account: "u4".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::days(5)), account: "u5".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
-        ListingSample { price_ex: Some(14.0), indexed: Some(now - Duration::days(5)), account: "u6".into(), buyout_kind: BuyoutKind::DumpTab, similarity_weight: 0.2 },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now),
+            account: "u1".into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: 1.0,
+        },
+        ListingSample {
+            price_ex: Some(12.0),
+            indexed: Some(now - Duration::days(5)),
+            account: "u2".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 0.2,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now - Duration::days(5)),
+            account: "u3".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 0.2,
+        },
+        ListingSample {
+            price_ex: Some(13.0),
+            indexed: Some(now - Duration::days(5)),
+            account: "u4".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 0.2,
+        },
+        ListingSample {
+            price_ex: Some(14.0),
+            indexed: Some(now - Duration::days(5)),
+            account: "u5".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 0.2,
+        },
+        ListingSample {
+            price_ex: Some(14.0),
+            indexed: Some(now - Duration::days(5)),
+            account: "u6".into(),
+            buyout_kind: BuyoutKind::DumpTab,
+            similarity_weight: 0.2,
+        },
     ];
     let est_skew = estimate(&skewed, now);
     assert!(est_skew.confidence_pct < est.confidence_pct);
@@ -1354,10 +1915,24 @@ fn velocity_ignores_page_evicted_tail_listings() {
             mods: vec![],
             corrupted: false,
             rarity: Rarity::Rare,
-            dps: None, pdps: None, edps: None, ar: None, ev: None, es: None,
-            icon: None, quality: None, sockets: 0, socketed_items: vec![],
-            implicit_mods: vec![], rune_mods: vec![], fractured_mods: vec![], enchant_mods: vec![], explicit_mods: vec![],
-            fractured_tiers: vec![], explicit_tiers: vec![],
+            dps: None,
+            pdps: None,
+            edps: None,
+            ar: None,
+            ev: None,
+            es: None,
+            spirit: None,
+            icon: None,
+            quality: None,
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            enchant_mods: vec![],
+            explicit_mods: vec![],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
         },
         stat_ids: vec![],
         stat_values: vec![],
@@ -1367,9 +1942,13 @@ fn velocity_ignores_page_evicted_tail_listings() {
     };
 
     let t0 = now - Duration::minutes(10);
-    let mut snap1: Vec<Listing> = (1..=9).map(|i| mk(&format!("id{}", i), 10.0 + i as f64)).collect();
+    let mut snap1: Vec<Listing> = (1..=9)
+        .map(|i| mk(&format!("id{}", i), 10.0 + i as f64))
+        .collect();
     snap1.push(mk("tail_10", 20.0));
-    assert!(tracker.ingest_snapshot("Test", "q_evict", "Rings", &snap1, t0).is_empty());
+    assert!(tracker
+        .ingest_snapshot("Test", "q_evict", "Rings", &snap1, t0)
+        .is_empty());
 
     // Full 10-item page: `tail_10` (20ex) pushed off by cheaper `new_0` (9ex); `id3` (13ex) genuinely sold.
     let mut snap2: Vec<Listing> = vec![mk("new_0", 9.0)];
@@ -1406,17 +1985,39 @@ fn phase_c_unique_variants_catalysts_anoints_and_sanctified() {
     .unwrap();
     assert_eq!(ring.quality, Some(20));
     assert_eq!(ring.catalyst_type.as_deref(), Some("Life"));
-    let (_, r_rows) = build_query(&ring, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let life_r = r_rows.iter().find(|r| r.stat_id == "explicit.stat_life").unwrap();
-    assert!(life_r.min.unwrap() <= 90.0, "expected de-scaled life min <= 90, got {:?}", life_r.min);
+    let (_, r_rows) = build_query(
+        &ring,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let life_r = r_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_life")
+        .unwrap();
+    assert!(
+        life_r.min.unwrap() <= 90.0,
+        "expected de-scaled life min <= 90, got {:?}",
+        life_r.min
+    );
 
     // 2. Prism of Belief pipe-suffixed variant auto-enabled & pinned in Standard.
     let prism = parse_item_text(
         "Item Class: Jewels\nRarity: Unique\nPrism of Belief\nDiamond\n--------\nItem Level: 80\n--------\n+3 to Level of all Tornado Shot Skills\n",
     )
     .unwrap();
-    let (_, p_rows) = build_query(&prism, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let ts_row = p_rows.iter().find(|r| r.stat_id == "explicit.stat_448592698|44").expect("prism variant");
+    let (_, p_rows) = build_query(
+        &prism,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let ts_row = p_rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_448592698|44")
+        .expect("prism variant");
     assert!(ts_row.enabled);
     assert_eq!(ts_row.min, Some(3.0));
     assert_eq!(ts_row.max, Some(3.0));
@@ -1428,8 +2029,17 @@ fn phase_c_unique_variants_catalysts_anoints_and_sanctified() {
     .unwrap();
     assert!(amu.sanctified);
     assert_ne!(classify_item(&amu), ItemRoute::CraftingBase);
-    let (_, a_rows) = build_query(&amu, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let anoint = a_rows.iter().find(|r| r.stat_id == "enchant.stat_wild").expect("anoint row");
+    let (_, a_rows) = build_query(
+        &amu,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let anoint = a_rows
+        .iter()
+        .find(|r| r.stat_id == "enchant.stat_wild")
+        .expect("anoint row");
     assert!(!anoint.enabled);
 
     // 4. Trade2 listing separates enchantMods & parses catalyzed Quality.
@@ -1447,8 +2057,15 @@ fn phase_c_unique_variants_catalysts_anoints_and_sanctified() {
     });
     let l = parse_listing_json(&entry, &ninja).expect("listing");
     assert_eq!(l.item_summary.quality, Some(20));
-    assert_eq!(l.item_summary.enchant_mods, vec!["Allocates Wild Storm".to_string()]);
-    assert!(!l.item_summary.explicit_mods.iter().any(|m| m.contains("Wild Storm")));
+    assert_eq!(
+        l.item_summary.enchant_mods,
+        vec!["Allocates Wild Storm".to_string()]
+    );
+    assert!(!l
+        .item_summary
+        .explicit_mods
+        .iter()
+        .any(|m| m.contains("Wild Storm")));
 }
 
 #[test]
@@ -1459,7 +2076,10 @@ fn stackable_currency_bloodvial_uses_ninja_and_never_gear_ml() {
     };
     use std::sync::Arc;
 
-    assert_eq!(SlotGroup::from_item_class("Stackable Currency"), SlotGroup::Other);
+    assert_eq!(
+        SlotGroup::from_item_class("Stackable Currency"),
+        SlotGroup::Other
+    );
     assert_eq!(SlotGroup::from_item_class("Life Flasks"), SlotGroup::Other);
 
     let raw = "Item Class: Stackable Currency\nRarity: Currency\nBloodvial of Komaki\n--------\nStack Size: 1/10\n--------\nReplaces a random suffix on a rare item.\n";
@@ -1495,6 +2115,8 @@ fn stackable_currency_bloodvial_uses_ninja_and_never_gear_ml() {
     let now = Utc::now();
     let armour_obs: Vec<Observation> = (0..30)
         .map(|i| Observation {
+            listing_key: None,
+            seller_key: None,
             league: "Test".into(),
             item_class: "Body Armours".into(),
             base_type: "Silk Robe".into(),
@@ -1522,7 +2144,10 @@ fn stackable_currency_bloodvial_uses_ninja_and_never_gear_ml() {
     );
     *engine_empty.ml.write().unwrap() = ml;
     let res2 = engine_empty.predict_instant(&item, SearchMode::Standard);
-    assert!(res2.ml_estimate.is_none(), "Currency must never receive Armour ML estimate");
+    assert!(
+        res2.ml_estimate.is_none(),
+        "Currency must never receive Armour ML estimate"
+    );
     assert_eq!(res2.estimate.list_price_ex, 0.0);
     assert_eq!(res2.estimate.n_used, 0);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1531,8 +2156,12 @@ fn stackable_currency_bloodvial_uses_ninja_and_never_gear_ml() {
 #[test]
 fn uncut_gem_matches_level_suffixed_ninja_entry() {
     let mut ninja = NinjaPrices::empty("Test");
-    ninja.by_name.insert("uncut skill gem (level 19)".into(), 42.5);
-    ninja.sparkline_change.insert("uncut skill gem (level 19)".into(), 12.3);
+    ninja
+        .by_name
+        .insert("uncut skill gem (level 19)".into(), 42.5);
+    ninja
+        .sparkline_change
+        .insert("uncut skill gem (level 19)".into(), 12.3);
 
     let item = parse_item_text(
         "Item Class: Skill Gems\nRarity: Gem\nUncut Skill Gem\n--------\nLevel: 19\n",
@@ -1597,7 +2226,10 @@ fn rate_limiter_multi_rule_headers_and_spare_tokens_and_429_status() {
         ("10:60:120", None),
     ]);
     match lim.status() {
-        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+        RateLimitStatus::Ready {
+            spare_tokens,
+            max_tokens,
+        } => {
             assert_eq!(max_tokens, 4);
             assert_eq!(spare_tokens, 2);
         }
@@ -1639,16 +2271,29 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             mods: vec![format!("+{} to maximum Life", life as i32)],
             corrupted: false,
             rarity: Rarity::Rare,
-            dps: None, pdps: None, edps: None, ar: None, ev: None, es: None,
-            icon: None, quality: None, sockets: 0, socketed_items: vec![],
-            implicit_mods: vec![], rune_mods: vec![], fractured_mods: vec![],
-            enchant_mods: vec![], explicit_mods: vec![],
-            fractured_tiers: vec![], explicit_tiers: vec![],
+            dps: None,
+            pdps: None,
+            edps: None,
+            ar: None,
+            ev: None,
+            es: None,
+            spirit: None,
+            icon: None,
+            quality: None,
+            sockets: 0,
+            socketed_items: vec![],
+            implicit_mods: vec![],
+            rune_mods: vec![],
+            fractured_mods: vec![],
+            enchant_mods: vec![],
+            explicit_mods: vec![],
+            fractured_tiers: vec![],
+            explicit_tiers: vec![],
         },
         stat_ids: vec!["explicit.stat_life".into()],
         stat_values: vec![
             ("explicit.stat_life".into(), life),
-            ("__ele_res".into(), ele),
+            ("pseudo.pseudo_total_elemental_resistance".into(), ele),
             ("__life".into(), life),
         ],
         buyout_kind: buyout,
@@ -1676,6 +2321,7 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         },
         FilterRow {
             enabled: true,
@@ -1691,6 +2337,7 @@ fn local_listing_pool_filter_handles_explicit_pseudo_and_buyout() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         },
     ];
     let buyout_only = filter_listing_pool(&pool, &filters, true);
@@ -1780,26 +2427,72 @@ fn ring_value_aware_selection_prioritizes_flat_phys_and_skips_low_ele_and_confli
         "Item Class: Rings\nRarity: Rare\nLoath Grip\nPrismatic Ring\n--------\nQuality (Physical Modifiers): +20% (augmented)\n--------\nItem Level: 56\n--------\n+10% to all Elemental Resistances (implicit)\n--------\n+137 to maximum Life\nAdds 8 to 16 Physical Damage to Attacks\nAdds 10 to 17 Cold Damage to Attacks\n+19% to Chaos Resistance\n+14 to Strength\n+14 to Dexterity\n",
     )
     .unwrap();
-    let (_, lr) = build_query(&loath, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let enabled = |id: &str| lr.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false);
-    assert!(enabled("explicit.stat_phys"), "flat phys must be enabled on Physical-catalyzed ring");
+    let (_, lr) = build_query(
+        &loath,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let enabled = |id: &str| {
+        lr.iter()
+            .find(|r| r.stat_id == id)
+            .map(|r| r.enabled)
+            .unwrap_or(false)
+    };
+    assert!(
+        enabled("explicit.stat_phys"),
+        "flat phys must be enabled on Physical-catalyzed ring"
+    );
     assert!(enabled("explicit.stat_life"), "+137 Life must be enabled");
-    assert!(enabled("explicit.stat_cold"), "Adds 10-17 Cold must be enabled");
-    assert!(!enabled("pseudo.pseudo_total_elemental_resistance"), "30% implicit-only Ele Res must NOT be enabled");
-    assert!(!enabled("pseudo.pseudo_total_attributes"), "+28 Attr must NOT be enabled");
+    assert!(
+        enabled("explicit.stat_cold"),
+        "Adds 10-17 Cold must be enabled"
+    );
+    assert!(
+        !enabled("pseudo.pseudo_total_elemental_resistance"),
+        "30% implicit-only Ele Res must NOT be enabled"
+    );
+    assert!(
+        !enabled("pseudo.pseudo_total_attributes"),
+        "+28 Attr must NOT be enabled"
+    );
 
     // Hate Finger: 99% Ele Res, +133 Life, Adds 10-17 Phys, Adds 2-3 Fire, 15% Cast Speed
     let hate = parse_item_text(
         "Item Class: Rings\nRarity: Rare\nHate Finger\nPrismatic Ring\n--------\nItem Level: 71\n--------\n+11% to all Elemental Resistances (implicit)\n--------\n+33% to Fire Resistance\n+33% to Cold Resistance\n+133 to maximum Life\nAdds 10 to 17 Physical Damage to Attacks\nAdds 2 to 3 Fire Damage to Attacks\n15% increased Cast Speed\n",
     )
     .unwrap();
-    let (_, hr) = build_query(&hate, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    let h_en = |id: &str| hr.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false);
-    assert!(h_en("pseudo.pseudo_total_elemental_resistance"), "99% Ele Res must be enabled");
+    let (_, hr) = build_query(
+        &hate,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let h_en = |id: &str| {
+        hr.iter()
+            .find(|r| r.stat_id == id)
+            .map(|r| r.enabled)
+            .unwrap_or(false)
+    };
+    assert!(
+        h_en("pseudo.pseudo_total_elemental_resistance"),
+        "99% Ele Res must be enabled"
+    );
     assert!(h_en("explicit.stat_life"), "+133 Life must be enabled");
-    assert!(h_en("explicit.stat_phys"), "Adds 10-17 Phys must be enabled");
-    assert!(!h_en("explicit.stat_fire"), "Adds 2-3 Fire must NOT be enabled");
-    assert!(!h_en("explicit.stat_cast"), "conflicting Cast Speed must NOT be auto-enabled with flat Phys");
+    assert!(
+        h_en("explicit.stat_phys"),
+        "Adds 10-17 Phys must be enabled"
+    );
+    assert!(
+        !h_en("explicit.stat_fire"),
+        "Adds 2-3 Fire must NOT be enabled"
+    );
+    assert!(
+        h_en("explicit.stat_cast"),
+        "useful Cast Speed should remain eligible on a mixed ring"
+    );
 }
 
 #[test]
@@ -1817,8 +2510,9 @@ fn filters_loosened_vs_live_detects_uncheck_and_min_drop() {
         affix_tag: None,
         extra_stats: vec![],
         mod_name: None,
-            inverted: false,
-            roll_bounds: None,
+        inverted: false,
+        roll_bounds: None,
+        alt_ids: vec![],
     }];
     let mut tighter = live.clone();
     tighter[0].min = Some(125.0);
@@ -1849,7 +2543,11 @@ fn format_price_tooltip_shows_ex_chaos_and_divine() {
     let rtip = format_range_tooltip(145.0, 290.0, Some(290.0), Some(12.0));
     assert!(rtip.contains("Exalted: 145 ex – 290 ex"), "got: {}", rtip);
     assert!(rtip.contains("Chaos: 12.1 c – 24.2 c"), "got: {}", rtip);
-    assert!(rtip.contains("Divine: 0.50 div – 1.00 div"), "got: {}", rtip);
+    assert!(
+        rtip.contains("Divine: 0.50 div – 1.00 div"),
+        "got: {}",
+        rtip
+    );
 
     assert_eq!(format_price_tooltip(0.0, Some(290.0), Some(12.0)), "");
 }
@@ -1880,11 +2578,23 @@ fn ele_res_selection_distinguishes_implicit_only_vs_explicit_single_res_and_low_
         "Item Class: Rings\nRarity: Rare\nEmber Band\nIron Ring\n--------\nItem Level: 80\n--------\n+110 to maximum Life\nAdds 10 to 18 Physical Damage to Attacks\n+40% to Fire Resistance\n",
     )
     .unwrap();
-    let (_, ir) = build_query(&iron, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let (_, ir) = build_query(
+        &iron,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
     let en = |rows: &[poe2_price_core::FilterRow], id: &str| {
-        rows.iter().find(|r| r.stat_id == id).map(|r| r.enabled).unwrap_or(false)
+        rows.iter()
+            .find(|r| r.stat_id == id)
+            .map(|r| r.enabled)
+            .unwrap_or(false)
     };
-    assert!(en(&ir, "pseudo.pseudo_total_elemental_resistance"), "explicit +40% Fire Res must enable pseudo Ele Res");
+    assert!(
+        en(&ir, "pseudo.pseudo_total_elemental_resistance"),
+        "explicit +40% Fire Res must enable pseudo Ele Res"
+    );
     assert!(en(&ir, "explicit.stat_life"));
     assert!(en(&ir, "explicit.stat_phys"));
 
@@ -1893,16 +2603,34 @@ fn ele_res_selection_distinguishes_implicit_only_vs_explicit_single_res_and_low_
         "Item Class: Rings\nRarity: Rare\nPrism Band\nPrismatic Ring\n--------\nItem Level: 80\n--------\n+10% to all Elemental Resistances (implicit)\n--------\n+137 to maximum Life\nAdds 8 to 16 Physical Damage to Attacks\nAdds 10 to 17 Cold Damage to Attacks\n",
     )
     .unwrap();
-    let (_, pr) = build_query(&pris, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    assert!(!en(&pr, "pseudo.pseudo_total_elemental_resistance"), "implicit-only Ele Res must NOT auto-enable");
+    let (_, pr) = build_query(
+        &pris,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    assert!(
+        !en(&pr, "pseudo.pseudo_total_elemental_resistance"),
+        "implicit-only Ele Res must NOT auto-enable"
+    );
 
     // 3. Rare ring with dead T7 +14% Cold Res -> pseudo Ele Res disabled.
     let low = parse_item_text(
         "Item Class: Rings\nRarity: Rare\nWeak Band\nIron Ring\n--------\nItem Level: 75\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+120 to maximum Life\n{ Prefix Modifier \"Flaring\" (Tier: 1) }\nAdds 10 to 18 Physical Damage to Attacks\n{ Suffix Modifier \"of the Inuit\" (Tier: 7) }\n+14% to Cold Resistance\n",
     )
     .unwrap();
-    let (_, lr) = build_query(&low, &db, SearchMode::Standard, &SearchConfig::default(), None);
-    assert!(!en(&lr, "pseudo.pseudo_total_elemental_resistance"), "dead T7 +14% Cold Res must NOT auto-enable");
+    let (_, lr) = build_query(
+        &low,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    assert!(
+        !en(&lr, "pseudo.pseudo_total_elemental_resistance"),
+        "dead T7 +14% Cold Res must NOT auto-enable"
+    );
 }
 
 #[test]
@@ -1930,7 +2658,10 @@ fn rate_limiter_matches_rules_pads_conservatively_and_resyncs_downward() {
     // Small rule with max_hits <= 3 uses full capacity (no -1 subtraction).
     lim.update_from_rule_headers(&[("2:10:60", Some("1:10:0"))]);
     match lim.status() {
-        RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+        RateLimitStatus::Ready {
+            spare_tokens,
+            max_tokens,
+        } => {
             assert_eq!(max_tokens, 2);
             assert_eq!(spare_tokens, 1);
         }
@@ -1954,13 +2685,25 @@ fn rate_limiter_persists_active_hits_and_429_across_restart() {
     lim2.import_snapshot(&restored_snap);
     match lim2.status() {
         RateLimitStatus::RateLimited { retry_after_secs } => {
-            assert!(retry_after_secs >= 115, "expected ~120s lock, got {}", retry_after_secs);
+            assert!(
+                retry_after_secs >= 115,
+                "expected ~120s lock, got {}",
+                retry_after_secs
+            );
         }
         other => panic!("expected RateLimited after import, got {:?}", other),
     }
     let summary = lim2.debug_rules_summary();
-    assert!(summary.contains("2/5:10s"), "unexpected summary: {}", summary);
-    assert!(summary.contains("5/15:60s"), "unexpected summary: {}", summary);
+    assert!(
+        summary.contains("2/5:10s"),
+        "unexpected summary: {}",
+        summary
+    );
+    assert!(
+        summary.contains("5/15:60s"),
+        "unexpected summary: {}",
+        summary
+    );
     assert!(summary.contains("429:"), "unexpected summary: {}", summary);
 }
 
@@ -2046,6 +2789,7 @@ fn trade_client_two_layer_cache_reuses_search_and_listing_ids() {
             ar: None,
             ev: None,
             es: None,
+            spirit: None,
             icon: None,
             quality: None,
             sockets: 0,
@@ -2094,11 +2838,19 @@ fn item_mod_and_filter_row_carry_prefix_suffix_tier_tags() {
     let tags: Vec<Option<String>> = item.mods.iter().map(|m| m.affix_tier_tag()).collect();
     assert_eq!(tags, vec![Some("P1".to_string()), Some("S3".to_string())]);
 
-    let mut cfg = SearchConfig::default();
-    cfg.use_pseudo = false;
+    let cfg = SearchConfig {
+        use_pseudo: false,
+        ..SearchConfig::default()
+    };
     let (_, rows) = build_query(&item, &db, SearchMode::Standard, &cfg, None);
-    let life_row = rows.iter().find(|r| r.stat_id == "explicit.stat_life").unwrap();
-    let fire_row = rows.iter().find(|r| r.stat_id == "explicit.stat_fire_res").unwrap();
+    let life_row = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_life")
+        .unwrap();
+    let fire_row = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.stat_fire_res")
+        .unwrap();
     assert_eq!(life_row.affix_tag.as_deref(), Some("P1"));
     assert_eq!(fire_row.affix_tag.as_deref(), Some("S3"));
 }
@@ -2145,7 +2897,10 @@ fn parse_listing_extracts_explicit_and_fractured_tier_tags() {
         }
     });
     let l1 = parse_listing_json(&v1, &ninja).expect("v1 listing");
-    assert_eq!(l1.item_summary.fractured_tiers, vec![Some("P1".to_string())]);
+    assert_eq!(
+        l1.item_summary.fractured_tiers,
+        vec![Some("P1".to_string())]
+    );
     assert_eq!(
         l1.item_summary.explicit_tiers,
         vec![Some("P1+P3".to_string()), Some("S2".to_string())]
@@ -2250,6 +3005,7 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         },
         FilterRow {
             stat_id: "explicit.stat_fire".into(),
@@ -2265,6 +3021,7 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         },
         FilterRow {
             stat_id: "explicit.stat_light".into(),
@@ -2280,12 +3037,19 @@ fn build_relaxed_filters_widens_bounds_and_drops_lowest_weight() {
             mod_name: None,
             inverted: false,
             roll_bounds: None,
+            alt_ids: vec![],
         },
     ];
     let relaxed = PriceEngine::build_relaxed_filters(&ring, &cur).expect("should relax");
-    assert!(relaxed[0].max.is_none(), "non-discrete max should be uncapped");
+    assert!(
+        relaxed[0].max.is_none(),
+        "non-discrete max should be uncapped"
+    );
     assert!(relaxed[0].min.unwrap() < 90.0, "min should widen downward");
-    assert!(!relaxed[2].enabled, "lowest-weight Light Radius mod should drop");
+    assert!(
+        !relaxed[2].enabled,
+        "lowest-weight Light Radius mod should drop"
+    );
 }
 
 #[test]
@@ -2336,6 +3100,7 @@ fn trade_client_persists_variable_ttl_cache_across_restart() {
                 ar: None,
                 ev: None,
                 es: None,
+                spirit: None,
                 icon: None,
                 quality: None,
                 sockets: 0,
@@ -2429,7 +3194,13 @@ Gain 37(36-45) Mana per enemy killed
 Fractured Item"#;
 
     let item = parse_item_text(raw).unwrap();
-    let (_, rows) = build_query(&item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let (_, rows) = build_query(
+        &item,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
 
     let phys = rows
         .iter()
@@ -2456,7 +3227,13 @@ Fractured Item"#;
     // and detach Accuracy into its own row.
     let combined_raw = "Item Class: Two Hand Swords\nRarity: Rare\nIron Edge\nGreatsword\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Bloodthirsty\" (Tier: 4) }\n110(110-134)% increased Physical Damage\n{ Fractured Prefix Modifier \"Conqueror's\" (Tier: 3) }\n61(55-64)% increased Physical Damage\n+126(124-149) to Accuracy Rating\n";
     let c_item = parse_item_text(combined_raw).unwrap();
-    let (_, c_rows) = build_query(&c_item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let (_, c_rows) = build_query(
+        &c_item,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
     let c_phys = c_rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_phys_pct")
@@ -2464,10 +3241,15 @@ Fractured Item"#;
     assert_eq!(c_phys.value, 171.0);
     assert_eq!(c_phys.affix_tag.as_deref(), Some("P4+P3"));
     assert_eq!(
-        c_rows.iter().filter(|r| r.stat_id == "explicit.stat_phys_pct").count(),
+        c_rows
+            .iter()
+            .filter(|r| r.stat_id == "explicit.stat_phys_pct")
+            .count(),
         1
     );
-    assert!(c_rows.iter().any(|r| r.stat_id == "explicit.stat_acc" && r.value == 126.0));
+    assert!(c_rows
+        .iter()
+        .any(|r| r.stat_id == "explicit.stat_acc" && r.value == 126.0));
 }
 
 #[test]
@@ -2504,7 +3286,13 @@ Item Level: 81
 35% reduced Attribute Requirements"#;
 
     let item = parse_item_text(raw).unwrap();
-    let (query, rows) = build_query(&item, &db, SearchMode::Standard, &SearchConfig::default(), None);
+    let (query, rows) = build_query(
+        &item,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
 
     // Unified hybrid Dictator's row with exact T1 floors (75, 175).
     let dict = rows
@@ -2527,7 +3315,10 @@ Item Level: 81
         .iter()
         .find(|r| r.stat_id == "explicit.stat_attr_req")
         .expect("reduced attribute requirements row");
-    assert!(!attr_req.enabled, "junk T1 mod must NOT auto-check on crafting base");
+    assert!(
+        !attr_req.enabled,
+        "junk T1 mod must NOT auto-check on crafting base"
+    );
 
     // Trade2 JSON emits BOTH component stats with exact T1 floors.
     let filters = query
@@ -2538,12 +3329,18 @@ Item Level: 81
         .iter()
         .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("explicit.stat_phys_pct"))
         .expect("phys filter in JSON");
-    assert_eq!(phys_f.pointer("/value/min").and_then(|v| v.as_f64()), Some(75.0));
+    assert_eq!(
+        phys_f.pointer("/value/min").and_then(|v| v.as_f64()),
+        Some(75.0)
+    );
     let acc_f = filters
         .iter()
         .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("explicit.stat_acc"))
         .expect("acc filter in JSON");
-    assert_eq!(acc_f.pointer("/value/min").and_then(|v| v.as_f64()), Some(175.0));
+    assert_eq!(
+        acc_f.pointer("/value/min").and_then(|v| v.as_f64()),
+        Some(175.0)
+    );
 }
 
 #[test]
@@ -2600,11 +3397,21 @@ fn harvest_slice_queries_use_securable_and_alternate_sort_modes() {
             class
         );
         if idx < 14 {
-            assert!(!is_price_sorted, "pass 0 slice {} must not be price-sorted", idx);
-            assert_eq!(q.pointer("/sort/indexed").and_then(|v| v.as_str()), Some("desc"));
+            assert!(
+                !is_price_sorted,
+                "pass 0 slice {} must not be price-sorted",
+                idx
+            );
+            assert_eq!(
+                q.pointer("/sort/indexed").and_then(|v| v.as_str()),
+                Some("desc")
+            );
         } else {
             assert!(is_price_sorted, "pass 1 slice {} must be price-sorted", idx);
-            assert_eq!(q.pointer("/sort/price").and_then(|v| v.as_str()), Some("asc"));
+            assert_eq!(
+                q.pointer("/sort/price").and_then(|v| v.as_str()),
+                Some("asc")
+            );
             assert_eq!(
                 q.pointer("/query/filters/trade_filters/filters/price/min")
                     .and_then(|v| v.as_i64()),
@@ -2647,8 +3454,12 @@ fn can_background_harvest_gates_on_poesessid_activity_and_tokens() {
         tmp.clone(),
     );
 
-    assert!(!eng.can_background_harvest(), "unsigned client must never harvest");
-    eng.trade.set_poesessid(Some("test_session_id_12345".into()));
+    assert!(
+        !eng.can_background_harvest(),
+        "unsigned client must never harvest"
+    );
+    eng.trade
+        .set_poesessid(Some("test_session_id_12345".into()));
     assert!(
         eng.can_background_harvest(),
         "signed-in idle client with cold-start slot should allow initial probe"
@@ -2699,9 +3510,7 @@ fn parse_build_index_state_extracts_league_ascendancy_shares() {
     assert!((meta.ascendancy_shares["acolyte of chayula"] - 14.01).abs() < 0.01);
     assert!((meta.ascendancy_shares["infiltrator"] - 8.51).abs() < 0.01);
 
-    // Unknown league falls back to first non-hardcore, non-frozen league.
-    let fb = parse_build_index_state(&json, "Unknown League").expect("fallback league");
-    assert_eq!(fb.total_characters, 124_030);
+    assert!(parse_build_index_state(&json, "Unknown League").is_none());
 }
 
 #[test]
@@ -2784,7 +3593,10 @@ fn meta_weight_context_boosts_ladder_meta_and_empirical_price_lift_without_boost
         Some(&ctx),
     );
     assert!(thorns_base <= 25.0);
-    assert_eq!(thorns_meta, thorns_base, "junk mod must never get meta boost");
+    assert_eq!(
+        thorns_meta, thorns_base,
+        "junk mod must never get meta boost"
+    );
 }
 
 #[test]
@@ -2866,7 +3678,10 @@ fn build_query_with_meta_shifts_borderline_mod_selection_toward_live_meta() {
         .map(|r| r.enabled)
         .unwrap_or(false);
     assert!(rarity_on, "empirically boosted Rarity should be enabled");
-    assert!(!cold_on, "empirically downgraded Cold damage should lose the borderline slot");
+    assert!(
+        !cold_on,
+        "empirically downgraded Cold damage should lose the borderline slot"
+    );
 }
 
 #[test]
@@ -2909,14 +3724,23 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
         Some(590.0)
     );
     // Must NOT leak "__pdps" into query.stats.
-    let stats_str = std_q.pointer("/query/stats").map(|v| v.to_string()).unwrap_or_default();
+    let stats_str = std_q
+        .pointer("/query/stats")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     assert!(!stats_str.contains("__pdps"));
 
     // Unticking __pdps removes equipment_filters.filters.pdps.
     let mut unchecked = std_rows.clone();
-    unchecked.iter_mut().find(|r| r.stat_id == "__pdps").unwrap().enabled = false;
+    unchecked
+        .iter_mut()
+        .find(|r| r.stat_id == "__pdps")
+        .unwrap()
+        .enabled = false;
     let (q_off, _) = build_query(&sword, &db, SearchMode::Standard, &cfg, Some(unchecked));
-    assert!(q_off.pointer("/query/filters/equipment_filters/filters/pdps").is_none());
+    assert!(q_off
+        .pointer("/query/filters/equipment_filters/filters/pdps")
+        .is_none());
 
     // Editing min updates query JSON and filters cached listings locally.
     let mut edited = std_rows.clone();
@@ -2951,6 +3775,7 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
             ar: None,
             ev: None,
             es: None,
+            spirit: None,
             icon: None,
             quality: Some(20),
             sockets: 0,
@@ -2974,14 +3799,20 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
 
     // Broad mode also includes Q20 pDPS (70% -> 310, max=None) and skips local phys %.
     let (_bq, brd_rows) = build_query(&sword, &db, SearchMode::Broad, &cfg, None);
-    let b_dps = brd_rows.iter().find(|r| r.stat_id == "__pdps").expect("broad __pdps");
+    let b_dps = brd_rows
+        .iter()
+        .find(|r| r.stat_id == "__pdps")
+        .expect("broad __pdps");
     assert_eq!(b_dps.min, Some(310.0));
     assert_eq!(b_dps.max, None);
     let b_phys = brd_rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_phys_pct")
         .expect("broad local phys row");
-    assert!(!b_phys.enabled, "broad mode should not double-filter local phys %");
+    assert!(
+        !b_phys.enabled,
+        "broad mode should not double-filter local phys %"
+    );
 
     // 2. Corrupted 0%-quality Sword preserves raw pDPS = 375.
     let corr = parse_item_text(
@@ -2989,7 +3820,10 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
     )
     .unwrap();
     let (_cq, c_rows) = build_query(&corr, &db, SearchMode::Standard, &cfg, None);
-    let c_dps = c_rows.iter().find(|r| r.stat_id == "__pdps").expect("corrupted __pdps");
+    let c_dps = c_rows
+        .iter()
+        .find(|r| r.stat_id == "__pdps")
+        .expect("corrupted __pdps");
     assert_eq!(c_dps.label, "Physical DPS");
     assert_eq!(c_dps.value, 375.0);
 
@@ -3000,8 +3834,12 @@ fn weapon_dps_filter_uses_q20_is_editable_and_exempts_caster_wands() {
     .unwrap();
     let (wq, w_rows) = build_query(&wand, &db, SearchMode::Standard, &cfg, None);
     assert!(!w_rows.iter().any(|r| r.kind == "equip"));
-    assert!(wq.pointer("/query/filters/equipment_filters/filters/pdps").is_none());
-    assert!(wq.pointer("/query/filters/equipment_filters/filters/dps").is_none());
+    assert!(wq
+        .pointer("/query/filters/equipment_filters/filters/pdps")
+        .is_none());
+    assert!(wq
+        .pointer("/query/filters/equipment_filters/filters/dps")
+        .is_none());
 }
 
 #[test]
@@ -3028,12 +3866,18 @@ fn magic_flasks_use_exact_base_flask_category_and_decimal_breakpoints() {
     let life_item = parse_item_text_with_bases(life_raw, &bases).unwrap();
     assert_eq!(life_item.base_type, "Ultimate Life Flask");
     assert!(
-        !life_item.mods.iter().any(|m| m.text.contains("Currently has")),
+        !life_item
+            .mods
+            .iter()
+            .any(|m| m.text.contains("Currently has")),
         "Currently has 0 Charges must not parse as a mod"
     );
     let (lq, l_rows) = build_query(&life_item, &db, SearchMode::Standard, &cfg, None);
     assert_eq!(lq["query"]["type"], "Ultimate Life Flask");
-    assert_eq!(lq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "magic");
+    assert_eq!(
+        lq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "magic"
+    );
     let chg = l_rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_1873752457")
@@ -3056,7 +3900,10 @@ fn magic_flasks_use_exact_base_flask_category_and_decimal_breakpoints() {
     assert_eq!(mana_item.base_type, "Ultimate Mana Flask");
     let (mq, m_rows) = build_query(&mana_item, &db, SearchMode::Standard, &cfg, None);
     assert_eq!(mq["query"]["type"], "Ultimate Mana Flask");
-    assert_eq!(mq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "magic");
+    assert_eq!(
+        mq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "magic"
+    );
     let inst = m_rows
         .iter()
         .find(|r| r.stat_id == "explicit.stat_2503377690")
@@ -3097,19 +3944,39 @@ fn unidentified_tier5_and_exceptional_normal_bases_build_valid_queries() {
     assert_eq!(unid.unidentified_tier, Some(5));
     let (uq, _) = build_query(&unid, &db, SearchMode::Standard, &cfg, None);
     assert_eq!(uq["query"]["type"], "Warlord Cuirass");
-    assert_eq!(uq["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"], "false");
-    assert_eq!(uq["query"]["filters"]["misc_filters"]["filters"]["unidentified_tier"]["min"], 5);
-    assert_eq!(uq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 81);
+    assert_eq!(
+        uq["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"],
+        "false"
+    );
+    assert_eq!(
+        uq["query"]["filters"]["misc_filters"]["filters"]["unidentified_tier"]["min"],
+        5
+    );
+    assert_eq!(
+        uq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        81
+    );
 
     let norm_raw = "Item Class: Belts\nRarity: Normal\nSuperior Heavy Belt\n--------\nQuality: +25% (augmented)\n--------\nItem Level: 78\n";
     let norm = parse_item_text(norm_raw).unwrap();
     assert_eq!(norm.base_type, "Heavy Belt");
     let (nq, _) = build_query(&norm, &db, SearchMode::Standard, &cfg, None);
     assert_eq!(nq["query"]["type"], "Heavy Belt");
-    assert!(nq.pointer("/query/filters/type_filters/filters/category").is_none());
-    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "normal");
-    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 78);
-    assert_eq!(nq["query"]["filters"]["type_filters"]["filters"]["quality"]["min"], 25);
+    assert!(nq
+        .pointer("/query/filters/type_filters/filters/category")
+        .is_none());
+    assert_eq!(
+        nq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "normal"
+    );
+    assert_eq!(
+        nq["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        78
+    );
+    assert_eq!(
+        nq["query"]["filters"]["type_filters"]["filters"]["quality"]["min"],
+        25
+    );
 }
 
 #[test]
@@ -3151,7 +4018,10 @@ fn standard_mode_requires_all_checked_mods_and_skips_redundant_hybrid_phys_weapo
         .iter()
         .find(|r| r.stat_id == "explicit.stat_ele_atk")
         .expect("ele attack row");
-    assert!(ele_row.enabled, "T1 Ele Damage with Attacks must stay enabled");
+    assert!(
+        ele_row.enabled,
+        "T1 Ele Damage with Attacks must stay enabled"
+    );
 
     let phys_row = std_rows
         .iter()
@@ -3185,9 +4055,7 @@ fn standard_mode_requires_all_checked_mods_and_skips_redundant_hybrid_phys_weapo
 
 #[test]
 fn market_currency_formatter_converts_high_exalted_to_chaos_and_divine() {
-    use poe2_price_core::{
-        format_price_market, format_price_short_market, should_display_chaos,
-    };
+    use poe2_price_core::{format_price_market, format_price_short_market, should_display_chaos};
     let div = Some(300.0);
     let chaos = Some(12.5);
 
@@ -3256,21 +4124,40 @@ fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
     let es_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n+90 to maximum Life\n";
     let chest = parse_item_text(es_raw).expect("chest parse");
     let (std_q, std_rows) = build_query(&chest, &db, SearchMode::Standard, &cfg, None);
-    let es_row = std_rows.iter().find(|r| r.stat_id == "__es").expect("standard __es");
+    let es_row = std_rows
+        .iter()
+        .find(|r| r.stat_id == "__es")
+        .expect("standard __es");
     assert_eq!(es_row.kind, "equip");
     assert_eq!(es_row.value, 600.0);
     assert_eq!(es_row.min, Some(510.0));
     assert_eq!(es_row.max, None);
-    assert_eq!(std_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 510.0);
-    assert!(std_q["query"]["filters"]["equipment_filters"]["filters"]["es"].get("max").is_none());
+    assert_eq!(
+        std_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"],
+        510.0
+    );
+    assert!(
+        std_q["query"]["filters"]["equipment_filters"]["filters"]["es"]
+            .get("max")
+            .is_none()
+    );
     let stats_str = std_q["query"]["stats"].to_string();
-    assert!(!stats_str.contains("__es"), "__es must never leak into query.stats");
+    assert!(
+        !stats_str.contains("__es"),
+        "__es must never leak into query.stats"
+    );
 
     // Unticking __es removes equipment_filters.filters.es.
     let mut unchecked = std_rows.clone();
-    unchecked.iter_mut().find(|r| r.stat_id == "__es").unwrap().enabled = false;
+    unchecked
+        .iter_mut()
+        .find(|r| r.stat_id == "__es")
+        .unwrap()
+        .enabled = false;
     let (q_off, _) = build_query(&chest, &db, SearchMode::Standard, &cfg, Some(unchecked));
-    assert!(q_off.pointer("/query/filters/equipment_filters/filters/es").is_none());
+    assert!(q_off
+        .pointer("/query/filters/equipment_filters/filters/es")
+        .is_none());
 
     // Broad mode also emits __es and skips local ES.
     let (_brd_q, brd_rows) = build_query(&chest, &db, SearchMode::Broad, &cfg, None);
@@ -3285,10 +4172,16 @@ fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
     let corr_raw = "Item Class: Body Armours\nRarity: Rare\nAstral Robe\nVile Robe\n--------\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+80 to maximum Energy Shield\n--------\nCorrupted\n";
     let corr = parse_item_text(corr_raw).expect("corrupted chest");
     let (corr_q, corr_rows) = build_query(&corr, &db, SearchMode::Standard, &cfg, None);
-    let corr_es = corr_rows.iter().find(|r| r.stat_id == "__es").expect("corrupted __es");
+    let corr_es = corr_rows
+        .iter()
+        .find(|r| r.stat_id == "__es")
+        .expect("corrupted __es");
     assert_eq!(corr_es.value, 500.0);
     assert_eq!(corr_es.min, Some(420.0));
-    assert_eq!(corr_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 420.0);
+    assert_eq!(
+        corr_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"],
+        420.0
+    );
 
     // 3. Hybrid AR/ES chest emits both __ar and __es and skips local hybrid % increased AR/ES.
     let hyb_raw = "Item Class: Body Armours\nRarity: Rare\nIron Mantle\nSacred Mantle\n--------\nQuality: +20%\nArmour: 400\nEnergy Shield: 200\n--------\nItem Level: 80\n--------\n90% increased Armour and Energy Shield\n+90 to maximum Life\n";
@@ -3296,7 +4189,11 @@ fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
     let (_hyb_q, hyb_rows) = build_query(&hyb, &db, SearchMode::Standard, &cfg, None);
     assert!(hyb_rows.iter().any(|r| r.stat_id == "__ar" && r.enabled));
     assert!(hyb_rows.iter().any(|r| r.stat_id == "__es" && r.enabled));
-    if let Some(hyb_mod) = hyb_rows.iter().find(|r| r.label.to_ascii_lowercase().contains("increased armour and energy shield")) {
+    if let Some(hyb_mod) = hyb_rows.iter().find(|r| {
+        r.label
+            .to_ascii_lowercase()
+            .contains("increased armour and energy shield")
+    }) {
         assert!(!hyb_mod.enabled, "local hybrid AR/ES mod should be skipped");
     }
 
@@ -3324,6 +4221,7 @@ fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
             ar: Some(ar),
             ev: None,
             es: Some(es),
+            spirit: None,
             icon: None,
             quality: Some(20),
             sockets: 0,
@@ -3337,7 +4235,11 @@ fn armour_q20_defense_filters_normalize_skip_local_and_filter_pool() {
             explicit_tiers: vec![],
         },
         stat_ids: vec![],
-        stat_values: vec![("__ar".into(), ar), ("__es".into(), es), ("__life".into(), 95.0)],
+        stat_values: vec![
+            ("__ar".into(), ar),
+            ("__es".into(), es),
+            ("explicit.stat_3299347043".into(), 95.0),
+        ],
         buyout_kind: BuyoutKind::InstantBuyout,
         similarity_score: 1.0,
         diff_summary: None,
@@ -3368,12 +4270,18 @@ fn thin_market_fallback_drops_non_discrete_max_and_widens_securable() {
         affix_tag: None,
         extra_stats: vec![],
         mod_name: None,
-            inverted: false,
-            roll_bounds: None,
+        inverted: false,
+        roll_bounds: None,
+        alt_ids: vec![],
     };
     let rows = vec![
         mk_row("explicit.life", "+100 to maximum Life", 90.0, Some(115.0)),
-        mk_row("explicit.skills", "+3 to Level of all Melee Skills", 3.0, Some(3.0)),
+        mk_row(
+            "explicit.skills",
+            "+3 to Level of all Melee Skills",
+            3.0,
+            Some(3.0),
+        ),
     ];
     let cfg = SearchConfig::default(); // listing_status = "securable"
 
@@ -3383,14 +4291,20 @@ fn thin_market_fallback_drops_non_discrete_max_and_widens_securable() {
     assert!(widened);
     assert_eq!(fb_cfg.listing_status, "any");
     assert_eq!(fb_rows[0].max, None, "non-discrete max should be dropped");
-    assert_eq!(fb_rows[1].max, Some(3.0), "discrete +3 Melee Skills max stays pinned");
+    assert_eq!(
+        fb_rows[1].max,
+        Some(3.0),
+        "discrete +3 Melee Skills max stays pinned"
+    );
 
     // Already "any" with no non-discrete max caps -> None.
     assert!(PriceEngine::build_thin_market_fallback(&fb_rows, &fb_cfg).is_none());
 
     // Already "any" but still has non-discrete max -> "Max caps relaxed", widened = false.
-    let mut cfg_any = SearchConfig::default();
-    cfg_any.listing_status = "any".into();
+    let cfg_any = SearchConfig {
+        listing_status: "any".into(),
+        ..SearchConfig::default()
+    };
     let (_fb2, _c2, lbl2, wid2) =
         PriceEngine::build_thin_market_fallback(&rows, &cfg_any).expect("max-only fallback");
     assert_eq!(lbl2, "Max caps relaxed");
@@ -3415,39 +4329,86 @@ fn floor_subset_builder_drops_weakest_first_and_handles_single_mod_plus_equip() 
         affix_tag: None,
         extra_stats: vec![],
         mod_name: None,
-            inverted: false,
-            roll_bounds: None,
+        inverted: false,
+        roll_bounds: None,
+        alt_ids: vec![],
     };
 
-    // Case A: 3 enabled mods -> 3 subsets, non-discrete max cleared, equip row preserved.
+    // Case A: only secondary rolls can be dropped, with the Spirit and equip gates retained.
     let rows3 = vec![
         mk_row("__es", "Energy Shield (Q20)", "equip", 510.0, None),
-        mk_row("explicit.life", "+90 to maximum Life", "explicit", 80.0, Some(100.0)),
-        mk_row("explicit.res", "+40% to Fire Resistance", "explicit", 35.0, Some(45.0)),
-        mk_row("explicit.spirit", "+30 to Spirit", "explicit", 25.0, Some(35.0)),
+        mk_row(
+            "explicit.life",
+            "+90 to maximum Life",
+            "explicit",
+            80.0,
+            Some(100.0),
+        ),
+        mk_row(
+            "explicit.res",
+            "+40% to Fire Resistance",
+            "explicit",
+            35.0,
+            Some(45.0),
+        ),
+        mk_row(
+            "explicit.spirit",
+            "+30 to Spirit",
+            "explicit",
+            25.0,
+            Some(35.0),
+        ),
     ];
     let cands3 = PriceEngine::build_floor_subsets(&chest, &rows3);
-    assert_eq!(cands3.len(), 3);
+    assert_eq!(cands3.len(), 2);
     for c in &cands3 {
         let eq = c.filters.iter().find(|r| r.stat_id == "__es").unwrap();
         assert!(eq.enabled, "equip filter stays enabled");
         assert!(
-            c.filters.iter().filter(|r| r.enabled).all(|r| r.max.is_none()),
-            "floor subsets drop non-discrete max caps"
+            c.filters
+                .iter()
+                .filter(|r| r.enabled && r.stat_id != "explicit.spirit")
+                .all(|r| r.max.is_none()),
+            "floor subsets drop secondary max caps"
         );
+        let spirit = c
+            .filters
+            .iter()
+            .find(|row| row.stat_id == "explicit.spirit")
+            .unwrap();
+        assert!(spirit.enabled);
+        assert_eq!((spirit.min, spirit.max), (Some(25.0), Some(35.0)));
     }
 
     // Case B: 1 enabled mod + 1 enabled equip -> 2 subsets (chassis-only + mod-only).
     let rows1 = vec![
         mk_row("__es", "Energy Shield (Q20)", "equip", 510.0, None),
-        mk_row("explicit.spirit", "+30 to Spirit", "explicit", 25.0, Some(35.0)),
+        mk_row(
+            "explicit.life",
+            "+90 to maximum Life",
+            "explicit",
+            80.0,
+            Some(100.0),
+        ),
     ];
     let cands1 = PriceEngine::build_floor_subsets(&chest, &rows1);
     assert_eq!(cands1.len(), 2);
-    assert!(cands1[0].filters.iter().any(|r| r.stat_id == "__es" && r.enabled));
-    assert!(!cands1[0].filters.iter().any(|r| r.stat_id == "explicit.spirit" && r.enabled));
-    assert!(!cands1[1].filters.iter().any(|r| r.stat_id == "__es" && r.enabled));
-    assert!(cands1[1].filters.iter().any(|r| r.stat_id == "explicit.spirit" && r.enabled));
+    assert!(cands1[0]
+        .filters
+        .iter()
+        .any(|r| r.stat_id == "__es" && r.enabled));
+    assert!(!cands1[0]
+        .filters
+        .iter()
+        .any(|r| r.stat_id == "explicit.life" && r.enabled));
+    assert!(!cands1[1]
+        .filters
+        .iter()
+        .any(|r| r.stat_id == "__es" && r.enabled));
+    assert!(cands1[1]
+        .filters
+        .iter()
+        .any(|r| r.stat_id == "explicit.life" && r.enabled));
 
     // Case C: 0 enabled mods -> empty.
     assert!(PriceEngine::build_floor_subsets(&chest, &[]).is_empty());
@@ -3460,19 +4421,36 @@ fn dual_preset_switches_between_wearable_and_base_item_queries() {
         "Item Class: Body Armours\nRarity: Rare\nDoom Shroud\nVile Robe\n--------\nQuality: +20%\nEnergy Shield: 500\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+40% to Fire Resistance\n",
     )
     .expect("ilvl 82 chest");
-    assert!(has_dual_preset(&chest), "ilvl 82 rare should offer dual preset");
+    assert!(
+        has_dual_preset(&chest),
+        "ilvl 82 rare should offer dual preset"
+    );
 
-    let mut base_cfg = SearchConfig::default();
-    base_cfg.force_base_preset = Some(true);
+    let base_cfg = SearchConfig {
+        force_base_preset: Some(true),
+        ..SearchConfig::default()
+    };
     let (base_q, base_rows) = build_query(&chest, &db, SearchMode::Standard, &base_cfg, None);
     assert_eq!(base_q["query"]["type"], "Vile Robe");
-    assert_eq!(base_q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 82);
-    assert!(!base_rows.iter().any(|r| r.kind == "equip"), "base preset omits equip def filter");
+    assert_eq!(
+        base_q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        82
+    );
+    assert!(
+        !base_rows.iter().any(|r| r.kind == "equip"),
+        "base preset omits equip def filter"
+    );
 
-    let mut wear_cfg = SearchConfig::default();
-    wear_cfg.force_base_preset = Some(false);
+    let wear_cfg = SearchConfig {
+        force_base_preset: Some(false),
+        ..SearchConfig::default()
+    };
     let (wear_q, wear_rows) = build_query(&chest, &db, SearchMode::Standard, &wear_cfg, None);
-    assert!(wear_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"].as_f64().is_some());
+    assert!(
+        wear_q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"]
+            .as_f64()
+            .is_some()
+    );
     assert!(wear_rows.iter().any(|r| r.stat_id == "__es" && r.enabled));
 
     let corr = parse_item_text(
@@ -3509,7 +4487,11 @@ fn parse_listing_extracts_seller_online_afk_offline_and_distinct_seller_count() 
 
     let l_on = parse_listing_json(&mk_json("1", "alice", r#","online": {}"#), &ninja).unwrap();
     assert_eq!(l_on.seller_status, SellerStatus::Online);
-    let l_afk = parse_listing_json(&mk_json("2", "bob", r#","online": {"status":"afk"}"#), &ninja).unwrap();
+    let l_afk = parse_listing_json(
+        &mk_json("2", "bob", r#","online": {"status":"afk"}"#),
+        &ninja,
+    )
+    .unwrap();
     assert_eq!(l_afk.seller_status, SellerStatus::Afk);
     let l_off = parse_listing_json(&mk_json("3", "carol", ""), &ninja).unwrap();
     assert_eq!(l_off.seller_status, SellerStatus::Offline);
@@ -3535,9 +4517,19 @@ fn ml_model_explains_top_price_drivers() {
     let mut obs = Vec::new();
     for i in 0..40 {
         let high = i >= 20;
-        let pdps = if high { 520.0 + (i % 5) as f64 * 10.0 } else { 140.0 + (i % 5) as f64 * 10.0 };
-        let price = if high { 300.0 + (i % 5) as f64 * 15.0 } else { 8.0 + (i % 5) as f64 * 2.0 };
+        let pdps = if high {
+            520.0 + (i % 5) as f64 * 10.0
+        } else {
+            140.0 + (i % 5) as f64 * 10.0
+        };
+        let price = if high {
+            300.0 + (i % 5) as f64 * 15.0
+        } else {
+            8.0 + (i % 5) as f64 * 2.0
+        };
         obs.push(Observation {
+            listing_key: None,
+            seller_key: None,
             league: "Standard".into(),
             item_class: "Two Hand Swords".into(),
             base_type: "Greatsword".into(),
@@ -3558,7 +4550,11 @@ fn ml_model_explains_top_price_drivers() {
     let drivers = model.explain("Standard", SlotGroup::Weapon, &feat);
     assert!(!drivers.is_empty(), "expected non-empty ML drivers");
     assert_eq!(drivers[0].0, "Q20 pDPS");
-    assert!(drivers[0].1 > 0.0, "high pDPS should be positive lift: {:?}", drivers);
+    assert!(
+        drivers[0].1 > 0.0,
+        "high pDPS should be positive lift: {:?}",
+        drivers
+    );
 }
 
 #[test]
@@ -3595,18 +4591,23 @@ fn stats_combinatorial_placeholder_and_unscalable_and_polarity_invert() {
     )
     .expect("parse item");
     assert_eq!(item.mods.len(), 2, "reminder line should be stripped");
-    let m0 = db.match_mod(&item.mods[0], &item.item_class).expect("combinatorial match");
+    let m0 = db
+        .match_mod(&item.mods[0], &item.item_class)
+        .expect("combinatorial match");
     assert_eq!(m0.id, "explicit.every_sec");
     assert_eq!(m0.values, vec![120.0]);
     assert!(!m0.inverted);
-    let m1 = db.match_mod(&item.mods[1], &item.item_class).expect("polarity swap match");
+    let m1 = db
+        .match_mod(&item.mods[1], &item.item_class)
+        .expect("polarity swap match");
     assert_eq!(m1.id, "explicit.inc_cost");
     assert!(m1.inverted);
     assert_eq!(m1.values, vec![-25.0]);
 }
 
 #[test]
-fn query_omits_collapse_on_securable_caps_offline_indexed_and_wires_pseudo_life_and_unique_roll_delta() {
+fn query_omits_collapse_on_securable_caps_offline_indexed_and_wires_pseudo_life_and_unique_roll_delta(
+) {
     let db = load_stats_db();
     let cfg = SearchConfig::default();
 
@@ -3617,7 +4618,8 @@ fn query_omits_collapse_on_securable_caps_offline_indexed_and_wires_pseudo_life_
     .expect("ring");
     let (rq, _rows) = build_query(&ring, &db, SearchMode::Standard, &cfg, None);
     assert!(
-        rq.pointer("/query/filters/trade_filters/filters/collapse").is_none(),
+        rq.pointer("/query/filters/trade_filters/filters/collapse")
+            .is_none(),
         "securable gear should omit server-side collapse"
     );
 
@@ -3646,7 +4648,10 @@ fn query_omits_collapse_on_securable_caps_offline_indexed_and_wires_pseudo_life_
         .iter()
         .find(|r| r.label.contains("Movement Speed"))
         .expect("unique ms row");
-    assert!(ms.enabled, "perfect roll on <=3-mod unique should auto-enable in Standard");
+    assert!(
+        ms.enabled,
+        "perfect roll on <=3-mod unique should auto-enable in Standard"
+    );
     assert_eq!(ms.min, Some(20.0));
     assert_eq!(ms.max, Some(20.0));
     assert_eq!(ms.roll_bounds, Some((15.0, 20.0)));
@@ -3666,17 +4671,368 @@ fn parser_extracts_area_level_waystone_props_and_gem_filters() {
     assert_eq!(ws.map_packsize, Some(40));
     assert_eq!(ws.area_level, Some(79));
     let (wq, _) = build_query(&ws, &db, SearchMode::Standard, &cfg, None);
-    assert_eq!(wq.pointer("/query/filters/map_filters/filters/map_iir/min"), Some(&serde_json::json!(68)));
-    assert_eq!(wq.pointer("/query/filters/map_filters/filters/map_packsize/min"), Some(&serde_json::json!(34)));
-    assert_eq!(wq.pointer("/query/filters/misc_filters/filters/area_level/min"), Some(&serde_json::json!(79)));
+    assert_eq!(
+        wq.pointer("/query/filters/map_filters/filters/map_iir/min"),
+        Some(&serde_json::json!(68))
+    );
+    assert_eq!(
+        wq.pointer("/query/filters/map_filters/filters/map_packsize/min"),
+        Some(&serde_json::json!(34))
+    );
+    assert_eq!(
+        wq.pointer("/query/filters/misc_filters/filters/area_level/min"),
+        Some(&serde_json::json!(79))
+    );
 
     let gem = parse_item_text(
         "Item Class: Skill Gems\nRarity: Gem\nLightning Arrow\n--------\nLevel: 20\nQuality: +20%\nSockets: S S S S\n--------\nCorrupted\n",
     )
     .expect("gem");
     let (gq, _) = build_query(&gem, &db, SearchMode::Standard, &cfg, None);
-    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/gem_level/min"), Some(&serde_json::json!(20)));
-    assert_eq!(gq.pointer("/query/filters/type_filters/filters/quality/min"), Some(&serde_json::json!(20)));
-    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/gem_sockets/min"), Some(&serde_json::json!(4)));
-    assert_eq!(gq.pointer("/query/filters/misc_filters/filters/corrupted/option"), Some(&serde_json::json!("true")));
+    assert_eq!(
+        gq.pointer("/query/filters/misc_filters/filters/gem_level/min"),
+        Some(&serde_json::json!(20))
+    );
+    assert_eq!(
+        gq.pointer("/query/filters/type_filters/filters/quality/min"),
+        Some(&serde_json::json!(20))
+    );
+    assert_eq!(
+        gq.pointer("/query/filters/misc_filters/filters/gem_sockets/min"),
+        Some(&serde_json::json!(4))
+    );
+    assert_eq!(
+        gq.pointer("/query/filters/misc_filters/filters/corrupted/option"),
+        Some(&serde_json::json!("true"))
+    );
+}
+
+#[test]
+fn ee2_parser_fixes_commas_cannot_use_unscalable_enhancement_flavour_and_status() {
+    // 1. Comma-formatted weapon damage `414-1,043` parses accurately.
+    let bow = parse_item_text(
+        "Item Class: Bows\nRarity: Rare\nStorm Reach\nGemini Bow\n--------\nPhysical Damage: 414-1,043 (augmented)\nAttacks per Second: 1.25\n--------\nItem Level: 81\n",
+    )
+    .expect("comma bow");
+    let wp = bow.weapon_props.as_ref().unwrap();
+    assert_eq!(wp.phys_min, Some(414.0));
+    assert_eq!(wp.phys_max, Some(1043.0));
+    assert!((wp.pdps().unwrap() - ((414.0 + 1043.0) / 2.0) * 1.25).abs() < 0.01);
+
+    // 2. CANNOT_USE_ITEM warning header stripped without corrupting base_type or mods.
+    let cannot = parse_item_text(
+        "You cannot use this item. Its stats will be ignored\n--------\nItem Class: Helmets\nRarity: Rare\nDoom Crown\nVile Mask\n--------\nItem Level: 80\n--------\n+90 to maximum Life\n",
+    )
+    .expect("cannot use");
+    assert_eq!(cannot.base_type, "Vile Mask");
+    assert_eq!(cannot.name.as_deref(), Some("Doom Crown"));
+    assert_eq!(cannot.mods.len(), 1);
+
+    // 3. ` — Unscalable Value`, `()`, `{ Enhancement }`, descending ranges, multi-line reminder.
+    let ammy = parse_item_text(
+        "Item Class: Amulets\nRarity: Rare\nFate Beads\nSolar Amulet\n--------\nRequires: Level 65, 50 Strength, 40 Dexterity, 30 Intelligence\n--------\nItem Level: 80\n--------\n{ Enhancement }\nAllocates Whirling Assault\n--------\n{ Prefix Modifier \"Tier1\" (Tier: 1) }\n+48(50-46) to Spirit — Unscalable Value\n(Reminder line 1\ncontinues on line 2)\n",
+    )
+    .expect("ammy");
+    assert_eq!(ammy.requirements.str_req, Some(50));
+    assert_eq!(ammy.requirements.dex_req, Some(40));
+    assert_eq!(ammy.requirements.int_req, Some(30));
+    assert_eq!(ammy.mods.len(), 2);
+    assert_eq!(ammy.mods[0].kind, poe2_price_core::ModKind::Enchant);
+    assert_eq!(ammy.mods[1].text, "+48 to Spirit");
+    assert_eq!(ammy.mods[1].ranges, vec![(46.0, 50.0)]);
+
+    // 4. Unique Ctrl+Alt+C flavour text not leaked as explicit mod.
+    let uniq = parse_item_text(
+        "Item Class: Rings\nRarity: Unique\nBlackheart\nIron Ring\n--------\nItem Level: 50\n--------\n{ Implicit Modifier }\nAdds 1 to 4 Physical Damage to Attacks\n--------\n{ Unique Modifier }\n+25(20-30) to maximum Life\n--------\nA heart of stone beats no more, even with 2 scars.\n",
+    )
+    .expect("unique flavour");
+    assert_eq!(uniq.mods.len(), 2);
+
+    // 5. Twice Corrupted, Unmodifiable, Sanctified disable Q20 scaling.
+    let sanc = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nIron Vest\nVile Robe\n--------\nQuality: +10% (augmented)\nEnergy Shield: 300 (augmented)\n--------\nItem Level: 82\n--------\nSanctified\n",
+    )
+    .expect("sanctified");
+    assert!(sanc.sanctified);
+    assert!(sanc.is_unmodifiable());
+    assert_eq!(
+        sanc.armour_props
+            .as_ref()
+            .unwrap()
+            .q20_es(sanc.quality, sanc.is_unmodifiable()),
+        Some(300.0)
+    );
+
+    let twice = parse_item_text(
+        "Item Class: Body Armours\nRarity: Rare\nVoid Vest\nVile Robe\n--------\nQuality: +0%\nEnergy Shield: 200\n--------\nItem Level: 82\n--------\nTwice Corrupted\n",
+    )
+    .expect("twice corrupted");
+    assert!(twice.corrupted);
+    assert!(twice.twice_corrupted);
+    assert!(twice.is_unmodifiable());
+}
+
+#[test]
+fn ee2_domain_local_stats_alt_ids_count_and_minion_pseudo_guard() {
+    let raw_stats = r##"{
+        "result": [
+            {
+                "id": "pseudo",
+                "entries": [
+                    { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance", "type": "pseudo" },
+                    { "id": "pseudo.pseudo_total_resistance", "text": "+#% total Resistance", "type": "pseudo" }
+                ]
+            },
+            {
+                "id": "explicit",
+                "entries": [
+                    { "id": "explicit.as_local", "text": "#% increased Attack Speed (Local)", "type": "explicit" },
+                    { "id": "explicit.as_global", "text": "#% increased Attack Speed", "type": "explicit" },
+                    { "id": "explicit.crit_a", "text": "#% increased Critical Hit Chance", "type": "explicit" },
+                    { "id": "explicit.crit_b", "text": "#% increased Critical Hit Chance", "type": "explicit" },
+                    { "id": "explicit.es_local", "text": "#% increased Energy Shield (Local)", "type": "explicit" },
+                    { "id": "explicit.es_global", "text": "#% increased Energy Shield", "type": "explicit" }
+                ]
+            }
+        ]
+    }"##;
+    let db = StatDb::from_json_str(raw_stats).expect("stats");
+
+    // Gloves Attack Speed prefers global, Sword Attack Speed prefers local.
+    let as_mod = poe2_price_core::ItemMod {
+        text: "12% increased Attack Speed".into(),
+        values: vec![12.0],
+        kind: poe2_price_core::ModKind::Explicit,
+        affix: Some(poe2_price_core::AffixType::Suffix),
+        tier: Some(2),
+        mod_name: None,
+        ranges: vec![(10.0, 14.0)],
+    };
+    assert_eq!(
+        db.match_mod(&as_mod, "Gloves").unwrap().id,
+        "explicit.as_global"
+    );
+    assert_eq!(
+        db.match_mod(&as_mod, "Two Hand Swords").unwrap().id,
+        "explicit.as_local"
+    );
+
+    // Armour ES prefers local, Weapon ES prefers global.
+    let es_mod = poe2_price_core::ItemMod {
+        text: "40% increased Energy Shield".into(),
+        values: vec![40.0],
+        kind: poe2_price_core::ModKind::Explicit,
+        affix: Some(poe2_price_core::AffixType::Prefix),
+        tier: Some(2),
+        mod_name: None,
+        ranges: vec![(35.0, 45.0)],
+    };
+    assert_eq!(
+        db.match_mod(&es_mod, "Body Armours").unwrap().id,
+        "explicit.es_local"
+    );
+    assert_eq!(
+        db.match_mod(&es_mod, "Wands").unwrap().id,
+        "explicit.es_global"
+    );
+
+    // Unmarked duplicate stat IDs populate alt_ids and serialize as count: min 1.
+    let sword = parse_item_text(
+        "Item Class: Two Hand Swords\nRarity: Rare\nCrit Blade\nGreatsword\n--------\nItem Level: 80\n--------\n30% increased Critical Hit Chance\n",
+    )
+    .expect("sword");
+    let (q, rows) = build_query(
+        &sword,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    let crit_row = rows
+        .iter()
+        .find(|r| r.stat_id == "explicit.crit_a")
+        .expect("crit row");
+    assert_eq!(crit_row.alt_ids, vec!["explicit.crit_b"]);
+    let stats_arr = q
+        .pointer("/query/stats")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert!(stats_arr.iter().any(|g| {
+        g.get("type").and_then(|v| v.as_str()) == Some("count")
+            && g.pointer("/value/min").and_then(|v| v.as_u64()) == Some(1)
+            && g.get("filters")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.len() == 2)
+    }));
+
+    // Minion/Ally/Radius resistance lines do NOT pollute pseudo totals or get dropped.
+    let jewel = parse_item_text(
+        "Item Class: Jewels\nRarity: Rare\nMinion Gem\nRuby\n--------\nItem Level: 80\n--------\nMinions have +25% to all Elemental Resistances\n+10% to Fire Resistance\n",
+    )
+    .expect("jewel");
+    let pseudos = db.pseudo_totals(&jewel);
+    assert_eq!(
+        pseudos
+            .get("pseudo.pseudo_total_elemental_resistance")
+            .copied(),
+        Some(10.0)
+    );
+    assert!(db
+        .is_pseudo_covered_line("Minions have +25% to all Elemental Resistances")
+        .is_none());
+    assert!(db
+        .is_pseudo_covered_line("Allies in your Presence have +20% to Fire Resistance")
+        .is_none());
+}
+
+#[test]
+fn ee2_inverted_unique_no_panic_and_rare_inverted_bounds() {
+    let raw_stats = r##"{
+        "result": [{
+            "id": "explicit",
+            "entries": [
+                { "id": "explicit.inc_cost", "text": "#% increased Mana Cost of Skills", "type": "explicit" }
+            ]
+        }]
+    }"##;
+    let db = StatDb::from_json_str(raw_stats).expect("stats");
+    let uniq = parse_item_text(
+        "Item Class: Amulets\nRarity: Unique\nTest Unique\nGold Amulet\n--------\nItem Level: 75\n--------\n{ Unique Modifier }\n35(30-40)% reduced Mana Cost of Skills\n",
+    )
+    .expect("uniq inverted");
+    // Must not panic in clamp!
+    let (uq, urows) = build_query(
+        &uniq,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    assert_eq!(urows.len(), 1);
+    assert!(urows[0].inverted);
+    assert!(urows[0].enabled);
+    assert!(urows[0].min.is_some());
+    assert!(uq.pointer("/query/stats/0/filters/0/value/max").is_some());
+
+    let rare = parse_item_text(
+        "Item Class: Helmets\nRarity: Rare\nTest Helm\nIron Crown\n--------\nItem Level: 75\n--------\n25% reduced Mana Cost of Skills\n",
+    )
+    .expect("rare inverted");
+    let (rq, rrows) = build_query(
+        &rare,
+        &db,
+        SearchMode::Standard,
+        &SearchConfig::default(),
+        None,
+    );
+    assert_eq!(rrows.len(), 1);
+    assert!(rrows[0].inverted);
+    assert!(rrows[0].min.is_some_and(|v| v < 0.0));
+    assert!(rq
+        .pointer("/query/stats/0/filters/0/value/max")
+        .is_some_and(|v| v.as_f64().unwrap() < 0.0));
+}
+
+#[test]
+fn ee2_trade_gone_null_fee_tilde_price_and_junk_currency() {
+    let ninja = NinjaPrices::empty("Conquerors of Wraeclast");
+
+    // `gone: true` must be skipped.
+    let gone = serde_json::json!({
+        "id": "sold1",
+        "gone": true,
+        "listing": { "price": { "amount": 5, "currency": "exalted", "type": "~b/o" } },
+        "item": { "name": "Gone Item", "typeLine": "Ruby Ring" }
+    });
+    assert!(poe2_price_core::trade::parse_listing_json(&gone, &ninja).is_none());
+
+    // `"fee": null` must NOT be classified as InstantBuyout, and `~price` must be WhisperBuyout.
+    let whisper = serde_json::json!({
+        "id": "w1",
+        "listing": {
+            "fee": null,
+            "price": { "amount": 10, "currency": "exalted", "type": "~price" },
+            "account": { "name": "alice" }
+        },
+        "item": { "name": "Fixed Price", "typeLine": "Ruby Ring" }
+    });
+    let parsed = poe2_price_core::trade::parse_listing_json(&whisper, &ninja).expect("whisper");
+    assert_eq!(parsed.buyout_kind, BuyoutKind::WhisperBuyout);
+
+    assert!(poe2_price_core::trade::is_junk_currency("regal"));
+    assert!(poe2_price_core::trade::is_junk_currency("transmute"));
+    assert!(!poe2_price_core::trade::is_junk_currency("exalted"));
+    assert!(!poe2_price_core::trade::is_junk_currency("chaos"));
+}
+
+#[test]
+fn ee2_slots_talisman_targe_unique_sockets_trials_tablets_uncut_and_sceptre_spirit() {
+    assert_eq!(poe2_price_core::normal_max_sockets("Talismans"), 2);
+    assert_eq!(poe2_price_core::normal_max_sockets("Targes"), 1);
+
+    let darkness = parse_item_text(
+        "Item Class: Belts\nRarity: Unique\nDarkness Enthroned\nFine Belt\n--------\nSockets: S S\n--------\nItem Level: 75\n",
+    )
+    .expect("darkness");
+    assert_eq!(poe2_price_core::normal_max_sockets_for_item(&darkness), 2);
+    assert!(!poe2_price_core::has_exceptional_sockets(&darkness));
+
+    let uncut = parse_item_text(
+        "Item Class: Stackable Currency\nRarity: Currency\nUncut Skill Gem (Level 20)\n--------\nStack Size: 1/1\n",
+    )
+    .expect("uncut");
+    assert_eq!(uncut.base_type, "Uncut Skill Gem");
+    assert_eq!(uncut.gem_level, Some(20));
+
+    let sceptre = parse_item_text(
+        "Item Class: Sceptres\nRarity: Rare\nCommand Rod\nRattling Sceptre\n--------\nQuality: +0%\nSpirit: 100\n--------\nItem Level: 80\n",
+    )
+    .expect("sceptre");
+    assert_eq!(sceptre.spirit, Some(100.0));
+    assert_eq!(sceptre.q20_spirit(), Some(120.0));
+
+    let db = load_stats_db();
+    let cfg = SearchConfig::default();
+
+    let (sq, _) = build_query(&sceptre, &db, SearchMode::Standard, &cfg, None);
+    assert!(sq
+        .pointer("/query/filters/equipment_filters/filters/spirit/min")
+        .is_some());
+    assert_eq!(
+        sq.pointer("/query/filters/misc_filters/filters/sanctified/option"),
+        Some(&serde_json::json!("false"))
+    );
+
+    let barya = parse_item_text(
+        "Item Class: Trial Coins\nRarity: Normal\nDjinn Barya\n--------\nArea Level: 80\n",
+    )
+    .expect("barya");
+    let (bq, _) = build_query(&barya, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(
+        bq.pointer("/query/filters/misc_filters/filters/area_level"),
+        Some(&serde_json::json!({ "min": 75, "max": 80 }))
+    );
+
+    let tablet = parse_item_text(
+        "Item Class: Tablets\nRarity: Magic\nBreach Precursor Tablet\n--------\nItem Level: 80\n--------\n10% increased Quantity of Items found in your Maps\n",
+    )
+    .expect("tablet");
+    let (tq, _) = build_query(&tablet, &db, SearchMode::Standard, &cfg, None);
+    assert_eq!(
+        tq.pointer("/query/type"),
+        Some(&serde_json::json!("Breach Precursor Tablet"))
+    );
+    assert!(tq
+        .pointer("/query/filters/type_filters/filters/category")
+        .is_none());
+
+    // Waystone from base name + Pack Size: + explicit mods disabled in Standard.
+    let ws = parse_item_text(
+        "Item Class: Waystones\nRarity: Rare\nDeadly Map\nWaystone (Tier 14)\n--------\nPack Size: +25%\n--------\nItem Level: 79\n--------\n+20% to Fire Resistance\n",
+    )
+    .expect("ws");
+    assert_eq!(ws.map_tier, Some(14));
+    assert_eq!(ws.map_packsize, Some(25));
+    let (_, wrows) = build_query(&ws, &db, SearchMode::Standard, &cfg, None);
+    assert!(wrows.iter().all(|r| !r.enabled));
 }

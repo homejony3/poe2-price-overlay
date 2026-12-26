@@ -1,6 +1,6 @@
 use poe2_price_core::{
-    app_data_dir, format_price, parse_item_text_with_bases, KnnPredictor, NinjaPrices,
-    PriceEngine, PriceThresholds, SearchConfig, SearchMode, StatDb, TradeClient,
+    app_data_dir, format_price, parse_item_text_with_bases, KnnPredictor, NinjaPrices, PriceEngine,
+    PriceThresholds, SearchConfig, SearchMode, StatDb, TradeClient,
 };
 use std::env;
 use std::fs;

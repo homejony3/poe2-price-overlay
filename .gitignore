@@ -3,3 +3,14 @@
 *.pdb
 .DS_Store
 Thumbs.db
+
+# User state, login profile, and local credentials
+/poe2-price-overlay-data/
+/auth-profile/
+/config.json
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key

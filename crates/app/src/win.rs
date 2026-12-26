@@ -4,7 +4,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -15,8 +17,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LMENU, VK_MBUTTON,
-    VK_MENU, VK_RBUTTON, VK_RMENU,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LMENU, VK_MBUTTON, VK_MENU,
+    VK_RBUTTON, VK_RMENU,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -296,7 +298,13 @@ pub fn window_title(hwnd_val: isize) -> String {
     }
     let mut buf = [0u16; 256];
     // SAFETY: Valid buffer pointer and length.
-    let len = unsafe { GetWindowTextW(hwnd_from_isize(hwnd_val), buf.as_mut_ptr(), buf.len() as i32) };
+    let len = unsafe {
+        GetWindowTextW(
+            hwnd_from_isize(hwnd_val),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        )
+    };
     if len <= 0 {
         String::new()
     } else {
@@ -312,7 +320,13 @@ pub fn window_class(hwnd_val: isize) -> String {
     }
     let mut buf = [0u16; 256];
     // SAFETY: Valid buffer pointer and length.
-    let len = unsafe { GetClassNameW(hwnd_from_isize(hwnd_val), buf.as_mut_ptr(), buf.len() as i32) };
+    let len = unsafe {
+        GetClassNameW(
+            hwnd_from_isize(hwnd_val),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        )
+    };
     if len <= 0 {
         String::new()
     } else {
@@ -391,7 +405,11 @@ pub fn send_ctrl_alt_c() {
     }
     std::thread::sleep(Duration::from_millis(8));
     unsafe {
-        let _ = SendInput(downs.len() as u32, downs.as_ptr(), size_of::<INPUT>() as i32);
+        let _ = SendInput(
+            downs.len() as u32,
+            downs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
     }
     std::thread::sleep(Duration::from_millis(15));
     unsafe {
@@ -419,7 +437,11 @@ pub fn send_ctrl_c() {
     }
     std::thread::sleep(Duration::from_millis(10));
     unsafe {
-        let _ = SendInput(downs.len() as u32, downs.as_ptr(), size_of::<INPUT>() as i32);
+        let _ = SendInput(
+            downs.len() as u32,
+            downs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
     }
     std::thread::sleep(Duration::from_millis(15));
     unsafe {
@@ -474,12 +496,7 @@ pub fn top_left_overlay_pos(work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32,
 }
 
 /// Docks overlay opposite the cursor half (Stash on left -> dock right; Inventory on right -> dock left).
-pub fn smart_overlay_pos(
-    work: (i32, i32, i32, i32),
-    cursor_x: i32,
-    w: i32,
-    h: i32,
-) -> (i32, i32) {
+pub fn smart_overlay_pos(work: (i32, i32, i32, i32), cursor_x: i32, w: i32, h: i32) -> (i32, i32) {
     let mid_x = (work.0 + work.2) / 2;
     let x = if cursor_x < mid_x {
         (work.2 - w - 48).clamp(work.0, (work.2 - w).max(work.0))
@@ -810,16 +827,28 @@ mod tests {
 
     #[test]
     fn clamp_overlay_pos_keeps_on_screen() {
-        assert_eq!(clamp_overlay_pos((48, 64), (0, 0, 1920, 1040), 1160, 620), (48, 64));
-        assert_eq!(clamp_overlay_pos((1000, 64), (0, 0, 1920, 1040), 1160, 620), (760, 64));
-        assert_eq!(clamp_overlay_pos((-10, 700), (0, 0, 1920, 1040), 1160, 620), (0, 420));
+        assert_eq!(
+            clamp_overlay_pos((48, 64), (0, 0, 1920, 1040), 1160, 620),
+            (48, 64)
+        );
+        assert_eq!(
+            clamp_overlay_pos((1000, 64), (0, 0, 1920, 1040), 1160, 620),
+            (760, 64)
+        );
+        assert_eq!(
+            clamp_overlay_pos((-10, 700), (0, 0, 1920, 1040), 1160, 620),
+            (0, 420)
+        );
     }
 
     #[test]
     fn smart_overlay_pos_docks_opposite_cursor_half() {
         let work = (0, 0, 1920, 1040);
         // Cursor on left half (Stash) -> dock right side.
-        assert_eq!(smart_overlay_pos(work, 300, 780, 660), (1920 - 780 - 48, 64));
+        assert_eq!(
+            smart_overlay_pos(work, 300, 780, 660),
+            (1920 - 780 - 48, 64)
+        );
         // Cursor on right half (Inventory) -> dock left side.
         assert_eq!(smart_overlay_pos(work, 1600, 780, 660), (48, 64));
     }

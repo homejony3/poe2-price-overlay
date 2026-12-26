@@ -8,7 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const DEFAULT_USER_AGENT: &str = "poe2-price-overlay/0.1.10 (contact: https://github.com/homejony3/poe2-price-overlay)";
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "poe2-price-overlay/",
+    env!("CARGO_PKG_VERSION"),
+    " (contact: https://github.com/homejony3/poe2-price-overlay)"
+);
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 const ITEMS_URL: &str = "https://www.pathofexile.com/api/trade2/data/items";
 const STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
@@ -98,6 +102,8 @@ pub struct StatMatch {
     pub option: Option<serde_json::Value>,
     #[serde(default)]
     pub inverted: bool,
+    #[serde(default)]
+    pub alt_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +123,13 @@ pub struct PseudoIds {
     pub total_attributes: Option<String>,
     pub empty_prefix: Option<String>,
     pub empty_suffix: Option<String>,
+    pub uses_remaining: Option<String>,
+}
+
+pub(crate) struct ItemPseudos {
+    pub totals: HashMap<String, f64>,
+    pub flat_life: f64,
+    pub flat_mana: f64,
 }
 
 /// Zero-regex O(1) template index for PoE2 Trade2 stat definitions.
@@ -132,6 +145,8 @@ pub struct StatDb {
     pub total_stats: usize,
     pub last_loaded: Option<DateTime<Utc>>,
 }
+
+type MatchedStatLine = (StatMatch, String, Vec<(f64, f64)>);
 
 impl StatDb {
     /// Parses the official `/api/trade2/data/stats` JSON payload into a lightweight O(1) lookup index.
@@ -181,6 +196,8 @@ impl StatDb {
                         pseudo.empty_prefix = Some(entry.id.clone());
                     } else if entry.id == "pseudo.pseudo_number_of_empty_suffix_mods" {
                         pseudo.empty_suffix = Some(entry.id.clone());
+                    } else if entry.id == "pseudo.pseudo_number_of_uses_remaining" {
+                        pseudo.uses_remaining = Some(entry.id.clone());
                     }
                 }
 
@@ -386,18 +403,14 @@ impl StatDb {
                     if stats_path.exists() {
                         fs::read_to_string(&stats_path)?
                     } else {
-                        return Err(StatsError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Other,
+                        return Err(StatsError::Io(std::io::Error::other(
                             "Rate limited by Trade API before stats.json was cached",
                         )));
                     }
                 }
                 Err(_) if stats_path.exists() => fs::read_to_string(&stats_path)?,
                 Err(e) => {
-                    return Err(StatsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )));
+                    return Err(StatsError::Io(std::io::Error::other(e.to_string())));
                 }
             }
         } else {
@@ -467,7 +480,7 @@ impl StatDb {
         m: &ItemMod,
         item_class: &str,
         prefer_explicit: bool,
-    ) -> Vec<(StatMatch, String, Vec<(f64, f64)>)> {
+    ) -> Vec<MatchedStatLine> {
         if let Some(sm) = self.match_mod_prefer_explicit(m, item_class, prefer_explicit) {
             return vec![(sm, m.text.replace('\n', " / "), m.ranges.clone())];
         }
@@ -482,7 +495,9 @@ impl StatDb {
                 continue;
             }
             let (_tpl, line_vals) = extract_template_and_values(line);
-            let take_n = line_vals.len().min(m.ranges.len().saturating_sub(range_cursor));
+            let take_n = line_vals
+                .len()
+                .min(m.ranges.len().saturating_sub(range_cursor));
             let line_ranges = m.ranges[range_cursor..range_cursor + take_n].to_vec();
             range_cursor += take_n;
             let sub = ItemMod {
@@ -507,8 +522,9 @@ impl StatDb {
         item_class: &str,
         prefer_explicit: bool,
     ) -> Option<StatMatch> {
-        let prefer_local = is_local_preferred_class(item_class);
+        let prefer_local = prefer_local_for_stat(item_class, &m.text);
         let primary = m.kind.stat_type_prefix();
+        let low_cls = item_class.to_ascii_lowercase();
         let mut categories = if prefer_explicit
             && matches!(
                 m.kind,
@@ -522,19 +538,33 @@ impl StatDb {
             }
             c
         };
+        if low_cls.contains("relic") && !categories.contains(&"sanctum") {
+            categories.insert(0, "sanctum");
+        }
+        if m.text
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("grants skill:")
+            && !categories.contains(&"skill")
+        {
+            categories.push("skill");
+        }
         if m.kind == ModKind::Unique {
             categories.push("implicit");
         }
 
         for cat in &categories {
-            if let Some(hit) = self.match_text_in_category(&m.text, cat, prefer_local, false) {
+            if let Some(hit) = self.match_text_in_category(&m.text, cat, prefer_local, false, None)
+            {
                 return Some(hit);
             }
         }
 
         if let Some(swapped) = swap_polarity(&m.text) {
             for cat in &categories {
-                if let Some(hit) = self.match_text_in_category(&swapped, cat, prefer_local, true) {
+                if let Some(hit) =
+                    self.match_text_in_category(&swapped, cat, prefer_local, true, None)
+                {
                     return Some(hit);
                 }
             }
@@ -544,7 +574,7 @@ impl StatDb {
             let space_joined = m.text.replace('\n', " ");
             for cat in &categories {
                 if let Some(hit) =
-                    self.match_text_in_category(&space_joined, cat, prefer_local, false)
+                    self.match_text_in_category(&space_joined, cat, prefer_local, false, None)
                 {
                     return Some(hit);
                 }
@@ -554,12 +584,67 @@ impl StatDb {
         None
     }
 
+    /// Validates a numeric display line against the ID supplied by Trade2. The
+    /// ID disambiguates equivalent templates (including Local/Global variants).
+    pub(crate) fn listing_mod_value(&self, id: &str, line: &str) -> Option<f64> {
+        let (prefix, _) = id.split_once('.')?;
+        let category = if prefix == "rune" { "augment" } else { prefix };
+        let value_for_text = |text| {
+            let matched = self
+                .match_text_in_category(text, category, false, false, Some(id))
+                .or_else(|| {
+                    let swapped = swap_polarity(text)?;
+                    self.match_text_in_category(&swapped, category, false, true, Some(id))
+                })?;
+            (!matched.values.is_empty()).then(|| crate::query::primary_value(&matched.values))
+        };
+        value_for_text(line).or_else(|| {
+            if !line.contains('\n') {
+                return None;
+            }
+            let mut values = line.lines().filter_map(value_for_text);
+            let value = values.next()?;
+            values.next().is_none().then_some(value)
+        })
+    }
+
+    /// Resolves an unkeyed numeric line only when every entry in its group
+    /// and template bucket identifies the same trade stat.
+    pub(crate) fn unambiguous_listing_stat<'a>(
+        &'a self,
+        group: &str,
+        line: &str,
+    ) -> Option<(&'a str, f64)> {
+        let category = if group == "rune" { "augment" } else { group };
+        let (template, values) = extract_template_and_values(line.trim());
+        let (first, rest) = self.template_bucket(category, &template)?.split_first()?;
+        if values.is_empty() || rest.iter().any(|entry| entry.id != first.id) {
+            return None;
+        }
+        let value = crate::query::primary_value(&values);
+        value.is_finite().then_some((&first.id, value))
+    }
+
+    fn template_bucket(&self, category: &str, template: &str) -> Option<&[StatTemplateEntry]> {
+        self.by_type_template
+            .get(category)
+            .and_then(|m| m.get(template))
+            .or_else(|| {
+                let sing = singularize_template(template);
+                self.by_type_singular
+                    .get(category)
+                    .and_then(|m| m.get(&sing))
+            })
+            .map(Vec::as_slice)
+    }
+
     fn match_text_in_category(
         &self,
         text: &str,
         category: &str,
         prefer_local: bool,
         negate_values: bool,
+        expected_id: Option<&str>,
     ) -> Option<StatMatch> {
         let normalized = text.trim();
         let (template, mut values) = extract_template_and_values(normalized);
@@ -570,38 +655,30 @@ impl StatDb {
         }
 
         // O(1) exact template lookup, then case-insensitive singular fallback (e.g. "Charm Slots" -> "Charm Slot").
-        let bucket = self
-            .by_type_template
-            .get(category)
-            .and_then(|m| m.get(&template))
-            .or_else(|| {
-                let sing = singularize_template(&template);
-                self.by_type_singular
-                    .get(category)
-                    .and_then(|m| m.get(&sing))
-            });
+        let bucket = self.template_bucket(category, &template);
         if let Some(bucket) = bucket {
-            if !bucket.is_empty() {
-                let best = bucket
-                    .iter()
-                    .min_by_key(|e| {
-                        let local_rank = if e.is_local == prefer_local { 0 } else { 1 };
-                        (local_rank, e.text.len())
-                    })
-                    .unwrap();
+            if let Some(best) = select_template(bucket, prefer_local, expected_id) {
+                let alt_ids = collect_alt_ids(bucket, best);
                 return Some(StatMatch {
                     id: best.id.clone(),
                     text: best.text.clone(),
                     values,
                     option: None,
                     inverted: negate_values,
+                    alt_ids,
                 });
             }
         }
 
         // Combinatorial `#` subset lookup for mods with literal constants alongside rolls
         // (e.g. "Gain 1 Rage on Melee Hit", "Every 4 seconds, gain #..."), capped at <= 4 numbers.
-        if let Some(hit) = self.match_combinatorial_in_category(normalized, category, prefer_local, negate_values) {
+        if let Some(hit) = self.match_combinatorial_in_category(
+            normalized,
+            category,
+            prefer_local,
+            negate_values,
+            expected_id,
+        ) {
             return Some(hit);
         }
 
@@ -610,6 +687,9 @@ impl StatDb {
             let mut candidates: Vec<&OptionStatEntry> = Vec::new();
             let mut matched_opt: Option<serde_json::Value> = None;
             for opt in opts {
+                if expected_id.is_some_and(|id| id != opt.id) {
+                    continue;
+                }
                 if let Some(rest) = normalized
                     .strip_prefix(&opt.prefix)
                     .and_then(|s| s.strip_suffix(&opt.suffix))
@@ -643,6 +723,7 @@ impl StatDb {
                     values: Vec::new(),
                     option: opt_val,
                     inverted: negate_values,
+                    alt_ids: Vec::new(),
                 });
             }
         }
@@ -656,6 +737,7 @@ impl StatDb {
         category: &str,
         prefer_local: bool,
         negate_values: bool,
+        expected_id: Option<&str>,
     ) -> Option<StatMatch> {
         let spans = extract_numeric_spans(normalized);
         if !(2..=4).contains(&spans.len()) {
@@ -694,20 +776,15 @@ impl StatDb {
                             .and_then(|m| m.get(&sing))
                     });
                 if let Some(bucket) = bucket {
-                    if !bucket.is_empty() {
-                        let best = bucket
-                            .iter()
-                            .min_by_key(|e| {
-                                let local_rank = if e.is_local == prefer_local { 0 } else { 1 };
-                                (local_rank, e.text.len())
-                            })
-                            .unwrap();
+                    if let Some(best) = select_template(bucket, prefer_local, expected_id) {
+                        let alt_ids = collect_alt_ids(bucket, best);
                         return Some(StatMatch {
                             id: best.id.clone(),
                             text: best.text.clone(),
                             values: vals,
                             option: None,
                             inverted: negate_values,
+                            alt_ids,
                         });
                     }
                 }
@@ -718,6 +795,11 @@ impl StatDb {
 
     /// Computes pseudo-stat totals for resistances, life, mana, and attributes.
     pub fn pseudo_totals(&self, item: &ParsedItem) -> HashMap<String, f64> {
+        self.item_pseudos(item.mods.iter().map(|m| m.text.as_str()))
+            .totals
+    }
+
+    pub(crate) fn item_pseudos<'a>(&self, mods: impl IntoIterator<Item = &'a str>) -> ItemPseudos {
         let mut totals: HashMap<String, f64> = HashMap::new();
         let mut fire = 0.0;
         let mut cold = 0.0;
@@ -731,9 +813,12 @@ impl StatDb {
         let mut int_v = 0.0;
         let mut all_attr = 0.0;
 
-        for m in &item.mods {
-            for line in m.text.lines() {
+        for text in mods {
+            for line in text.lines() {
                 let low = line.trim().to_ascii_lowercase();
+                if is_non_player_stat_line(&low) {
+                    continue;
+                }
                 let Some(val) = extract_first_number(&low) else {
                     continue;
                 };
@@ -807,6 +892,8 @@ impl StatDb {
         let tot_int = int_v + all_attr;
         let tot_attrs = tot_str + tot_dex + tot_int;
 
+        let flat_life = life;
+        let flat_mana = mana;
         // PoE2 grants +2 maximum Life per Strength and +2 maximum Mana per Intelligence.
         if life > 0.0 && tot_str > 0.0 {
             life += 2.0 * tot_str;
@@ -837,12 +924,16 @@ impl StatDb {
         insert_if(&self.pseudo.all_attributes, all_attr);
         insert_if(&self.pseudo.total_attributes, tot_attrs);
 
-        totals
+        ItemPseudos {
+            totals,
+            flat_life,
+            flat_mana,
+        }
     }
 
     pub fn is_pseudo_covered_line(&self, text: &str) -> Option<PseudoGroup> {
         let low = text.trim().to_ascii_lowercase();
-        if low.contains('\n') {
+        if low.contains('\n') || is_non_player_stat_line(&low) {
             return None;
         }
         if low.contains("to all resistances")
@@ -1039,9 +1130,43 @@ fn swap_polarity(text: &str) -> Option<String> {
     }
 }
 
-fn is_local_preferred_class(item_class: &str) -> bool {
+fn select_template<'a>(
+    bucket: &'a [StatTemplateEntry],
+    prefer_local: bool,
+    expected_id: Option<&str>,
+) -> Option<&'a StatTemplateEntry> {
+    bucket
+        .iter()
+        .filter(|entry| expected_id.is_none_or(|id| id == entry.id))
+        .min_by_key(|entry| (entry.is_local != prefer_local, entry.text.len()))
+}
+
+fn collect_alt_ids(bucket: &[StatTemplateEntry], best: &StatTemplateEntry) -> Vec<String> {
+    let mut alts = Vec::new();
+    for e in bucket {
+        if e.is_local == best.is_local && e.id != best.id && !alts.contains(&e.id) {
+            alts.push(e.id.clone());
+            if alts.len() >= 3 {
+                break;
+            }
+        }
+    }
+    alts
+}
+
+pub(crate) fn is_non_player_stat_line(low: &str) -> bool {
+    low.contains("minion")
+        || low.contains("allies")
+        || low.contains("ally")
+        || low.contains("presence")
+        || low.contains("radius")
+        || low.contains("totem")
+        || low.contains("companion")
+}
+
+fn prefer_local_for_stat(item_class: &str, text: &str) -> bool {
     let c = item_class.to_ascii_lowercase();
-    c.contains("bow")
+    let is_weapon = c.contains("bow")
         || c.contains("crossbow")
         || c.contains("wand")
         || c.contains("staff")
@@ -1054,14 +1179,47 @@ fn is_local_preferred_class(item_class: &str) -> bool {
         || c.contains("dagger")
         || c.contains("claw")
         || c.contains("flail")
-        || c.contains("talisman")
-        || c.contains("helmet")
+        || c.contains("talisman");
+    let is_shield = c.contains("shield") || c.contains("buckler") || c.contains("targe");
+    let is_sceptre = c.contains("sceptre");
+    let is_armour = c.contains("helmet")
         || c.contains("body armour")
         || c.contains("gloves")
         || c.contains("boots")
-        || c.contains("shield")
-        || c.contains("buckler")
+        || is_shield
         || c.contains("focus")
+        || c.contains("foci");
+
+    let low = text.to_ascii_lowercase();
+    if low.contains("block chance") || low.contains("chance to block") {
+        return is_shield;
+    }
+    if low.contains("to spirit") || low.contains("increased spirit") {
+        return is_sceptre;
+    }
+    if low.contains("armour")
+        || low.contains("evasion")
+        || low.contains("energy shield")
+        || low.contains("ward")
+    {
+        return is_armour;
+    }
+    if low.contains("physical damage")
+        || low.contains("fire damage")
+        || low.contains("cold damage")
+        || low.contains("lightning damage")
+        || low.contains("chaos damage")
+        || low.contains("attack speed")
+        || low.contains("critical hit chance")
+        || low.contains("accuracy rating")
+        || low.contains("leech")
+        || low.contains("poison")
+        || low.contains("bleed")
+        || low.contains("reload")
+    {
+        return is_weapon;
+    }
+    is_weapon || is_armour
 }
 
 fn extract_first_number(s: &str) -> Option<f64> {

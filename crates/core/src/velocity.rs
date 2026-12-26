@@ -392,7 +392,11 @@ pub fn apply_velocity_adjustment(est: &mut PriceEstimate, vel: &VelocitySignal) 
         est.notes.push(format!(
             "Falling market ({:.0}% {}) — tightened quick-sell",
             pct,
-            if vel.label.contains("7d") { "7d" } else { "48h" }
+            if vel.label.contains("7d") {
+                "7d"
+            } else {
+                "48h"
+            }
         ));
     } else if pct >= 15.0 {
         est.quick_sell_ex = est
@@ -402,7 +406,11 @@ pub fn apply_velocity_adjustment(est: &mut PriceEstimate, vel: &VelocitySignal) 
         est.notes.push(format!(
             "Rising market (+{:.0}% {}) — avoid undercutting",
             pct,
-            if vel.label.contains("7d") { "7d" } else { "48h" }
+            if vel.label.contains("7d") {
+                "7d"
+            } else {
+                "48h"
+            }
         ));
     }
 }

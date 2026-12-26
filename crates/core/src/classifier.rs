@@ -146,7 +146,8 @@ pub fn classify_item(item: &ParsedItem) -> ItemRoute {
                 || has_exceptional_sockets(item)
                 || item.quality.unwrap_or(0) > 20
                 || has_fractured_good;
-            let is_upper_count = (!is_jewel && explicit_count == 4) || (is_jewel && explicit_count == 3);
+            let is_upper_count =
+                (!is_jewel && explicit_count == 4) || (is_jewel && explicit_count == 3);
             let mod_quality_ok = if is_upper_count {
                 good_high_tier >= 2 || has_fractured_good
             } else {
@@ -172,6 +173,7 @@ pub fn normal_max_sockets(item_class: &str) -> u32 {
         || c.contains("two hand sword")
         || c.contains("two hand axe")
         || c.contains("two hand mace")
+        || c.contains("talisman")
     {
         2
     } else if c.contains("helmet")
@@ -179,6 +181,7 @@ pub fn normal_max_sockets(item_class: &str) -> u32 {
         || c.contains("boot")
         || c.contains("shield")
         || c.contains("buckler")
+        || c.contains("targe")
         || c.contains("focus")
         || c.contains("foci")
         || c.contains("wand")
@@ -190,7 +193,6 @@ pub fn normal_max_sockets(item_class: &str) -> u32 {
         || c.contains("dagger")
         || c.contains("claw")
         || c.contains("flail")
-        || c.contains("talisman")
     {
         1
     } else {
@@ -198,9 +200,25 @@ pub fn normal_max_sockets(item_class: &str) -> u32 {
     }
 }
 
+/// Normal maximum sockets taking known PoE 2 Unique socket exceptions into account.
+pub fn normal_max_sockets_for_item(item: &ParsedItem) -> u32 {
+    if item.rarity == Rarity::Unique {
+        if let Some(ref name) = item.name {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "darkness enthroned" => return 2,
+                "morior invictus" => return 4,
+                "atziri's splendour" => return 6,
+                "mahuxotl's machination" => return 2,
+                _ => {}
+            }
+        }
+    }
+    normal_max_sockets(&item.item_class)
+}
+
 /// Returns true when an item has more rune sockets than its normal slot maximum ("Exceptional").
 pub fn has_exceptional_sockets(item: &ParsedItem) -> bool {
-    let m = normal_max_sockets(&item.item_class);
+    let m = normal_max_sockets_for_item(item);
     m > 0 && item.sockets > m
 }
 
@@ -214,21 +232,24 @@ pub enum ItemArchetype {
 /// Classifies an item's dominant build archetype to prune anti-synergy mods.
 pub fn detect_item_archetype(item: &ParsedItem) -> ItemArchetype {
     let c = item.item_class.to_ascii_lowercase();
-    let caster_slot = c.contains("wand")
-        || c.contains("staff")
-        || c.contains("foci")
-        || c.contains("focus")
-        || c.contains("sceptre");
+    let caster_slot = matches!(
+        c.trim(),
+        "wand" | "wands" | "staff" | "staves" | "foci" | "focus" | "sceptre" | "sceptres"
+    );
     let martial_slot = c.contains("bow")
         || c.contains("crossbow")
         || c.contains("sword")
         || c.contains("axe")
         || c.contains("mace")
-        || c.contains("quarterstaff")
+        || matches!(
+            c.trim(),
+            "quarterstaff" | "quarterstaves" | "warstaff" | "warstaves"
+        )
         || c.contains("spear")
         || c.contains("claw")
         || c.contains("dagger")
         || c.contains("flail")
+        || c.contains("talisman")
         || c.contains("quiver");
     let pdps = item
         .weapon_props
@@ -253,11 +274,12 @@ pub fn detect_item_archetype(item: &ParsedItem) -> ItemArchetype {
                 || l.contains("elemental damage with attacks")
         });
 
-    if caster_slot && pdps < 80.0 && !has_skill_attack_mod {
+    if pdps < 80.0
+        && ((caster_slot && !has_skill_attack_mod)
+            || (!martial_slot && has_spell_mod && !has_attack_mod))
+    {
         ItemArchetype::Caster
-    } else if has_spell_mod && pdps < 80.0 && !has_attack_mod {
-        ItemArchetype::Caster
-    } else if (martial_slot || pdps >= 60.0 || has_attack_mod) && !has_spell_mod {
+    } else if martial_slot || ((pdps >= 60.0 || has_attack_mod) && !has_spell_mod) {
         ItemArchetype::Attack
     } else {
         ItemArchetype::Generic
@@ -700,9 +722,8 @@ pub fn slot_mod_weight_scored(
             || l.contains("penetration")
             || l.contains("exposure")
             || l.contains("chance to block")
+            || (l.contains("increased ") && l.contains("damage"))
         {
-            86.0
-        } else if l.contains("increased ") && l.contains("damage") {
             86.0
         } else if l.contains("maximum life") {
             84.0
@@ -766,7 +787,10 @@ pub fn slot_mod_weight_scored(
             92.0
         } else if l.contains("critical") || l.contains("attack speed") || l.contains("cast speed") {
             72.0
-        } else if l.contains("adds ") || l.contains("increased physical") || l.contains("spell damage") {
+        } else if l.contains("adds ")
+            || l.contains("increased physical")
+            || l.contains("spell damage")
+        {
             70.0
         } else if l.contains("stun threshold") {
             56.0
@@ -813,6 +837,8 @@ pub struct MetaWeightContext {
     pub tag_bonuses: HashMap<&'static str, f64>,
     /// Empirical Trade2 log-price Ridge weight boosts per stat_id for this item's class, bounded in [-8.0, +14.0].
     pub stat_price_lift: HashMap<String, f64>,
+    pub equipped_stat_bonus: HashMap<String, f64>,
+    pub equipped_sample_count: usize,
 }
 
 impl MetaWeightContext {
@@ -821,7 +847,9 @@ impl MetaWeightContext {
         class_trend: Option<&ClassTrend>,
     ) -> Self {
         let mut tag_bonuses = HashMap::new();
-        if let Some(meta) = build_meta.filter(|m| !m.ascendancy_shares.is_empty()) {
+        if let Some(meta) =
+            build_meta.filter(|m| m.total_characters >= 100 && !m.ascendancy_shares.is_empty())
+        {
             const GROUPS: &[(&str, f64, &[&str])] = &[
                 (
                     "melee",
@@ -955,6 +983,7 @@ impl MetaWeightContext {
         Self {
             tag_bonuses,
             stat_price_lift,
+            ..Self::default()
         }
     }
 
@@ -1023,7 +1052,12 @@ impl MetaWeightContext {
             0.0
         };
         let emp_bonus = self.stat_price_lift.get(stat_id).copied().unwrap_or(0.0);
-        (ladder_bonus + emp_bonus).clamp(-10.0, 18.0)
+        let equipped = self
+            .equipped_stat_bonus
+            .get(stat_id)
+            .copied()
+            .unwrap_or(0.0);
+        (ladder_bonus + emp_bonus + equipped).clamp(-10.0, 18.0)
     }
 }
 
@@ -1063,11 +1097,16 @@ pub fn triage_item(item: &ParsedItem) -> TriageReport {
     if route == ItemRoute::Unique {
         let has_top_roll = item.mods.iter().any(|m| {
             !m.ranges.is_empty()
-                && m.values.first().zip(m.ranges.first()).is_some_and(|(&v, &(lo, hi))| {
-                    hi > lo && (v - lo) / (hi - lo) >= 0.80
-                })
+                && m.values
+                    .first()
+                    .zip(m.ranges.first())
+                    .is_some_and(|(&v, &(lo, hi))| hi > lo && (v - lo) / (hi - lo) >= 0.80)
         });
-        let score = if has_top_roll || item.sockets >= 2 { 80 } else { 58 };
+        let score = if has_top_roll || item.sockets >= 2 {
+            80
+        } else {
+            58
+        };
         let badge = if score >= 75 {
             TriageBadge::HighPotential
         } else {
@@ -1142,16 +1181,15 @@ pub fn triage_item(item: &ParsedItem) -> TriageReport {
         score += 28.0;
         reasons.push("exceptional sockets");
     }
-    if item
-        .mods
-        .iter()
-        .any(|m| m.text.to_ascii_lowercase().contains("charm slot") && m.values.first().copied().unwrap_or(0.0) >= 2.0)
-    {
+    if item.mods.iter().any(|m| {
+        m.text.to_ascii_lowercase().contains("charm slot")
+            && m.values.first().copied().unwrap_or(0.0) >= 2.0
+    }) {
         score += 18.0;
         reasons.push("2+ charm slots");
     }
     if let Some(ref wp) = item.weapon_props {
-        if let Some(q_dps) = wp.q20_dps(item.quality, item.corrupted) {
+        if let Some(q_dps) = wp.q20_dps(item.quality, item.is_unmodifiable()) {
             if q_dps >= 450.0 {
                 score += 22.0;
                 reasons.push("high Q20 DPS");
@@ -1161,7 +1199,9 @@ pub fn triage_item(item: &ParsedItem) -> TriageReport {
         }
     }
     if let Some(ref ap) = item.armour_props {
-        let es = ap.q20_es(item.quality, item.corrupted).unwrap_or(0.0);
+        let es = ap
+            .q20_es(item.quality, item.is_unmodifiable())
+            .unwrap_or(0.0);
         if es >= 450.0 {
             score += 18.0;
             reasons.push("high Q20 ES");

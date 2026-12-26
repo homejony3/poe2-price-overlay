@@ -1,10 +1,13 @@
-use crate::classifier::{slot_mod_weight, triage_item, ItemRoute, MetaWeightContext, TriageReport};
+use crate::classifier::{
+    detect_item_archetype, mod_offensive_side, slot_mod_weight, triage_item, ItemArchetype,
+    ItemRoute, MetaWeightContext, TriageReport,
+};
 use crate::estimate::{
     estimate, format_price, format_price_market, format_price_short_market, Confidence,
     ListingSample, PriceEstimate,
 };
 use crate::item::{ModKind, ParsedItem, Rarity};
-use crate::ml::{extract_listing_features, extract_slot_features, LocalMlModel};
+use crate::ml::{extract_slot_features, LocalMlModel};
 use crate::ninja::NinjaPrices;
 use crate::normalizer::{normalize_listing_price, normalize_user_item};
 use crate::observations::{KnnPredictor, Observation};
@@ -117,7 +120,27 @@ pub struct PriceResult {
     pub fallback_note: Option<String>,
     pub used_offline_fallback: bool,
     pub floor_bracket: Option<FloorBracket>,
+    pub ask_comparison: Option<crate::AskComparison>,
     pub error: Option<String>,
+}
+
+impl PriceResult {
+    pub fn same_listing_currency(&self, other: &Self) -> bool {
+        self.query_json
+            .as_ref()
+            .and_then(crate::trade::listing_currency_option)
+            == other
+                .query_json
+                .as_ref()
+                .and_then(crate::trade::listing_currency_option)
+    }
+
+    pub fn matches_listing_currency(&self, currency: crate::TradeCurrency) -> bool {
+        self.query_json
+            .as_ref()
+            .and_then(crate::trade::listing_currency_option)
+            == currency.option()
+    }
 }
 
 pub struct PriceEngine {
@@ -129,6 +152,8 @@ pub struct PriceEngine {
     pub ml: Arc<RwLock<LocalMlModel>>,
     pub league: String,
     pub search_config: SearchConfig,
+    trade_currency: RwLock<crate::TradeCurrency>,
+    equipped: RwLock<crate::equipped::EquippedUsage>,
     pub thresholds: PriceThresholds,
     pub max_listings: usize,
     pub cache_dir: PathBuf,
@@ -148,21 +173,34 @@ impl PriceEngine {
         max_listings: usize,
         cache_dir: PathBuf,
     ) -> Self {
+        let ninja = if ninja.league.trim().eq_ignore_ascii_case(league.trim()) {
+            ninja
+        } else {
+            NinjaPrices::load_cache(&cache_dir, &league)
+                .unwrap_or_else(|| NinjaPrices::empty(&league))
+        };
         let data_dir = cache_dir
             .parent()
             .map(|p| p.join("data"))
             .unwrap_or_else(|| cache_dir.join("data"));
         let velocity = VelocityTracker::load(&data_dir);
         let ml = LocalMlModel::train(knn.observations(), velocity.cleared_sales());
+        let equipped =
+            crate::equipped::EquippedUsage::load(&cache_dir, &league, &stats, Utc::now());
+        let stats = Arc::new(RwLock::new(stats));
+        let trade_currency = RwLock::new(search_config.trade_currency);
+        trade.set_listing_stat_db(stats.clone());
         Self {
             trade,
-            stats: Arc::new(RwLock::new(stats)),
+            stats,
             ninja: Arc::new(RwLock::new(ninja)),
             knn: Arc::new(RwLock::new(knn)),
             velocity: Arc::new(RwLock::new(velocity)),
             ml: Arc::new(RwLock::new(ml)),
             league,
             search_config,
+            trade_currency,
+            equipped: RwLock::new(equipped),
             thresholds,
             max_listings,
             cache_dir,
@@ -210,7 +248,8 @@ impl PriceEngine {
         let pool_len = base.listing_pool.len();
         let matched_len = filtered.len();
         let now = Utc::now();
-        let samples: Vec<ListingSample> = filtered
+        let (usable, dropped_junk) = filter_junk_currency_listings(&filtered);
+        let samples: Vec<ListingSample> = usable
             .iter()
             .map(|l| ListingSample {
                 price_ex: l.adjusted_price_ex.or(l.price_ex),
@@ -221,16 +260,21 @@ impl PriceEngine {
             })
             .collect();
         let mut est = estimate(&samples, now);
-        apply_velocity_adjustment(&mut est, &base.velocity);
-        if base.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
-            est.quick_sell_ex += base.socketable_value_ex;
-            est.fair_low_ex += base.socketable_value_ex;
-            est.list_price_ex += base.socketable_value_ex;
-            est.high_ex += base.socketable_value_ex;
+        if dropped_junk > 0 {
+            est.notes.push(format!(
+                "Ignored {} low barter-currency listing(s)",
+                dropped_junk
+            ));
+        }
+        if should_apply_velocity(base.triage.route) {
+            apply_velocity_adjustment(&mut est, &base.velocity);
         }
         est.notes.insert(
             0,
-            format!("Local filter: {} / {} comps (0 API calls)", matched_len, pool_len),
+            format!(
+                "Local filter: {} / {} comps (0 API calls)",
+                matched_len, pool_len
+            ),
         );
         let rec = compute_recommendation_market(
             &est,
@@ -246,6 +290,9 @@ impl PriceEngine {
         out.listings = filtered;
         out.pool_matched = matched_len;
         out.filters = filters.to_vec();
+        if filters != base.live_filters || instant_buyout_only {
+            out.ask_comparison = None;
+        }
         out.recommendation = rec;
         out.used_thin_market_ml = false;
         out.floor_bracket = None;
@@ -264,12 +311,37 @@ impl PriceEngine {
             .observation_count()
     }
 
+    pub async fn reload_equipped_samples(&self) -> Result<usize, String> {
+        let stats = self.stats.clone();
+        let cache_dir = self.cache_dir.clone();
+        let league = self.league.clone();
+        let samples = tokio::task::spawn_blocking(move || {
+            let db = stats.read().unwrap_or_else(|e| e.into_inner());
+            crate::equipped::EquippedUsage::load(&cache_dir, &league, &db, Utc::now())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let count = samples.qualified_count();
+        *self.equipped.write().unwrap_or_else(|e| e.into_inner()) = samples;
+        Ok(count)
+    }
+
     pub async fn refresh_market(&self, force: bool) -> Result<(usize, Option<f64>), String> {
         let new_stats = StatDb::load_or_refresh_with_trade(&self.trade, &self.cache_dir, force)
             .await
             .map_err(|e| format!("Stats refresh failed: {}", e))?;
         let stats_count = new_stats.total_stats;
+        let cache_dir = self.cache_dir.clone();
+        let league = self.league.clone();
+        let (new_stats, equipped) = tokio::task::spawn_blocking(move || {
+            let equipped =
+                crate::equipped::EquippedUsage::load(&cache_dir, &league, &new_stats, Utc::now());
+            (new_stats, equipped)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         *self.stats.write().unwrap_or_else(|e| e.into_inner()) = new_stats;
+        *self.equipped.write().unwrap_or_else(|e| e.into_inner()) = equipped;
 
         let new_ninja =
             NinjaPrices::load_or_refresh(self.trade.http(), &self.cache_dir, &self.league, force)
@@ -298,6 +370,33 @@ impl PriceEngine {
         mode: SearchMode,
         cfg_override: Option<&SearchConfig>,
     ) -> PriceResult {
+        self.predict_instant_with_filters(item, mode, cfg_override, None)
+    }
+
+    pub fn set_trade_currency(&self, currency: crate::TradeCurrency) {
+        *self
+            .trade_currency
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = currency;
+    }
+
+    fn default_search_config(&self) -> SearchConfig {
+        SearchConfig {
+            trade_currency: *self
+                .trade_currency
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+            ..self.search_config.clone()
+        }
+    }
+
+    pub fn predict_instant_with_filters(
+        &self,
+        item: &ParsedItem,
+        mode: SearchMode,
+        cfg_override: Option<&SearchConfig>,
+        overrides: Option<Vec<FilterRow>>,
+    ) -> PriceResult {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
         let divine_in_ex = ninja_snap.divine_in_ex;
         let chaos_in_ex = ninja_snap.chaos_in_ex();
@@ -307,12 +406,14 @@ impl PriceEngine {
             return ninja_res;
         }
 
-        let cfg = cfg_override.unwrap_or(&self.search_config);
+        let cfg = cfg_override
+            .cloned()
+            .unwrap_or_else(|| self.default_search_config());
         let user_norm = normalize_user_item(item, &ninja_snap);
         let meta = self.meta_context_for(item, &ninja_snap);
         let (query_json, filters, unknown_mods, item_stat_vec, pseudos, slot, feat) = {
             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
-            let (q, f) = build_query_with_meta(item, &db, mode, cfg, None, Some(&meta));
+            let (q, f) = build_query_with_meta(item, &db, mode, &cfg, overrides, Some(&meta));
             let um = crate::query::find_unmatched_mods(item, &db);
             let (sv, ps) = extract_item_features(item, &db);
             let (sl, ft) = extract_slot_features(item, &user_norm, &ps, &db);
@@ -345,14 +446,16 @@ impl PriceEngine {
                 stale_count: 0,
                 notes: vec![note],
             };
-            apply_velocity_adjustment(&mut est, &velocity);
-            if user_norm.socketable_value_ex > 0.0 {
-                est.quick_sell_ex += user_norm.socketable_value_ex;
-                est.fair_low_ex += user_norm.socketable_value_ex;
-                est.list_price_ex += user_norm.socketable_value_ex;
-                est.high_ex += user_norm.socketable_value_ex;
+            if should_apply_velocity(triage.route) {
+                apply_velocity_adjustment(&mut est, &velocity);
             }
-            let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+            let rec = compute_recommendation_market(
+                &est,
+                mode,
+                &self.thresholds,
+                divine_in_ex,
+                chaos_in_ex,
+            );
             return PriceResult {
                 item: item.clone(),
                 mode,
@@ -381,6 +484,7 @@ impl PriceEngine {
                 fallback_note: None,
                 used_offline_fallback: false,
                 floor_bracket: None,
+                ask_comparison: None,
                 error: None,
             };
         }
@@ -404,7 +508,11 @@ impl PriceEngine {
                 high_ex: q75,
                 n_raw: n,
                 n_used: n,
-                confidence: if n >= 50 { Confidence::Medium } else { Confidence::Low },
+                confidence: if n >= 50 {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                },
                 confidence_pct: if n >= 50 { 58 } else { 38 },
                 stale_count: 0,
                 notes: vec![format!("Instant GBDT ML estimate ({} slot samples)", n)],
@@ -419,14 +527,11 @@ impl PriceEngine {
             PriceEstimate::empty(0, "Checking live PoE2 Trade...".to_string())
         };
 
-        apply_velocity_adjustment(&mut est, &velocity);
-        if user_norm.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
-            est.quick_sell_ex += user_norm.socketable_value_ex;
-            est.fair_low_ex += user_norm.socketable_value_ex;
-            est.list_price_ex += user_norm.socketable_value_ex;
-            est.high_ex += user_norm.socketable_value_ex;
+        if should_apply_velocity(triage.route) {
+            apply_velocity_adjustment(&mut est, &velocity);
         }
-        let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+        let rec =
+            compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
 
         PriceResult {
             item: item.clone(),
@@ -456,6 +561,7 @@ impl PriceEngine {
             fallback_note: None,
             used_offline_fallback: false,
             floor_bracket: None,
+            ask_comparison: None,
             error: None,
         }
     }
@@ -537,6 +643,7 @@ impl PriceEngine {
             fallback_note: None,
             used_offline_fallback: false,
             floor_bracket: None,
+            ask_comparison: None,
             error: None,
         })
     }
@@ -547,7 +654,7 @@ impl PriceEngine {
         mode: SearchMode,
         overrides: Option<Vec<FilterRow>>,
     ) -> PriceResult {
-        self.check_with_config(item, mode, overrides, None).await
+        self.check_market(item, mode, overrides, None, false).await
     }
 
     pub async fn check_with_config(
@@ -557,10 +664,23 @@ impl PriceEngine {
         overrides: Option<Vec<FilterRow>>,
         cfg_override: Option<SearchConfig>,
     ) -> PriceResult {
+        self.check_market(item, mode, overrides, cfg_override, true)
+            .await
+    }
+
+    async fn check_market(
+        &self,
+        item: ParsedItem,
+        mode: SearchMode,
+        overrides: Option<Vec<FilterRow>>,
+        cfg_override: Option<SearchConfig>,
+        interactive: bool,
+    ) -> PriceResult {
         self.mark_user_activity();
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let cfg = cfg_override.unwrap_or_else(|| self.search_config.clone());
+        let cfg = cfg_override.unwrap_or_else(|| self.default_search_config());
         let triage = triage_item(&item);
+        let overrides = overrides.filter(|rows| !item.is_ninja_candidate() || !rows.is_empty());
 
         if overrides.is_none() {
             if let Some(ninja_res) = self.try_ninja(&item, mode, &ninja_snap) {
@@ -586,7 +706,14 @@ impl PriceEngine {
         if has_top_roll || has_extra_sockets {
             if let Some((ninja_floor, _)) = ninja_snap.lookup_stash_item(&item) {
                 let mut roll_res = self
-                    .check_trade(item.clone(), SearchMode::Narrow, None, &ninja_snap, &cfg)
+                    .check_trade(
+                        item.clone(),
+                        SearchMode::Narrow,
+                        None,
+                        &ninja_snap,
+                        &cfg,
+                        interactive,
+                    )
                     .await;
                 if roll_res.error.is_none()
                     && roll_res.estimate.n_used >= 2
@@ -604,7 +731,7 @@ impl PriceEngine {
             }
         }
 
-        self.check_trade(item, mode, overrides, &ninja_snap, &cfg)
+        self.check_trade(item, mode, overrides, &ninja_snap, &cfg, interactive)
             .await
     }
 
@@ -621,7 +748,11 @@ impl PriceEngine {
                 .iter()
                 .map(|f| {
                     let mut c = f.clone();
-                    if c.kind != "implicit" && !c.stat_id.contains("empty_") {
+                    if c.kind != "implicit"
+                        && c.kind != "fractured"
+                        && !c.stat_id.contains("empty_")
+                        && !crate::query::defining_roll(&c)
+                    {
                         c.enabled = false;
                     }
                     c
@@ -634,7 +765,7 @@ impl PriceEngine {
             .iter()
             .map(|f| {
                 let mut c = f.clone();
-                if c.enabled {
+                if c.enabled && !crate::query::defining_roll(&c) {
                     if !crate::query::is_discrete_tier_stat(&c.label) {
                         c.max = None;
                     }
@@ -667,10 +798,20 @@ impl PriceEngine {
         let enabled_non_imp: Vec<usize> = relaxed
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.enabled && f.kind != "implicit" && f.kind != "equip")
+            .filter(|(_, f)| {
+                f.enabled
+                    && f.kind != "implicit"
+                    && f.kind != "equip"
+                    && !crate::query::defining_roll(f)
+            })
             .map(|(i, _)| i)
             .collect();
-        if enabled_non_imp.len() >= 3 {
+        if current
+            .iter()
+            .filter(|r| r.enabled && r.kind != "implicit" && r.kind != "equip")
+            .count()
+            >= 3
+        {
             if let Some(&drop_i) = enabled_non_imp.iter().min_by(|&&a, &&b| {
                 let wa = slot_mod_weight(&item.item_class, &relaxed[a].label, &relaxed[a].stat_id);
                 let wb = slot_mod_weight(&item.item_class, &relaxed[b].label, &relaxed[b].stat_id);
@@ -691,7 +832,7 @@ impl PriceEngine {
             .iter()
             .map(|f| {
                 let mut c = f.clone();
-                if c.enabled {
+                if c.enabled && !crate::query::defining_roll(&c) {
                     if !is_discrete_tier_stat(&c.label) {
                         c.max = None;
                     }
@@ -740,7 +881,7 @@ impl PriceEngine {
             .iter()
             .map(|f| {
                 let mut c = f.clone();
-                if c.enabled {
+                if c.enabled && !crate::query::defining_roll(&c) {
                     if !is_discrete_tier_stat(&c.label) {
                         c.max = None;
                     }
@@ -772,14 +913,21 @@ impl PriceEngine {
         let mut droppables: Vec<usize> = base_filters
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.enabled && f.kind != "equip" && f.kind != "implicit")
+            .filter(|(_, f)| {
+                f.enabled
+                    && f.kind != "equip"
+                    && f.kind != "implicit"
+                    && !crate::query::defining_roll(f)
+            })
             .map(|(i, _)| i)
             .collect();
         if droppables.len() < 2 {
             let imps: Vec<usize> = base_filters
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.enabled && f.kind == "implicit")
+                .filter(|(_, f)| {
+                    f.enabled && f.kind == "implicit" && !crate::query::defining_roll(f)
+                })
                 .map(|(i, _)| i)
                 .collect();
             droppables.extend(imps);
@@ -788,8 +936,16 @@ impl PriceEngine {
         let mut out = Vec::new();
         if droppables.len() >= 2 {
             droppables.sort_by(|&a, &b| {
-                let wa = slot_mod_weight(&item.item_class, &base_filters[a].label, &base_filters[a].stat_id);
-                let wb = slot_mod_weight(&item.item_class, &base_filters[b].label, &base_filters[b].stat_id);
+                let wa = slot_mod_weight(
+                    &item.item_class,
+                    &base_filters[a].label,
+                    &base_filters[a].stat_id,
+                );
+                let wb = slot_mod_weight(
+                    &item.item_class,
+                    &base_filters[b].label,
+                    &base_filters[b].stat_id,
+                );
                 wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
             });
             for drop_i in droppables.into_iter().take(3) {
@@ -853,9 +1009,8 @@ impl PriceEngine {
             return Ok(None);
         }
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let user_norm = normalize_user_item(&item, &ninja_snap);
         let meta = self.meta_context_for(&item, &ninja_snap);
-        let cfg = cfg_override.unwrap_or_else(|| self.search_config.clone());
+        let cfg = cfg_override.unwrap_or_else(|| self.default_search_config());
         let now = Utc::now();
 
         let mut subsets = Vec::new();
@@ -893,7 +1048,8 @@ impl PriceEngine {
                         l.similarity_score = sim as f32;
                         l.diff_summary = diff;
                     }
-                    let samples: Vec<ListingSample> = listings
+                    let (usable, _) = filter_junk_currency_listings(&listings);
+                    let samples: Vec<ListingSample> = usable
                         .iter()
                         .map(|l| ListingSample {
                             price_ex: l.adjusted_price_ex.or(l.price_ex),
@@ -905,16 +1061,12 @@ impl PriceEngine {
                         .collect();
                     let sub_est = estimate(&samples, now);
                     if sub_est.n_used >= 2 && sub_est.list_price_ex > 0.0 {
-                        let mut floor_ex = if sub_est.fair_low_ex > 0.0 {
+                        let floor_ex = if sub_est.fair_low_ex > 0.0 {
                             sub_est.fair_low_ex.min(sub_est.list_price_ex)
                         } else {
                             sub_est.list_price_ex
                         };
-                        let mut median_ex = sub_est.list_price_ex;
-                        if user_norm.socketable_value_ex > 0.0 {
-                            floor_ex += user_norm.socketable_value_ex;
-                            median_ex += user_norm.socketable_value_ex;
-                        }
+                        let median_ex = sub_est.list_price_ex;
                         let trade_url = (!search.id.is_empty())
                             .then(|| TradeClient::trade_url(&self.league, &search.id));
                         subsets.push(FloorSubsetResult {
@@ -971,7 +1123,7 @@ impl PriceEngine {
         cfg_override: Option<SearchConfig>,
     ) -> Option<PriceEstimate> {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let cfg = cfg_override.unwrap_or_else(|| self.search_config.clone());
+        let cfg = cfg_override.unwrap_or_else(|| self.default_search_config());
         self.check_fractured_base_floor(&item, &ninja_snap, &cfg)
             .await
     }
@@ -1029,6 +1181,10 @@ impl PriceEngine {
         } else {
             cfg.listing_status.trim()
         };
+        let mut trade_f = json!({ "collapse": { "option": "true" } });
+        if let Some(currency) = cfg.trade_currency.option() {
+            trade_f["price"] = json!({ "option": currency });
+        }
         let q = json!({
             "query": {
                 "status": { "option": status },
@@ -1039,7 +1195,7 @@ impl PriceEngine {
                         "corrupted": { "option": "false" },
                         "fractured_item": { "option": "true" }
                     }},
-                    "trade_filters": { "filters": { "collapse": { "option": "true" } } }
+                    "trade_filters": { "filters": trade_f }
                 },
                 "stats": [{
                     "type": "and",
@@ -1078,6 +1234,7 @@ impl PriceEngine {
         overrides: Option<Vec<FilterRow>>,
         ninja_snap: &NinjaPrices,
         cfg: &SearchConfig,
+        interactive: bool,
     ) -> PriceResult {
         let divine_in_ex = ninja_snap.divine_in_ex;
         let chaos_in_ex = ninja_snap.chaos_in_ex();
@@ -1112,18 +1269,16 @@ impl PriceEngine {
             .velocity_for_item(&item, &self.league, ninja_snap, Utc::now());
 
         let knn_estimate = if item.rarity.is_gear() || item.rarity == Rarity::Unique {
-            self.knn
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .predict(&item_stat_vec, &item.item_class, &self.league)
+            self.knn.read().unwrap_or_else(|e| e.into_inner()).predict(
+                &item_stat_vec,
+                &item.item_class,
+                &self.league,
+            )
         } else {
             None
         };
 
-        // Default to 10 listings (1 single /fetch call) to halve Trade API spend;
-        // same-item listing_pool merges comps across filter tweaks automatically.
-        let _ = has_overrides;
-        let _ = mode;
+        // The first page always costs at most one fetch.
         let fetch_limit = 10;
 
         // Cache crafting bases and uniques longer (45m); rares stay at 5m.
@@ -1137,10 +1292,17 @@ impl PriceEngine {
 
         match self
             .trade
-            .search_and_fetch_with_ttl(&self.league, &query_json, fetch_limit, ninja_snap, cache_ttl)
+            .search_market(
+                &self.league,
+                &query_json,
+                fetch_limit,
+                interactive,
+                ninja_snap,
+                cache_ttl,
+            )
             .await
         {
-            Ok((mut search, mut listings)) => {
+            Ok((fresh_ids, mut listings, mut search)) => {
                 let mut trade_url = if search.id.is_empty() {
                     None
                 } else {
@@ -1155,7 +1317,8 @@ impl PriceEngine {
                     l.diff_summary = diff;
                 }
 
-                let mut samples: Vec<ListingSample> = listings
+                let (usable, dropped_junk) = filter_junk_currency_listings(&listings);
+                let samples: Vec<ListingSample> = usable
                     .iter()
                     .map(|l| ListingSample {
                         price_ex: l.adjusted_price_ex.or(l.price_ex),
@@ -1166,69 +1329,40 @@ impl PriceEngine {
                     })
                     .collect();
 
-                // Hedonic Residual Comps: adjust each fetched comp by log(g(x_user)) - log(g(x_comp)).
-                let mut hedonic_note: Option<String> = None;
-                if item.rarity.is_gear() && item.rarity != Rarity::Unique && !listings.is_empty() {
-                    let ml_guard = self.ml.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some((g_user, n_ml)) = ml_guard.predict_log(&self.league, slot, &feat) {
-                        if n_ml >= 40 {
-                            let raw_prices: Vec<f64> = {
-                                let mut v: Vec<f64> = samples
-                                    .iter()
-                                    .filter_map(|s| s.price_ex.filter(|p| p.is_finite() && *p > 0.0))
-                                    .collect();
-                                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                                v
-                            };
-                            let raw_med = if raw_prices.is_empty() {
-                                0.0
-                            } else {
-                                raw_prices[raw_prices.len() / 2]
-                            };
-                            let mut adj_samples = samples.clone();
-                            for (l, s) in listings.iter().zip(adj_samples.iter_mut()) {
-                                if let Some(p) = s.price_ex.filter(|v| v.is_finite() && *v > 0.0) {
-                                    let (_, feat_l) = extract_listing_features(&item.item_class, l);
-                                    if let Some((g_l, _)) = ml_guard.predict_log(&self.league, slot, &feat_l) {
-                                        let delta = (g_user - g_l).clamp(-0.30, 0.30);
-                                        s.price_ex = Some((p * delta.exp()).max(0.1));
-                                    }
-                                }
-                            }
-                            if raw_med > 0.0 {
-                                samples = adj_samples;
-                                hedonic_note = Some(format!("{:.4}", raw_med));
-                            }
-                        }
-                    }
-                }
-
                 let mut est = estimate(&samples, now);
-                if let Some(raw_str) = hedonic_note {
-                    if let Ok(raw_med) = raw_str.parse::<f64>() {
-                        if raw_med > 0.0 {
-                            let pct_shift = ((est.list_price_ex - raw_med) / raw_med) * 100.0;
-                            if pct_shift.abs() >= 8.0 {
-                                est.notes.push(format!(
-                                    "Hedonic comp-adjusted ({:+.0}% vs raw comps)",
-                                    pct_shift
-                                ));
-                            }
-                        }
-                    }
+                let ranking_note = match (meta.equipped_sample_count, meta.stat_price_lift.len()) {
+                    (0, 0) => None,
+                    (count, 0) => Some(format!("Filter ranking includes {count} imported equipped items in this slot")),
+                    (0, signals) => Some(format!("Filter ranking includes {signals} comparable market signals")),
+                    (count, signals) => Some(format!("Filter ranking uses {count} imported equipped items and {signals} comparable market signals")),
+                };
+                if dropped_junk > 0 {
+                    est.notes.push(format!(
+                        "Ignored {} low barter-currency listing(s)",
+                        dropped_junk
+                    ));
                 }
 
                 // Smart thin-market auto-fallback (at most once, rate-limit gated).
                 let mut fallback_note: Option<String> = None;
                 let mut used_offline_fallback = false;
+                let protected_rolls = !crate::unique_roll_filters(&item, &filters).is_empty();
                 if (item.rarity.is_gear() || item.rarity == Rarity::Unique)
                     && est.n_used < 3
                     && self.trade.search_spare_tokens() >= 2
                     && self.trade.fetch_spare_tokens() >= 2
                 {
-                    if let Some((fb_filters, fb_cfg, fb_label, widened_offline)) =
-                        Self::build_thin_market_fallback(&filters, cfg)
+                    if let Some((mut fb_filters, fb_cfg, mut fb_label, widened_offline)) =
+                        Self::build_thin_market_fallback(&filters, cfg).filter(
+                            |(_, _, _, widened_offline)| {
+                                !(protected_rolls || has_overrides) || *widened_offline
+                            },
+                        )
                     {
+                        if protected_rolls || has_overrides {
+                            fb_filters.clone_from(&filters);
+                            fb_label = "Includes offline".into();
+                        }
                         let fb_query = {
                             let db = self.stats.read().unwrap_or_else(|e| e.into_inner());
                             let (q, _) = build_query_with_meta(
@@ -1269,7 +1403,9 @@ impl PriceEngine {
                                     merged.push(l);
                                 }
                             }
-                            let mut fb_samples: Vec<ListingSample> = merged
+                            let (fb_usable, fb_dropped_junk) =
+                                filter_junk_currency_listings(&merged);
+                            let fb_samples: Vec<ListingSample> = fb_usable
                                 .iter()
                                 .map(|l| ListingSample {
                                     price_ex: l.adjusted_price_ex.or(l.price_ex),
@@ -1279,23 +1415,13 @@ impl PriceEngine {
                                     similarity_weight: l.similarity_score as f64,
                                 })
                                 .collect();
-                            if item.rarity.is_gear() && item.rarity != Rarity::Unique && !merged.is_empty() {
-                                let ml_guard = self.ml.read().unwrap_or_else(|e| e.into_inner());
-                                if let Some((g_user, n_ml)) = ml_guard.predict_log(&self.league, slot, &feat) {
-                                    if n_ml >= 40 {
-                                        for (l, s) in merged.iter().zip(fb_samples.iter_mut()) {
-                                            if let Some(p) = s.price_ex.filter(|v| v.is_finite() && *v > 0.0) {
-                                                let (_, feat_l) = extract_listing_features(&item.item_class, l);
-                                                if let Some((g_l, _)) = ml_guard.predict_log(&self.league, slot, &feat_l) {
-                                                    let delta = (g_user - g_l).clamp(-0.30, 0.30);
-                                                    s.price_ex = Some((p * delta.exp()).max(0.1));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             let mut fb_est = estimate(&fb_samples, now);
+                            if fb_dropped_junk > 0 {
+                                fb_est.notes.push(format!(
+                                    "Ignored {} low barter-currency listing(s)",
+                                    fb_dropped_junk
+                                ));
+                            }
                             if fb_est.n_used > est.n_used {
                                 let init_n = est.n_used;
                                 if widened_offline {
@@ -1316,7 +1442,8 @@ impl PriceEngine {
                                 filters = fb_filters;
                                 query_json = fb_query;
                                 if !fb_search.id.is_empty() {
-                                    trade_url = Some(TradeClient::trade_url(&self.league, &fb_search.id));
+                                    trade_url =
+                                        Some(TradeClient::trade_url(&self.league, &fb_search.id));
                                 }
                                 search = fb_search;
                                 fallback_note = Some(fb_label);
@@ -1334,18 +1461,37 @@ impl PriceEngine {
                         if let Some(c) = chg {
                             note.push_str(&format!(" ({:+.1}% 7d)", c));
                         }
-                        est = PriceEstimate::from_single(floor_ex, note);
+                        est = low_confidence_floor_estimate(floor_ex, note);
                         used_ninja_floor = true;
                     }
                 }
-                apply_velocity_adjustment(&mut est, &velocity);
-                if user_norm.socketable_value_ex > 0.0 && est.list_price_ex > 0.0 {
-                    est.quick_sell_ex += user_norm.socketable_value_ex;
-                    est.fair_low_ex += user_norm.socketable_value_ex;
-                    est.list_price_ex += user_norm.socketable_value_ex;
-                    est.high_ex += user_norm.socketable_value_ex;
+                if should_apply_velocity(triage.route) {
+                    apply_velocity_adjustment(&mut est, &velocity);
                 }
-                let rec = compute_recommendation_market(&est, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+                let rec = compute_recommendation_market(
+                    &est,
+                    mode,
+                    &self.thresholds,
+                    divine_in_ex,
+                    chaos_in_ex,
+                );
+
+                if let Some(note) = ranking_note.filter(|_| !has_overrides) {
+                    est.notes.push(note);
+                }
+                let ask_comparison = if interactive && fallback_note.is_none() && !used_ninja_floor
+                {
+                    let key =
+                        crate::validation::history_key(&self.league, &item, mode, &query_json);
+                    let (usable, _) = filter_junk_currency_listings(&listings);
+                    self.trade
+                        .ask_validation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(key, now, &usable, &fresh_ids, &est)
+                } else {
+                    None
+                };
 
                 // Ingest snapshot into delisted-velocity tracker.
                 let q_key = format!("{}::{}::{}", self.league, mode.label(), query_json);
@@ -1355,53 +1501,8 @@ impl PriceEngine {
                     .unwrap_or_else(|e| e.into_inner())
                     .ingest_snapshot(&self.league, &q_key, &item.item_class, &listings, now);
 
-                // Record each listing's OWN stats/rarity/corrupted flag for accurate local trends.
-                let obs: Vec<Observation> = listings
-                    .iter()
-                    .filter_map(|l| {
-                        let price_ex = l
-                            .adjusted_price_ex
-                            .or(l.price_ex)
-                            .filter(|p| p.is_finite() && *p > 0.0)?;
-                        let stats = if l.stat_values.is_empty() {
-                            item_stat_vec.clone()
-                        } else {
-                            l.stat_values.clone()
-                        };
-                        let base_type = if l.item_summary.type_line.is_empty() {
-                            item.base_type.clone()
-                        } else {
-                            l.item_summary.type_line.clone()
-                        };
-                        let rarity = if l.item_summary.rarity == Rarity::Unique
-                            || item.rarity == Rarity::Unique
-                        {
-                            Rarity::Unique
-                        } else {
-                            l.item_summary.rarity
-                        };
-                        let name = (!l.item_summary.name.is_empty())
-                            .then(|| l.item_summary.name.clone())
-                            .or_else(|| item.name.clone());
-                        Some(Observation {
-                            league: self.league.clone(),
-                            item_class: item.item_class.clone(),
-                            base_type,
-                            rarity,
-                            ilvl: l.item_summary.ilvl,
-                            stats,
-                            price_ex,
-                            indexed: l.indexed,
-                            fetched_at: now,
-                            corrupted: l.item_summary.corrupted,
-                            name,
-                        })
-                    })
-                    .collect();
-                if !obs.is_empty() || !new_sales.is_empty() {
-                    if !obs.is_empty() {
-                        self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
-                    }
+                let added = self.record_fresh_asks(&item.item_class, &listings, &fresh_ids, now);
+                if added > 0 || !new_sales.is_empty() {
                     let obs_snap = self
                         .knn
                         .read()
@@ -1443,7 +1544,8 @@ impl PriceEngine {
                     pool_matched,
                     filters,
                     query_json: Some(query_json.clone()),
-                    trade_url: trade_url.or_else(|| Some(TradeClient::trade_query_url(&self.league, &query_json))),
+                    trade_url: trade_url
+                        .or_else(|| Some(TradeClient::trade_query_url(&self.league, &query_json))),
                     search_total: search.total,
                     search_inexact: search.inexact,
                     unknown_mods,
@@ -1457,6 +1559,7 @@ impl PriceEngine {
                     fallback_note,
                     used_offline_fallback,
                     floor_bracket: None,
+                    ask_comparison,
                     error: None,
                 }
             }
@@ -1465,8 +1568,7 @@ impl PriceEngine {
                     .lookup_stash_item(&item)
                     .or_else(|| ninja_snap.lookup_item_exchange(&item))
                 {
-                    let mut note =
-                        "Trade2 unavailable — showing poe.ninja floor".to_string();
+                    let mut note = "Trade2 unavailable — showing poe.ninja floor".to_string();
                     if let Some(c) = chg {
                         note.push_str(&format!(" ({:+.1}% 7d)", c));
                     }
@@ -1476,14 +1578,18 @@ impl PriceEngine {
                     } else {
                         floor_ex
                     };
-                    let mut e = PriceEstimate::from_single(total_ex, note);
-                    if user_norm.socketable_value_ex > 0.0 && !item.is_ninja_candidate() {
-                        e.quick_sell_ex += user_norm.socketable_value_ex;
-                        e.fair_low_ex += user_norm.socketable_value_ex;
-                        e.list_price_ex += user_norm.socketable_value_ex;
-                        e.high_ex += user_norm.socketable_value_ex;
-                    }
-                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+                    let e = if item.is_ninja_candidate() {
+                        PriceEstimate::from_single(total_ex, note)
+                    } else {
+                        low_confidence_floor_estimate(total_ex, note)
+                    };
+                    let r = compute_recommendation_market(
+                        &e,
+                        mode,
+                        &self.thresholds,
+                        divine_in_ex,
+                        chaos_in_ex,
+                    );
                     return PriceResult {
                         item,
                         mode,
@@ -1512,6 +1618,7 @@ impl PriceEngine {
                         fallback_note: None,
                         used_offline_fallback: false,
                         floor_bracket: None,
+                        ask_comparison: None,
                         error: None,
                     };
                 }
@@ -1529,11 +1636,23 @@ impl PriceEngine {
                         stale_count: 0,
                         notes: vec![format!("Fallback to local KNN ({} neighbors)", n)],
                     };
-                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+                    let r = compute_recommendation_market(
+                        &e,
+                        mode,
+                        &self.thresholds,
+                        divine_in_ex,
+                        chaos_in_ex,
+                    );
                     (PriceSource::Knn, e, r)
                 } else {
                     let e = PriceEstimate::empty(0, err.to_string());
-                    let r = compute_recommendation_market(&e, mode, &self.thresholds, divine_in_ex, chaos_in_ex);
+                    let r = compute_recommendation_market(
+                        &e,
+                        mode,
+                        &self.thresholds,
+                        divine_in_ex,
+                        chaos_in_ex,
+                    );
                     (PriceSource::Trade, e, r)
                 };
 
@@ -1565,6 +1684,7 @@ impl PriceEngine {
                     fallback_note: None,
                     used_offline_fallback: false,
                     floor_bracket: None,
+                    ask_comparison: None,
                     error: Some(err.to_string()),
                 }
             }
@@ -1632,40 +1752,21 @@ impl PriceEngine {
         for (item_class, q) in targets {
             match self
                 .trade
-                .search_and_fetch(&self.league, q, 10, &ninja_snap)
+                .search_market(
+                    &self.league,
+                    q,
+                    10,
+                    false,
+                    &ninja_snap,
+                    Duration::from_secs(300),
+                )
                 .await
             {
-                Ok((_search, mut listings)) => {
+                Ok((fresh, mut listings, _)) => {
                     for l in &mut listings {
                         normalize_listing_price(l, &ninja_snap);
                     }
-                    let obs: Vec<Observation> = listings
-                        .into_iter()
-                        .filter_map(|l| {
-                            let price_ex = l
-                                .adjusted_price_ex
-                                .or(l.price_ex)
-                                .filter(|p| p.is_finite() && *p > 0.0)?;
-                            Some(Observation {
-                                league: self.league.clone(),
-                                item_class: (*item_class).to_string(),
-                                base_type: l.item_summary.type_line,
-                                rarity: l.item_summary.rarity,
-                                ilvl: l.item_summary.ilvl,
-                                stats: l.stat_values,
-                                price_ex,
-                                indexed: l.indexed,
-                                fetched_at: now,
-                                corrupted: l.item_summary.corrupted,
-                                name: (!l.item_summary.name.is_empty())
-                                    .then_some(l.item_summary.name),
-                            })
-                        })
-                        .collect();
-                    added_total += obs.len();
-                    if !obs.is_empty() {
-                        self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
-                    }
+                    added_total += self.record_fresh_asks(item_class, &listings, &fresh, now);
                 }
                 Err(e) => {
                     if added_total == 0 {
@@ -1718,10 +1819,83 @@ impl PriceEngine {
         search_ok && fetch_ok
     }
 
-    fn meta_context_for(&self, item: &ParsedItem, ninja_snap: &NinjaPrices) -> MetaWeightContext {
+    fn record_fresh_asks(
+        &self,
+        item_class: &str,
+        listings: &[Listing],
+        fresh_ids: &std::collections::HashSet<String>,
+        now: chrono::DateTime<Utc>,
+    ) -> usize {
+        let obs = listings
+            .iter()
+            .filter_map(|listing| {
+                let summary = &listing.item_summary;
+                if listing.listing_id.is_empty()
+                    || !fresh_ids.contains(&listing.listing_id)
+                    || summary.type_line.is_empty()
+                    || listing.stat_values.is_empty()
+                    || !listing
+                        .indexed
+                        .is_some_and(|at| at <= now && now - at <= chrono::Duration::days(14))
+                {
+                    return None;
+                }
+                let price_ex = listing.price_ex.filter(|p| p.is_finite() && *p > 0.0)?;
+                if crate::trade::is_junk_currency(&listing.currency) && price_ex <= 2.5 {
+                    return None;
+                }
+                let key = |value: &str| {
+                    crate::observations::fingerprint(
+                        format!("{}\0{}", self.league.to_ascii_lowercase(), value).as_bytes(),
+                    )
+                };
+                let seller = listing.account.trim().to_ascii_lowercase();
+                Some(Observation {
+                    listing_key: Some(key(&listing.listing_id)),
+                    seller_key: (!seller.is_empty()).then(|| key(&seller)),
+                    league: self.league.clone(),
+                    item_class: item_class.into(),
+                    base_type: summary.type_line.clone(),
+                    rarity: summary.rarity,
+                    ilvl: summary.ilvl,
+                    stats: listing.stat_values.clone(),
+                    price_ex,
+                    indexed: listing.indexed,
+                    fetched_at: now,
+                    corrupted: summary.corrupted,
+                    name: (summary.rarity == Rarity::Unique && !summary.name.is_empty())
+                        .then(|| summary.name.clone()),
+                })
+            })
+            .collect();
+        self.knn
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(obs)
+    }
+
+    fn meta_context_for(&self, item: &ParsedItem, _ninja_snap: &NinjaPrices) -> MetaWeightContext {
+        let ids = {
+            let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+            item.mods
+                .iter()
+                .flat_map(|m| stats.match_mod_all_prefer_explicit(m, &item.item_class, true))
+                .map(|(value, _, _)| value.id)
+                .collect()
+        };
         let knn = self.knn.read().unwrap_or_else(|e| e.into_inner());
-        let ct = knn.class_trend(&self.league, &item.item_class);
-        MetaWeightContext::from_sources(ninja_snap.build_meta.as_ref(), ct)
+        let stat_price_lift = knn.comparable_premiums(&self.league, item, &ids, Utc::now());
+        let (equipped_sample_count, equipped_stat_bonus) = self
+            .equipped
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .bonuses(&item.item_class);
+        MetaWeightContext {
+            stat_price_lift,
+            equipped_stat_bonus,
+            equipped_sample_count,
+            ..MetaWeightContext::default()
+        }
     }
 
     /// Politely harvests a single 10-listing Instant Buyout slice (yielding immediately to user activity).
@@ -1734,10 +1908,17 @@ impl PriceEngine {
         let ninja_snap = self.ninja.read().unwrap_or_else(|e| e.into_inner()).clone();
         match self
             .trade
-            .search_and_fetch(&self.league, &q, 10, &ninja_snap)
+            .search_market(
+                &self.league,
+                &q,
+                10,
+                false,
+                &ninja_snap,
+                Duration::from_secs(300),
+            )
             .await
         {
-            Ok((_search, mut listings)) => {
+            Ok((fresh, mut listings, _)) => {
                 let now = Utc::now();
                 for l in &mut listings {
                     normalize_listing_price(l, &ninja_snap);
@@ -1751,33 +1932,8 @@ impl PriceEngine {
                 } else {
                     Vec::new()
                 };
-                let obs: Vec<Observation> = listings
-                    .into_iter()
-                    .filter_map(|l| {
-                        let price_ex = l
-                            .adjusted_price_ex
-                            .or(l.price_ex)
-                            .filter(|p| p.is_finite() && *p > 0.0)?;
-                        Some(Observation {
-                            league: self.league.clone(),
-                            item_class: item_class.to_string(),
-                            base_type: l.item_summary.type_line,
-                            rarity: l.item_summary.rarity,
-                            ilvl: l.item_summary.ilvl,
-                            stats: l.stat_values,
-                            price_ex,
-                            indexed: l.indexed,
-                            fetched_at: now,
-                            corrupted: l.item_summary.corrupted,
-                            name: (!l.item_summary.name.is_empty()).then_some(l.item_summary.name),
-                        })
-                    })
-                    .collect();
-                let added = obs.len();
-                if !obs.is_empty() {
-                    self.knn.write().unwrap_or_else(|e| e.into_inner()).record(obs);
-                }
-                if !new_sales.is_empty() || (added > 0 && slice_idx % 3 == 0) {
+                let added = self.record_fresh_asks(item_class, &listings, &fresh, now);
+                if !new_sales.is_empty() || (added > 0 && slice_idx.is_multiple_of(3)) {
                     let obs_snap = self
                         .knn
                         .read()
@@ -1904,6 +2060,9 @@ pub fn extract_item_features(
             sv.push(("__es".to_string(), v));
         }
     }
+    if let Some(sp) = item.spirit {
+        sv.push(("__spirit".to_string(), item.q20_spirit().unwrap_or(sp)));
+    }
     if let Some(l) = item.ilvl {
         sv.push(("__ilvl".to_string(), l as f64));
     }
@@ -1972,7 +2131,17 @@ fn extract_first_num_str(s: &str) -> Option<f64> {
     buf.parse::<f64>().ok()
 }
 
-fn summarize_chase_stats(lines: &[String]) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+fn player_combat_line(lowercase: &str) -> bool {
+    !crate::stats::is_non_player_stat_line(lowercase)
+        || lowercase
+            .split_once(" to level of ")
+            .is_some_and(|(amount, _)| amount.trim().parse::<f64>().is_ok())
+}
+
+fn summarize_chase_stats(
+    lines: &[String],
+    player_only: bool,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
     // (skill_lvl, ms, spirit, rarity, speed, crit, chaos_res, ele_res, life, extra_proj)
     let mut skill_lvl: f64 = 0.0;
     let mut ms: f64 = 0.0;
@@ -1988,6 +2157,9 @@ fn summarize_chase_stats(lines: &[String]) -> (f64, f64, f64, f64, f64, f64, f64
     for raw in lines {
         for line in raw.lines() {
             let l = line.trim().to_ascii_lowercase();
+            if player_only && !player_combat_line(&l) {
+                continue;
+            }
             let Some(v) = extract_first_num_str(&l) else {
                 continue;
             };
@@ -2001,19 +2173,30 @@ fn summarize_chase_stats(lines: &[String]) -> (f64, f64, f64, f64, f64, f64, f64
                 rarity += v;
             } else if l.contains("increased attack speed") || l.contains("increased cast speed") {
                 speed += v;
-            } else if l.contains("critical") && (l.contains("chance") || l.contains("bonus") || l.contains("multiplier")) {
+            } else if l.contains("critical")
+                && (l.contains("chance") || l.contains("bonus") || l.contains("multiplier"))
+            {
                 crit += v;
             } else if l.contains("to all resistances") {
                 ele_res += v * 3.0;
                 chaos_res += v;
             } else if l.contains("to all elemental resistances") {
                 ele_res += v * 3.0;
-            } else if l.contains("to fire and cold") || l.contains("to fire and lightning") || l.contains("to cold and lightning") {
+            } else if l.contains("to fire and cold")
+                || l.contains("to fire and lightning")
+                || l.contains("to cold and lightning")
+            {
                 ele_res += v * 2.0;
-            } else if l.contains("to fire and chaos") || l.contains("to cold and chaos") || l.contains("to lightning and chaos") {
+            } else if l.contains("to fire and chaos")
+                || l.contains("to cold and chaos")
+                || l.contains("to lightning and chaos")
+            {
                 ele_res += v;
                 chaos_res += v;
-            } else if l.contains("to fire resistance") || l.contains("to cold resistance") || l.contains("to lightning resistance") {
+            } else if l.contains("to fire resistance")
+                || l.contains("to cold resistance")
+                || l.contains("to lightning resistance")
+            {
                 ele_res += v;
             } else if l.contains("to chaos resistance") {
                 chaos_res += v;
@@ -2024,11 +2207,152 @@ fn summarize_chase_stats(lines: &[String]) -> (f64, f64, f64, f64, f64, f64, f64
             }
         }
     }
-    (skill_lvl, ms, spirit, rarity, speed, crit, chaos_res, ele_res, life, proj)
+    (
+        skill_lvl, ms, spirit, rarity, speed, crit, chaos_res, ele_res, life, proj,
+    )
 }
 
-/// Post-fetch comparable similarity scorer (0 extra API calls).
-/// Down-weights listings that carry extra chase mods or far stronger DPS/Def/Res rolls.
+fn chase_profile(lines: &[String]) -> HashMap<String, f64> {
+    let mut profile = HashMap::new();
+    for line in lines.iter().flat_map(|text| text.lines()) {
+        let low = line.to_ascii_lowercase();
+        if !player_combat_line(&low) {
+            continue;
+        }
+        let Some(value) = crate::ml::first_number_pub(&low).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let family = if let Some((_, skill)) = low.split_once("to level of ") {
+            format!("skill:{skill}")
+        } else if low.contains("increased attack speed") {
+            "attack speed".into()
+        } else if low.contains("increased cast speed") {
+            "cast speed".into()
+        } else if low.contains("critical")
+            && (low.contains("chance") || low.contains("bonus") || low.contains("multiplier"))
+        {
+            let scope = if low.contains("attack") {
+                "attack"
+            } else if low.contains("spell") {
+                "spell"
+            } else {
+                "global"
+            };
+            let stat = if low.contains("chance") {
+                "chance"
+            } else {
+                "damage"
+            };
+            format!("{scope} crit {stat}")
+        } else if low.contains("increased spell damage") {
+            "spell damage".into()
+        } else if low.contains("elemental damage with attacks") {
+            "attack elemental damage".into()
+        } else if low.contains("damage to attacks") && low.starts_with("adds ") {
+            let Some(element) = ["physical", "fire", "cold", "lightning", "chaos"]
+                .into_iter()
+                .find(|element| low.contains(element))
+            else {
+                continue;
+            };
+            format!("attack {element} damage")
+        } else {
+            continue;
+        };
+        // A family is counted once even when it occurs in multiple affixes.
+        profile
+            .entry(family)
+            .and_modify(|roll: &mut f64| *roll = roll.max(value))
+            .or_insert(value);
+    }
+    profile
+}
+
+fn build_compatibility(
+    item: &ParsedItem,
+    market_lines: &[String],
+    comparable_dps: bool,
+) -> Option<(f64, &'static str)> {
+    let class = item.item_class.to_ascii_lowercase();
+    let eligible = item.rarity == Rarity::Rare
+        && (item.is_weapon_class() || class.contains("ring") || class.contains("amulet"));
+    if !eligible {
+        return None;
+    }
+    let user_lines: Vec<_> = item
+        .mods
+        .iter()
+        .filter(|m| !matches!(m.kind, ModKind::Rune | ModKind::Enchant))
+        .map(|m| m.text.clone())
+        .collect();
+    let mut user = chase_profile(&user_lines);
+    let mut market = chase_profile(market_lines);
+    if comparable_dps {
+        // Local attack speed is already included in the weapon DPS comparison.
+        user.remove("attack speed");
+        market.remove("attack speed");
+    }
+    if user.is_empty() {
+        return None;
+    }
+    let archetype = detect_item_archetype(item);
+    let (aligned, opposing) = market_lines
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter(|text| player_combat_line(&text.to_ascii_lowercase()))
+        .filter_map(mod_offensive_side)
+        .fold((0, 0), |(aligned, opposing), side| {
+            if side == archetype {
+                (aligned + 1, opposing)
+            } else {
+                (aligned, opposing + 1)
+            }
+        });
+    let opposite = archetype != ItemArchetype::Generic && opposing > aligned;
+    let distance = user
+        .iter()
+        .map(|(key, value)| {
+            market.get(key).map_or(1.0, |other| {
+                let relative = (other - value).abs() / value.max(*other);
+                ((relative - 0.25) / 0.75).max(0.0)
+            })
+        })
+        .sum::<f64>()
+        / user.len() as f64;
+    let missing_fit = 0.40 * distance;
+    let extra_skill = market
+        .keys()
+        .any(|key| key.starts_with("skill:") && !user.contains_key(key));
+    let extra_fit: f64 = if opposite || extra_skill { 0.25 } else { 0.0 };
+    let penalty = missing_fit.max(extra_fit);
+    Some((
+        penalty,
+        if opposite {
+            "Different build"
+        } else {
+            "Different chase rolls"
+        },
+    ))
+}
+
+fn weapon_damage_mix(user: &ParsedItem, listing: &Listing) -> Option<(f64, &'static str)> {
+    if user.rarity != Rarity::Rare || detect_item_archetype(user) != ItemArchetype::Attack {
+        return None;
+    }
+    let weapon = user.weapon_props.as_ref()?;
+    let user_dps = weapon.dps().filter(|dps| *dps >= 40.0)?;
+    let market_dps = listing.item_summary.dps.filter(|dps| *dps >= 40.0)?;
+    let market_pdps = listing
+        .item_summary
+        .pdps
+        .or_else(|| (listing.item_summary.edps? >= market_dps * 0.98).then_some(0.0))?;
+    let physical_share = (weapon.pdps().unwrap_or(0.0) / user_dps).clamp(0.0, 1.0);
+    let market_physical_share = (market_pdps / market_dps).clamp(0.0, 1.0);
+    let distance = (physical_share - market_physical_share).abs();
+    Some((((distance - 0.20) * 0.45).max(0.0), "Different damage mix"))
+}
+
+/// Down-weights listings with materially different builds, chase affixes, or gear stats.
 pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, Option<String>) {
     let user_lines: Vec<String> = user.mods.iter().map(|m| m.text.clone()).collect();
     let s = &listing.item_summary;
@@ -2046,16 +2370,33 @@ pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, O
             .collect()
     };
 
+    let rare = user.rarity == Rarity::Rare;
     let (u_sk, u_ms, u_sp, u_iir, u_spd, u_cr, u_ch, u_el, u_li, u_pr) =
-        summarize_chase_stats(&user_lines);
+        summarize_chase_stats(&user_lines, rare);
     let (m_sk, m_ms, m_sp, m_iir, m_spd, m_cr, m_ch, m_el, m_li, m_pr) =
-        summarize_chase_stats(&mkt_lines);
+        summarize_chase_stats(&mkt_lines, rare);
 
     let mut penalty = 0.0_f64;
     let mut tags: Vec<String> = Vec::new();
     let is_boots = user.item_class.to_ascii_lowercase().contains("boot");
+    let user_dps = user.weapon_props.as_ref().and_then(|weapon| weapon.dps());
+    let comparable_dps = rare
+        && detect_item_archetype(user) == ItemArchetype::Attack
+        && user_dps.is_some_and(|dps| dps >= 40.0)
+        && s.dps.is_some();
+    let build = build_compatibility(user, &mkt_lines, comparable_dps);
+    let build_fit = build
+        .into_iter()
+        .chain(weapon_damage_mix(user, listing))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((distance, label)) = build_fit {
+        if distance >= 0.05 {
+            penalty += distance;
+            tags.push(label.into());
+        }
+    }
 
-    if m_sk > u_sk + 0.5 {
+    if build.is_none() && m_sk > u_sk + 0.5 {
         penalty += 0.30;
         tags.push(format!("+{} Skills", (m_sk - u_sk).round() as i32));
     }
@@ -2075,11 +2416,11 @@ pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, O
         penalty += 0.35;
         tags.push("+Proj".to_string());
     }
-    if m_spd >= u_spd + 10.0 {
+    if build.is_none() && !comparable_dps && m_spd >= u_spd + 10.0 {
         penalty += 0.20;
         tags.push("+Speed".to_string());
     }
-    if m_cr >= u_cr + 15.0 {
+    if build.is_none() && m_cr >= u_cr + 15.0 {
         penalty += 0.18;
         tags.push("+Crit".to_string());
     }
@@ -2088,10 +2429,7 @@ pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, O
         tags.push(format!("+{}% Chaos", (m_ch - u_ch).round() as i32));
     }
 
-    if let (Some(u_dps), Some(m_dps)) = (
-        user.weapon_props.as_ref().and_then(|w| w.dps()),
-        s.dps,
-    ) {
+    if let (Some(u_dps), Some(m_dps)) = (user_dps, s.dps) {
         if u_dps >= 40.0 {
             let ratio = (m_dps - u_dps) / u_dps;
             if ratio > 0.25 {
@@ -2129,7 +2467,8 @@ pub fn score_listing_similarity(user: &ParsedItem, listing: &Listing) -> (f64, O
     }
 
     let sim = (1.0 - penalty).clamp(0.15, 1.0);
-    let summary = (!tags.is_empty()).then(|| tags.into_iter().take(2).collect::<Vec<_>>().join(", "));
+    let summary =
+        (!tags.is_empty()).then(|| tags.into_iter().take(2).collect::<Vec<_>>().join(", "));
     (sim, summary)
 }
 
@@ -2145,117 +2484,66 @@ pub fn rarity_label(r: Rarity) -> &'static str {
     }
 }
 
-fn sum_listing_attr(listing: &Listing, target: &str) -> f64 {
-    let mut total = 0.0;
-    for line in &listing.item_summary.mods {
-        let low = line.to_ascii_lowercase();
-        let val = crate::ml::first_number_pub(line).unwrap_or(0.0);
-        if val <= 0.0 {
-            continue;
-        }
-        if low.contains("to all attributes") {
-            total += if target == "all" { val * 3.0 } else { val };
-        } else if (target == "all" || target == "str") && low.contains("to strength") {
-            total += val;
-        } else if (target == "all" || target == "dex") && low.contains("to dexterity") {
-            total += val;
-        } else if (target == "all" || target == "int") && low.contains("to intelligence") {
-            total += val;
-        }
-    }
-    total
-}
-
 /// Checks whether a cached `Listing` satisfies a single UI `FilterRow` (including hybrid extras).
 pub fn listing_matches_filter(listing: &Listing, row: &FilterRow) -> bool {
     if !row.enabled {
         return true;
     }
-    let primary_label = row.label.lines().next().unwrap_or(&row.label);
-    if !listing_matches_stat(listing, &row.stat_id, primary_label, row.min, row.max) {
+    let (min, max) = row.trade_bounds();
+    let allows_presence = row.option.is_none();
+    let primary_ok = listing_matches_stat(listing, &row.stat_id, min, max, allows_presence)
+        || row
+            .alt_ids
+            .iter()
+            .any(|aid| listing_matches_stat(listing, aid, min, max, allows_presence));
+    if !primary_ok {
         return false;
     }
     row.extra_stats
         .iter()
-        .all(|es| listing_matches_stat(listing, &es.stat_id, &es.label, es.min, es.max))
+        .all(|es| listing_matches_stat(listing, &es.stat_id, es.min, es.max, true))
 }
 
 fn listing_matches_stat(
     listing: &Listing,
     sid: &str,
-    label: &str,
     min: Option<f64>,
     max: Option<f64>,
+    allows_presence: bool,
 ) -> bool {
-    let val_opt: Option<f64> = if let Some((_, v)) =
-        listing.stat_values.iter().find(|(k, _)| k == sid)
-    {
+    let val_opt: Option<f64> = if sid == "__spirit" {
+        listing.item_summary.spirit.or_else(|| {
+            listing
+                .stat_values
+                .iter()
+                .find(|(k, _)| k == "__spirit")
+                .map(|(_, v)| *v)
+        })
+    } else if let Some((_, v)) = listing.stat_values.iter().find(|(k, _)| k == sid) {
         Some(*v)
-    } else if sid == "pseudo.pseudo_total_elemental_resistance" {
-        listing
-            .stat_values
-            .iter()
-            .find(|(k, _)| k == "__ele_res")
-            .map(|(_, v)| *v)
-            .filter(|&v| v > 0.0)
-    } else if sid == "pseudo.pseudo_total_chaos_resistance" {
-        listing
-            .stat_values
-            .iter()
-            .find(|(k, _)| k == "__chaos_res")
-            .map(|(_, v)| *v)
-            .filter(|&v| v > 0.0)
-    } else if sid == "pseudo.pseudo_total_life" {
-        listing
-            .stat_values
-            .iter()
-            .find(|(k, _)| k == "__life")
-            .map(|(_, v)| *v)
-            .filter(|&v| v > 0.0)
-    } else if sid.contains("pseudo_total_attributes") {
-        let v = sum_listing_attr(listing, "all");
-        (v > 0.0).then_some(v)
-    } else if sid.contains("pseudo_total_strength") {
-        let v = sum_listing_attr(listing, "str");
-        (v > 0.0).then_some(v)
-    } else if sid.contains("pseudo_total_dexterity") {
-        let v = sum_listing_attr(listing, "dex");
-        (v > 0.0).then_some(v)
-    } else if sid.contains("pseudo_total_intelligence") {
-        let v = sum_listing_attr(listing, "int");
-        (v > 0.0).then_some(v)
     } else {
-        let suffix = sid.split_once('.').map(|(_, r)| r).unwrap_or(sid);
-        listing
-            .stat_values
-            .iter()
-            .find(|(k, _)| k.split_once('.').map(|(_, r)| r).unwrap_or(k) == suffix)
-            .map(|(_, v)| *v)
-            .or_else(|| {
-                let low = label.to_ascii_lowercase();
-                let canon = if low.contains("movement speed") {
-                    Some("__ms")
-                } else if low.contains("to level of ") {
-                    Some("__skills")
-                } else if low.contains("to spirit") {
-                    Some("__spirit")
-                } else if low.contains("maximum life") {
-                    Some("__life")
-                } else {
-                    None
-                }?;
-                listing
-                    .stat_values
-                    .iter()
-                    .find(|(k, _)| k == canon)
-                    .map(|(_, v)| *v)
-                    .filter(|&v| v > 0.0)
-            })
-            .or_else(|| mod_text_fallback_value(listing, label))
+        None
     };
 
-    let Some(val) = val_opt else {
-        return false;
+    let exact_presence = || listing.stat_ids.iter().any(|id| id == sid);
+    let val_opt = val_opt.or_else(|| {
+        let suffix = sid.strip_prefix("explicit.")?;
+        if !allows_presence || suffix.contains('|') || exact_presence() {
+            return None;
+        }
+
+        // Wearable queries can represent these affixes by their explicit ID.
+        // A single trusted roll can stand in for that ID when no exact stat exists.
+        let mut values = listing.stat_values.iter().filter_map(|(id, value)| {
+            let (category, id_suffix) = id.split_once('.')?;
+            (id_suffix == suffix && matches!(category, "fractured" | "crafted" | "desecrated"))
+                .then_some(*value)
+        });
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    });
+    let Some(val) = val_opt.filter(|v| v.is_finite()) else {
+        return allows_presence && min.is_none() && max.is_none() && exact_presence();
     };
     if let Some(min_v) = min {
         if val + 1e-6 < min_v {
@@ -2268,58 +2556,6 @@ fn listing_matches_stat(
         }
     }
     true
-}
-
-fn line_avg_value(line: &str) -> Option<f64> {
-    let mut nums: Vec<f64> = Vec::new();
-    let mut buf = String::new();
-    for ch in line.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            buf.push(ch);
-        } else if !buf.is_empty() {
-            if let Ok(v) = buf.parse::<f64>() {
-                nums.push(v);
-            }
-            buf.clear();
-        }
-    }
-    if !buf.is_empty() {
-        if let Ok(v) = buf.parse::<f64>() {
-            nums.push(v);
-        }
-    }
-    match nums.as_slice() {
-        [] => None,
-        [a] => Some(*a),
-        [a, b, ..] => Some((a + b) / 2.0),
-    }
-}
-
-fn mod_text_fallback_value(listing: &Listing, label: &str) -> Option<f64> {
-    let target = label.to_ascii_lowercase();
-    for line in &listing.item_summary.mods {
-        let low = line.to_ascii_lowercase();
-        let matches = if target.contains("adds ") && target.contains("damage to attacks") {
-            let same_elem = ["physical", "cold", "fire", "lightning", "chaos"]
-                .iter()
-                .any(|el| target.contains(el) && low.contains(el));
-            same_elem && low.contains("adds ") && low.contains("damage to attacks")
-        } else if target.contains("increased cast speed") {
-            low.contains("increased cast speed")
-        } else if target.contains("increased attack speed") {
-            low.contains("increased attack speed")
-        } else if target.contains("rarity of items found") {
-            low.contains("rarity of items found")
-        } else {
-            false
-        };
-        if matches {
-            if let Some(v) = line_avg_value(line) {
-                return Some(v);
-            }
-        }
-    }
-    None
 }
 
 /// Returns true if any filter enabled in `live` was disabled, given a lower `min`,
@@ -2335,15 +2571,17 @@ pub fn filters_loosened_vs_live(live: &[FilterRow], current: &[FilterRow]) -> bo
         if !cf.enabled {
             return true;
         }
-        if let Some(lmin) = lf.min {
-            match cf.min {
+        let (live_min, live_max) = lf.trade_bounds();
+        let (current_min, current_max) = cf.trade_bounds();
+        if let Some(lmin) = live_min {
+            match current_min {
                 Some(cmin) if cmin + 1e-6 < lmin => return true,
                 None => return true,
                 _ => {}
             }
         }
-        if let Some(lmax) = lf.max {
-            match cf.max {
+        if let Some(lmax) = live_max {
+            match current_max {
                 Some(cmax) if cmax - 1e-6 > lmax => return true,
                 None => return true,
                 _ => {}
@@ -2351,6 +2589,53 @@ pub fn filters_loosened_vs_live(live: &[FilterRow], current: &[FilterRow]) -> bo
         }
     }
     false
+}
+
+fn should_apply_velocity(route: ItemRoute) -> bool {
+    route != ItemRoute::WearableRare
+}
+
+fn low_confidence_floor_estimate(floor_ex: f64, note: String) -> PriceEstimate {
+    PriceEstimate {
+        quick_sell_ex: (floor_ex * 0.90).max(0.1),
+        fair_low_ex: floor_ex * 0.85,
+        list_price_ex: floor_ex,
+        high_ex: floor_ex * 1.25,
+        n_raw: 1,
+        n_used: 1,
+        confidence: Confidence::Low,
+        confidence_pct: 30,
+        stale_count: 0,
+        notes: vec![note],
+    }
+}
+
+fn filter_junk_currency_listings(listings: &[Listing]) -> (Vec<&Listing>, usize) {
+    let real_cnt = listings
+        .iter()
+        .filter(|l| {
+            !crate::trade::is_junk_currency(&l.currency)
+                && l.adjusted_price_ex
+                    .or(l.price_ex)
+                    .is_some_and(|p| p.is_finite() && p > 0.0)
+        })
+        .count();
+    if real_cnt < 3 {
+        return (listings.iter().collect(), 0);
+    }
+    let mut kept = Vec::with_capacity(listings.len());
+    let mut dropped = 0usize;
+    for l in listings {
+        let p = l.adjusted_price_ex.or(l.price_ex);
+        let is_junk_low = crate::trade::is_junk_currency(&l.currency)
+            && p.is_some_and(|v| v.is_finite() && v <= 2.5);
+        if is_junk_low {
+            dropped += 1;
+        } else {
+            kept.push(l);
+        }
+    }
+    (kept, dropped)
 }
 
 /// Filters a fetched `Listing` pool locally by buyout flag and all enabled UI filters.

@@ -6,6 +6,7 @@ mod capture;
 mod config;
 mod hotkey;
 mod icons;
+mod session_secret;
 mod theme;
 mod tray;
 mod win;
@@ -53,7 +54,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() {
-    let config = AppConfig::load_or_create();
+    let (config, config_warning) = AppConfig::load_or_create();
     win::set_overlay_size_logical(
         config.overlay_width.round() as i32,
         config.overlay_height.round() as i32,
@@ -67,7 +68,7 @@ fn main() {
         .expect("Failed to start tokio runtime");
     let rt_handle = runtime.handle().clone();
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<_> = config_warning.into_iter().collect();
     let hotkey_manager = match GlobalHotKeyManager::new() {
         Ok(m) => Some(m),
         Err(e) => {
@@ -77,9 +78,16 @@ fn main() {
     };
 
     let price_hk_id = register_hk(&hotkey_manager, &config.hotkey, &mut warnings);
-    let toggle_overlay_hk_id =
-        register_hk(&hotkey_manager, &config.toggle_overlay_hotkey, &mut warnings);
-    let capture_hk_id = register_hk(&hotkey_manager, &config.capture_toggle_hotkey, &mut warnings);
+    let toggle_overlay_hk_id = register_hk(
+        &hotkey_manager,
+        &config.toggle_overlay_hotkey,
+        &mut warnings,
+    );
+    let capture_hk_id = register_hk(
+        &hotkey_manager,
+        &config.capture_toggle_hotkey,
+        &mut warnings,
+    );
 
     let startup_warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
     let hwnd = Arc::new(AtomicIsize::new(0));
@@ -92,7 +100,7 @@ fn main() {
     let data_dir = app_data_dir();
     let cache_dir = data_dir.join("cache");
     let obs_path = data_dir.join("data").join("observations.jsonl");
-    let poesessid_opt = (!config.poesessid.trim().is_empty()).then(|| config.poesessid.trim().to_string());
+    let poesessid_opt = config.session().map(str::to_owned);
     let trade = Arc::new(
         TradeClient::with_options(Some(cache_dir.clone()), poesessid_opt)
             .expect("Failed to initialize HTTP client"),
@@ -207,7 +215,10 @@ fn main() {
                         }
                     }
                     let result = eng.check(job.item, SearchMode::Standard, None).await;
-                    let _ = worker_tx.send(AppEvent::SessionPriced { id: job.id, result });
+                    let _ = worker_tx.send(AppEvent::SessionPriced {
+                        id: job.id,
+                        result: Box::new(result),
+                    });
                     worker_ctx.request_repaint();
                 }
             });

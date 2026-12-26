@@ -1,4 +1,6 @@
-use crate::item::{AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps};
+use crate::item::{
+    AffixType, ArmourProps, ItemMod, ModKind, ParsedItem, Rarity, Requirements, WeaponProps,
+};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use thiserror::Error;
@@ -28,12 +30,45 @@ static RE_SUFFIX_TAG: Lazy<Regex> = Lazy::new(|| {
 static RE_QUALITY: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"Quality(?:\s*\(([^)]+)\))?:\s*\+?(\d+)%").unwrap());
 static RE_ILVL: Lazy<Regex> = Lazy::new(|| Regex::new(r"Item Level:\s*(\d+)").unwrap());
-static RE_STACK: Lazy<Regex> = Lazy::new(|| Regex::new(r"Stack Size:\s*([\d,\.]+)\s*/\s*([\d,\.]+)").unwrap());
+static RE_STACK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"Stack Size:\s*([\d,\.]+)\s*/\s*([\d,\.]+)").unwrap());
 static RE_LEVEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^Level:\s*(\d+)").unwrap());
 static RE_MAP_TIER: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:Waystone|Map)\s+Tier:\s*(\d+)").unwrap());
 static RE_UNIDENTIFIED: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^Unidentified(?:\s*\(Tier\s*(\d+)\))?$").unwrap());
+static RE_WAYSTONE_TIER_BASE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)Waystone\s*\(Tier\s*(\d+)\)").unwrap());
+static RE_UNCUT_GEM_BASE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^(Uncut\s+(?:Skill|Spirit|Support)\s+Gem)\s*\(Level\s*(\d+)\)$").unwrap()
+});
+static RE_UNSCALABLE_SUFFIX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\s*[—–-]\s*unscalable\s+value\b|\s*\(unscalable\s+value\)|\s*\(\.\.\.\)|\s*\(\)",
+    )
+    .unwrap()
+});
+
+/// Strips commas placed strictly between ASCII digits (e.g. `414-1,043` -> `414-1043`).
+fn strip_number_commas(s: &str) -> String {
+    if !s.contains(',') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.char_indices() {
+        if ch == ','
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Strips PoE2 bracket markup like `[Physical|Physical]` or `[Hit]` and collapses whitespace.
 pub fn strip_markup(s: &str) -> String {
@@ -48,7 +83,10 @@ pub fn parse_item_text(raw: &str) -> Result<ParsedItem, ParseError> {
 }
 
 /// Parses item clipboard text, optionally using known base-type names to disambiguate Magic items.
-pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<ParsedItem, ParseError> {
+pub fn parse_item_text_with_bases(
+    raw: &str,
+    known_bases: &[String],
+) -> Result<ParsedItem, ParseError> {
     let normalized = raw
         .trim_start_matches('\u{feff}')
         .replace('\u{200b}', "")
@@ -81,6 +119,30 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         return Err(ParseError::Empty);
     }
 
+    // Strip PoE 2 "You cannot use this item. Its stats will be ignored" warning header.
+    if let Some(first_mut) = sections.first_mut() {
+        first_mut.retain(|l| {
+            !l.to_ascii_lowercase()
+                .starts_with("you cannot use this item")
+        });
+    }
+    while sections.first().is_some_and(|s| s.is_empty()) {
+        sections.remove(0);
+    }
+    if sections.len() >= 2
+        && !sections[0]
+            .iter()
+            .any(|l| l.starts_with("Item Class:") || l.starts_with("Rarity:"))
+        && sections[1]
+            .iter()
+            .any(|l| l.starts_with("Item Class:") || l.starts_with("Rarity:"))
+    {
+        sections.remove(0);
+    }
+    if sections.is_empty() {
+        return Err(ParseError::Empty);
+    }
+
     let first = &sections[0];
     let has_header = first.iter().any(|l| l.starts_with("Item Class:"))
         || first.iter().any(|l| l.starts_with("Rarity:"));
@@ -109,6 +171,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     let mut catalyst_type = None;
     let mut sockets = 0u32;
     let mut corrupted = false;
+    let mut twice_corrupted = false;
     let mut unidentified = false;
     let mut unidentified_tier = None;
     let mut mirrored = false;
@@ -116,6 +179,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
     let mut is_fractured = false;
     let mut stack_size = None;
     let mut gem_level = None;
+    let mut spirit = None;
     let mut map_tier = None;
     let mut area_level = None;
     let mut map_iir = None;
@@ -173,11 +237,14 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     .map(|(t, _)| t.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let kind = lines
-                    .iter()
-                    .find_map(|(_, k)| *k)
-                    .unwrap_or(h.kind);
-                out.push(build_mod(&joined_raw, kind, h.affix, h.tier, h.name.clone()));
+                let kind = lines.iter().find_map(|(_, k)| *k).unwrap_or(h.kind);
+                out.push(build_mod(
+                    &joined_raw,
+                    kind,
+                    h.affix,
+                    h.tier,
+                    h.name.clone(),
+                ));
             } else {
                 for (t, k_opt) in lines.iter() {
                     let kind = k_opt.unwrap_or(if rarity == Rarity::Unique {
@@ -192,7 +259,22 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         };
 
         // Check if this section is purely flavour text (no header, no tags, looks like prose after mods/corrupted/unid).
-        if !has_advanced_headers && is_probable_flavour_section(sec, &rarity, corrupted, seen_ilvl_or_props, !mods.is_empty()) {
+        if has_advanced_headers {
+            if is_advanced_unique_flavour_section(
+                sec,
+                &rarity,
+                seen_ilvl_or_props,
+                !mods.is_empty(),
+            ) {
+                continue;
+            }
+        } else if is_probable_flavour_section(
+            sec,
+            &rarity,
+            corrupted,
+            seen_ilvl_or_props,
+            !mods.is_empty(),
+        ) {
             section_is_flavour = true;
         }
 
@@ -200,7 +282,14 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
             continue;
         }
 
+        let mut in_paren_block = false;
         for line in sec {
+            if in_paren_block {
+                if line.trim_end().ends_with(')') {
+                    in_paren_block = false;
+                }
+                continue;
+            }
             if line.starts_with('{') && line.ends_with('}') {
                 flush_pending(&active_header, &mut pending_lines, &mut mods);
                 active_header = parse_mod_header(line);
@@ -223,6 +312,19 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
             // Status flags.
             match line.as_str() {
                 "Corrupted" => {
+                    flush_pending(&active_header, &mut pending_lines, &mut mods);
+                    corrupted = true;
+                    section_had_props = true;
+                    continue;
+                }
+                "Twice Corrupted" => {
+                    flush_pending(&active_header, &mut pending_lines, &mut mods);
+                    corrupted = true;
+                    twice_corrupted = true;
+                    section_had_props = true;
+                    continue;
+                }
+                "Unmodifiable" => {
                     flush_pending(&active_header, &mut pending_lines, &mut mods);
                     corrupted = true;
                     section_had_props = true;
@@ -259,6 +361,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     &mut sockets,
                     &mut stack_size,
                     &mut gem_level,
+                    &mut spirit,
                     &mut map_tier,
                     &mut area_level,
                     &mut map_iir,
@@ -266,6 +369,8 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                     &mut weapon,
                     &mut armour,
                     &rarity,
+                    &item_class,
+                    &base_type,
                 )
             {
                 section_had_props = true;
@@ -294,9 +399,13 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
                 continue;
             }
 
-            // Skip pure parenthetical reminder lines from Ctrl+Alt+C payloads.
+            // Skip pure parenthetical reminder lines (single- or multi-line) from Ctrl+Alt+C payloads.
             let sl_trim = stripped_line.trim();
-            if sl_trim.starts_with('(') && sl_trim.ends_with(')') && sl_trim.len() > 2 {
+            if sl_trim.starts_with('(') {
+                if sl_trim.ends_with(')') && sl_trim.len() > 2 {
+                    continue;
+                }
+                in_paren_block = true;
                 continue;
             }
             if !stripped_line.is_empty() {
@@ -336,6 +445,17 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
             }
         }
     }
+    if map_tier.is_none() && item_class.to_ascii_lowercase().contains("waystone") {
+        if let Some(cap) = RE_WAYSTONE_TIER_BASE.captures(&clean_base) {
+            map_tier = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
+        }
+    }
+    if let Some(cap) = RE_UNCUT_GEM_BASE.captures(&clean_base) {
+        if gem_level.is_none() {
+            gem_level = cap.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
+        }
+        clean_base = cap.get(1).unwrap().as_str().trim().to_string();
+    }
 
     Ok(ParsedItem {
         item_class,
@@ -347,6 +467,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         catalyst_type,
         sockets,
         corrupted,
+        twice_corrupted,
         unidentified,
         unidentified_tier,
         mirrored,
@@ -356,6 +477,7 @@ pub fn parse_item_text_with_bases(raw: &str, known_bases: &[String]) -> Result<P
         open_suffixes,
         stack_size,
         gem_level,
+        spirit,
         map_tier,
         area_level,
         map_iir,
@@ -373,9 +495,7 @@ fn compute_open_affixes(rarity: Rarity, item_class: &str, mods: &[ItemMod]) -> (
     let max_per_side: u8 = match rarity {
         Rarity::Magic => 1,
         Rarity::Rare => {
-            if low_cls.contains("jewel")
-                || low_cls.contains("tablet")
-                || low_cls.contains("relic")
+            if low_cls.contains("jewel") || low_cls.contains("tablet") || low_cls.contains("relic")
             {
                 2
             } else {
@@ -462,14 +582,13 @@ fn find_longest_base<'a>(magic_line: &str, known_bases: &'a [String]) -> Option<
         }
         let b_low = b.to_ascii_lowercase();
         if let Some(pos) = lower.find(&b_low) {
-            let start_ok = pos == 0 || !magic_line[..pos].ends_with(|c: char| c.is_ascii_alphanumeric());
+            let start_ok =
+                pos == 0 || !magic_line[..pos].ends_with(|c: char| c.is_ascii_alphanumeric());
             let end = pos + b_low.len();
             let end_ok = end == lower.len()
                 || !magic_line[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
-            if start_ok && end_ok {
-                if best.map(|prev| b.len() > prev.len()).unwrap_or(true) {
-                    best = Some(b);
-                }
+            if start_ok && end_ok && best.is_none_or(|prev| b.len() > prev.len()) {
+                best = Some(b);
             }
         }
     }
@@ -484,19 +603,12 @@ struct ModHeader {
 }
 
 fn parse_mod_header(line: &str) -> Option<ModHeader> {
-    let inner = line
-        .trim_start_matches('{')
-        .trim_end_matches('}')
-        .trim();
+    let inner = line.trim_start_matches('{').trim_end_matches('}').trim();
     if inner.is_empty() {
         return None;
     }
 
-    let left = inner
-        .split(['—', '–'])
-        .next()
-        .unwrap_or(inner)
-        .trim();
+    let left = inner.split(['—', '–']).next().unwrap_or(inner).trim();
     let low = left.to_ascii_lowercase();
 
     let kind = if low.contains("implicit") {
@@ -507,7 +619,7 @@ fn parse_mod_header(line: &str) -> Option<ModHeader> {
         ModKind::Desecrated
     } else if low.contains("rune") || low.contains("augment") {
         ModKind::Rune
-    } else if low.contains("enchant") {
+    } else if low.contains("enchant") || low.contains("enhancement") {
         ModKind::Enchant
     } else if low.contains("crafted") {
         ModKind::Crafted
@@ -576,29 +688,29 @@ fn build_mod(
     tier: Option<u8>,
     mod_name: Option<String>,
 ) -> ItemMod {
+    let raw_no_commas = strip_number_commas(raw_text);
     let mut ranges = Vec::new();
     let mut cleaned = String::new();
     let mut last = 0usize;
 
-    for cap in RE_INLINE_RANGE.captures_iter(raw_text) {
+    for cap in RE_INLINE_RANGE.captures_iter(&raw_no_commas) {
         let m = cap.get(0).unwrap();
-        cleaned.push_str(&raw_text[last..m.start()]);
+        cleaned.push_str(&raw_no_commas[last..m.start()]);
         let val = cap.get(1).unwrap().as_str();
         cleaned.push_str(val);
         if let (Ok(lo), Ok(hi)) = (
             cap.get(2).unwrap().as_str().parse::<f64>(),
             cap.get(3).unwrap().as_str().parse::<f64>(),
         ) {
-            ranges.push((lo, hi));
+            ranges.push((lo.min(hi), lo.max(hi)));
         }
         last = m.end();
     }
-    cleaned.push_str(&raw_text[last..]);
+    cleaned.push_str(&raw_no_commas[last..]);
 
-    // Remove stray `(unscalable value)` or similar parenthetical markers from values? Keep mod text clean.
-    let text = cleaned
-        .replace(" (unscalable value)", "")
-        .replace("(unscalable value)", "")
+    // Remove stray `(unscalable value)`, ` — Unscalable Value`, `()`, and `(...)` markers.
+    let text = RE_UNSCALABLE_SUFFIX
+        .replace_all(&cleaned, "")
         .trim()
         .to_string();
     let values: Vec<f64> = RE_NUMBER
@@ -625,21 +737,30 @@ fn parse_requirements(sec: &[String], req: &mut Requirements) {
                 let low = p.to_ascii_lowercase();
                 if low.starts_with("level") {
                     req.level = parse_first_u32(p).or(req.level);
-                } else if low.ends_with("str") {
+                } else if low.ends_with("strength") || low.ends_with("str") {
                     req.str_req = parse_first_u32(p).or(req.str_req);
-                } else if low.ends_with("dex") {
+                } else if low.ends_with("dexterity") || low.ends_with("dex") {
                     req.dex_req = parse_first_u32(p).or(req.dex_req);
-                } else if low.ends_with("int") {
+                } else if low.ends_with("intelligence") || low.ends_with("int") {
                     req.int_req = parse_first_u32(p).or(req.int_req);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("Level:") {
             req.level = parse_first_u32(rest);
-        } else if let Some(rest) = line.strip_prefix("Str:") {
+        } else if let Some(rest) = line
+            .strip_prefix("Strength:")
+            .or_else(|| line.strip_prefix("Str:"))
+        {
             req.str_req = parse_first_u32(rest);
-        } else if let Some(rest) = line.strip_prefix("Dex:") {
+        } else if let Some(rest) = line
+            .strip_prefix("Dexterity:")
+            .or_else(|| line.strip_prefix("Dex:"))
+        {
             req.dex_req = parse_first_u32(rest);
-        } else if let Some(rest) = line.strip_prefix("Int:") {
+        } else if let Some(rest) = line
+            .strip_prefix("Intelligence:")
+            .or_else(|| line.strip_prefix("Int:"))
+        {
             req.int_req = parse_first_u32(rest);
         }
     }
@@ -656,8 +777,9 @@ fn parse_first_u32(s: &str) -> Option<u32> {
 }
 
 fn parse_first_f64(s: &str) -> Option<f64> {
+    let clean = strip_number_commas(s);
     RE_NUMBER
-        .captures(s)
+        .captures(&clean)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<f64>().ok())
 }
@@ -671,6 +793,7 @@ fn try_parse_property(
     sockets: &mut u32,
     stack_size: &mut Option<(u32, u32)>,
     gem_level: &mut Option<u32>,
+    spirit: &mut Option<f64>,
     map_tier: &mut Option<u32>,
     area_level: &mut Option<u32>,
     map_iir: &mut Option<u32>,
@@ -678,6 +801,8 @@ fn try_parse_property(
     weapon: &mut WeaponProps,
     armour: &mut ArmourProps,
     rarity: &Rarity,
+    item_class: &str,
+    base_type: &str,
 ) -> bool {
     if line.starts_with("Requires:") {
         return true;
@@ -730,26 +855,38 @@ fn try_parse_property(
             return true;
         }
     }
-    if let Some(rest) = line.strip_prefix("Monster Pack Size:") {
+    if let Some(rest) = line
+        .strip_prefix("Monster Pack Size:")
+        .or_else(|| line.strip_prefix("Pack Size:"))
+    {
         *map_packsize = parse_first_u32(rest);
         return true;
     }
-    if *rarity == Rarity::Gem {
+    if let Some(rest) = line.strip_prefix("Spirit:") {
+        *spirit = parse_first_f64(rest);
+        return true;
+    }
+    if *rarity == Rarity::Gem
+        || item_class.to_ascii_lowercase().contains("gem")
+        || base_type.to_ascii_lowercase().starts_with("uncut ")
+    {
         if let Some(cap) = RE_LEVEL.captures(line) {
             *gem_level = cap.get(1).and_then(|m| m.as_str().parse().ok());
             return true;
         }
     }
     if let Some(rest) = line.strip_prefix("Physical Damage:") {
-        if let Some(cap) = RE_RANGE_PAIR.captures(rest) {
+        let clean = strip_number_commas(rest);
+        if let Some(cap) = RE_RANGE_PAIR.captures(&clean) {
             weapon.phys_min = cap.get(1).and_then(|m| m.as_str().parse().ok());
             weapon.phys_max = cap.get(2).and_then(|m| m.as_str().parse().ok());
         }
         return true;
     }
     if let Some(rest) = line.strip_prefix("Elemental Damage:") {
+        let clean = strip_number_commas(rest);
         weapon.ele_ranges.clear();
-        for cap in RE_RANGE_PAIR.captures_iter(rest) {
+        for cap in RE_RANGE_PAIR.captures_iter(&clean) {
             if let (Ok(lo), Ok(hi)) = (
                 cap.get(1).unwrap().as_str().parse::<f64>(),
                 cap.get(2).unwrap().as_str().parse::<f64>(),
@@ -764,7 +901,8 @@ fn try_parse_property(
         .or_else(|| line.strip_prefix("Cold Damage:"))
         .or_else(|| line.strip_prefix("Lightning Damage:"))
     {
-        for cap in RE_RANGE_PAIR.captures_iter(rest) {
+        let clean = strip_number_commas(rest);
+        for cap in RE_RANGE_PAIR.captures_iter(&clean) {
             if let (Ok(lo), Ok(hi)) = (
                 cap.get(1).unwrap().as_str().parse::<f64>(),
                 cap.get(2).unwrap().as_str().parse::<f64>(),
@@ -775,7 +913,8 @@ fn try_parse_property(
         return true;
     }
     if let Some(rest) = line.strip_prefix("Chaos Damage:") {
-        if let Some(cap) = RE_RANGE_PAIR.captures(rest) {
+        let clean = strip_number_commas(rest);
+        if let Some(cap) = RE_RANGE_PAIR.captures(&clean) {
             if let (Ok(lo), Ok(hi)) = (
                 cap.get(1).unwrap().as_str().parse::<f64>(),
                 cap.get(2).unwrap().as_str().parse::<f64>(),
@@ -813,23 +952,25 @@ fn try_parse_property(
 }
 
 fn is_help_or_note_line(line: &str) -> bool {
-    let l = line.trim();
-    l.starts_with("Note:")
-        || l.starts_with("Place into")
-        || l.starts_with("Right click")
-        || l.starts_with("Right-click")
-        || l.starts_with("Can only be socketed")
-        || l.starts_with("Shift click")
-        || l.starts_with("Shift-click")
-        || l.starts_with("Use this item")
-        || l.starts_with("Hold Shift")
+    let l = line.trim().to_ascii_lowercase();
+    l.starts_with("note:")
+        || l.starts_with("place into")
+        || l.starts_with("right click")
+        || l.starts_with("right-click")
+        || l.starts_with("can only be socketed")
+        || l.starts_with("can be used in a ")
+        || l.starts_with("used automatically when ")
+        || l.starts_with("shift click")
+        || l.starts_with("shift-click")
+        || l.starts_with("use this item")
+        || l.starts_with("hold shift")
 }
 
 fn is_untracked_property_line(line: &str, suffix_kind: Option<ModKind>) -> bool {
     if suffix_kind.is_some() {
         return false;
     }
-    // Untracked metadata lines like `Weapon Range: 1.4 metres`, `Reload Time: 0.8s`, `Spirit: 100`.
+    // Untracked metadata lines like `Weapon Range: 1.4 metres`, `Reload Time: 0.8s`.
     let prefixes = [
         "Weapon Range:",
         "Reload Time:",
@@ -845,6 +986,15 @@ fn is_untracked_property_line(line: &str, suffix_kind: Option<ModKind>) -> bool 
         "Item Quantity:",
         "Item Rarity:",
         "Monster Pack Size:",
+        "Pack Size:",
+        "Monster Level:",
+        "Magic Monsters:",
+        "Rare Monsters:",
+        "Monster Rarity:",
+        "Waystone Drop Chance:",
+        "Monster Effectiveness:",
+        "Runic Ward:",
+        "Limited to:",
         "Revives Available:",
         "Area Level:",
         "Charges:",
@@ -868,12 +1018,39 @@ fn is_untracked_property_line(line: &str, suffix_kind: Option<ModKind>) -> bool 
         "Boots",
         "Shield",
         "Buckler",
+        "Targe",
         "Focus",
         "Ring",
         "Amulet",
         "Belt",
     ];
     prefixes.iter().any(|p| line.starts_with(p))
+}
+
+fn is_advanced_unique_flavour_section(
+    sec: &[String],
+    rarity: &Rarity,
+    seen_ilvl_or_props: bool,
+    has_mods: bool,
+) -> bool {
+    if *rarity != Rarity::Unique || !seen_ilvl_or_props || !has_mods {
+        return false;
+    }
+    sec.iter().all(|l| {
+        let t = l.trim();
+        !t.starts_with('{')
+            && !matches!(
+                t,
+                "Corrupted"
+                    | "Twice Corrupted"
+                    | "Unmodifiable"
+                    | "Mirrored"
+                    | "Sanctified"
+                    | "Fractured Item"
+            )
+            && !t.starts_with("Unidentified")
+            && !RE_SUFFIX_TAG.is_match(t)
+    })
 }
 
 fn is_probable_flavour_section(

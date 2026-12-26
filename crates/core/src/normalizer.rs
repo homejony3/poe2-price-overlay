@@ -17,33 +17,241 @@ pub struct SocketableSpec {
 
 pub const SOCKETABLE_TABLE: &[SocketableSpec] = &[
     // Common PoE2 Runes
-    SocketableSpec { name: "Iron Rune", weapon_pattern: "increased physical damage", weapon_val: 20.0, armour_pattern: "increased armour, evasion and energy shield", armour_val: 20.0, local_phys_pct: 20.0, local_def_pct: 20.0 },
-    SocketableSpec { name: "Greater Iron Rune", weapon_pattern: "increased physical damage", weapon_val: 25.0, armour_pattern: "increased armour, evasion and energy shield", armour_val: 25.0, local_phys_pct: 25.0, local_def_pct: 25.0 },
-    SocketableSpec { name: "Desert Rune", weapon_pattern: "fire damage", weapon_val: 10.0, armour_pattern: "to fire resistance", armour_val: 12.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Glacial Rune", weapon_pattern: "cold damage", weapon_val: 8.5, armour_pattern: "to cold resistance", armour_val: 12.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Storm Rune", weapon_pattern: "lightning damage", weapon_val: 10.5, armour_pattern: "to lightning resistance", armour_val: 12.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Body Rune", weapon_pattern: "life per enemy killed", weapon_val: 10.0, armour_pattern: "to maximum life", armour_val: 25.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Mind Rune", weapon_pattern: "mana per enemy killed", weapon_val: 8.0, armour_pattern: "to maximum mana", armour_val: 25.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Rebirth Rune", weapon_pattern: "life per enemy hit", weapon_val: 6.0, armour_pattern: "life regeneration per second", armour_val: 8.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Inspiration Rune", weapon_pattern: "reduced mana cost", weapon_val: 4.0, armour_pattern: "increased mana regeneration rate", armour_val: 15.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Stone Rune", weapon_pattern: "stun buildup", weapon_val: 25.0, armour_pattern: "to stun threshold", armour_val: 40.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Vision Rune", weapon_pattern: "accuracy rating", weapon_val: 80.0, armour_pattern: "life and mana recovery", armour_val: 10.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
+    SocketableSpec {
+        name: "Iron Rune",
+        weapon_pattern: "increased physical damage",
+        weapon_val: 20.0,
+        armour_pattern: "increased armour, evasion and energy shield",
+        armour_val: 20.0,
+        local_phys_pct: 20.0,
+        local_def_pct: 20.0,
+    },
+    SocketableSpec {
+        name: "Greater Iron Rune",
+        weapon_pattern: "increased physical damage",
+        weapon_val: 25.0,
+        armour_pattern: "increased armour, evasion and energy shield",
+        armour_val: 25.0,
+        local_phys_pct: 25.0,
+        local_def_pct: 25.0,
+    },
+    SocketableSpec {
+        name: "Desert Rune",
+        weapon_pattern: "fire damage",
+        weapon_val: 10.0,
+        armour_pattern: "to fire resistance",
+        armour_val: 12.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Glacial Rune",
+        weapon_pattern: "cold damage",
+        weapon_val: 8.5,
+        armour_pattern: "to cold resistance",
+        armour_val: 12.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Storm Rune",
+        weapon_pattern: "lightning damage",
+        weapon_val: 10.5,
+        armour_pattern: "to lightning resistance",
+        armour_val: 12.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Body Rune",
+        weapon_pattern: "life per enemy killed",
+        weapon_val: 10.0,
+        armour_pattern: "to maximum life",
+        armour_val: 25.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Mind Rune",
+        weapon_pattern: "mana per enemy killed",
+        weapon_val: 8.0,
+        armour_pattern: "to maximum mana",
+        armour_val: 25.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Rebirth Rune",
+        weapon_pattern: "life per enemy hit",
+        weapon_val: 6.0,
+        armour_pattern: "life regeneration per second",
+        armour_val: 8.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Inspiration Rune",
+        weapon_pattern: "reduced mana cost",
+        weapon_val: 4.0,
+        armour_pattern: "increased mana regeneration rate",
+        armour_val: 15.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Stone Rune",
+        weapon_pattern: "stun buildup",
+        weapon_val: 25.0,
+        armour_pattern: "to stun threshold",
+        armour_val: 40.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Vision Rune",
+        weapon_pattern: "accuracy rating",
+        weapon_val: 80.0,
+        armour_pattern: "life and mana recovery",
+        armour_val: 10.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
     // PoE2 Soul Cores
-    SocketableSpec { name: "Soul Core of Tacati", weapon_pattern: "chance to poison", weapon_val: 15.0, armour_pattern: "to chaos resistance", armour_val: 7.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Opiloti", weapon_pattern: "chance to inflict bleeding", weapon_val: 15.0, armour_pattern: "charm charges gained", armour_val: 10.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Jiquani", weapon_pattern: "recover", weapon_val: 2.0, armour_pattern: "increased maximum life", armour_val: 2.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Zalatl", weapon_pattern: "recover", weapon_val: 2.0, armour_pattern: "increased maximum mana", armour_val: 2.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Citaqualotl", weapon_pattern: "elemental damage with attacks", weapon_val: 30.0, armour_pattern: "to all elemental resistances", armour_val: 5.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Puhuarte", weapon_pattern: "chance to ignite", weapon_val: 30.0, armour_pattern: "to maximum fire resistance", armour_val: 1.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Tzamoto", weapon_pattern: "freeze buildup", weapon_val: 20.0, armour_pattern: "to maximum cold resistance", armour_val: 1.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Xopec", weapon_pattern: "chance to shock", weapon_val: 30.0, armour_pattern: "to maximum lightning resistance", armour_val: 1.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Azcapa", weapon_pattern: "to spirit", weapon_val: 15.0, armour_pattern: "rarity of items found", armour_val: 10.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Topotante", weapon_pattern: "penetrates", weapon_val: 15.0, armour_pattern: "elemental ailment threshold", armour_val: 15.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Quipolatl", weapon_pattern: "increased attack speed", weapon_val: 5.0, armour_pattern: "slowing potency", armour_val: 10.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Ticaba", weapon_pattern: "critical damage bonus", weapon_val: 12.0, armour_pattern: "reduced extra damage from critical", armour_val: 10.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Atmohua", weapon_pattern: "convert", weapon_val: 20.0, armour_pattern: "increased energy shield", armour_val: 15.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Cholotl", weapon_pattern: "projectile speed", weapon_val: 20.0, armour_pattern: "to stun threshold", armour_val: 30.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
-    SocketableSpec { name: "Soul Core of Zantipi", weapon_pattern: "intelligence", weapon_val: 10.0, armour_pattern: "to all attributes", armour_val: 5.0, local_phys_pct: 0.0, local_def_pct: 0.0 },
+    SocketableSpec {
+        name: "Soul Core of Tacati",
+        weapon_pattern: "chance to poison",
+        weapon_val: 15.0,
+        armour_pattern: "to chaos resistance",
+        armour_val: 7.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Opiloti",
+        weapon_pattern: "chance to inflict bleeding",
+        weapon_val: 15.0,
+        armour_pattern: "charm charges gained",
+        armour_val: 10.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Jiquani",
+        weapon_pattern: "recover",
+        weapon_val: 2.0,
+        armour_pattern: "increased maximum life",
+        armour_val: 2.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Zalatl",
+        weapon_pattern: "recover",
+        weapon_val: 2.0,
+        armour_pattern: "increased maximum mana",
+        armour_val: 2.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Citaqualotl",
+        weapon_pattern: "elemental damage with attacks",
+        weapon_val: 30.0,
+        armour_pattern: "to all elemental resistances",
+        armour_val: 5.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Puhuarte",
+        weapon_pattern: "chance to ignite",
+        weapon_val: 30.0,
+        armour_pattern: "to maximum fire resistance",
+        armour_val: 1.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Tzamoto",
+        weapon_pattern: "freeze buildup",
+        weapon_val: 20.0,
+        armour_pattern: "to maximum cold resistance",
+        armour_val: 1.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Xopec",
+        weapon_pattern: "chance to shock",
+        weapon_val: 30.0,
+        armour_pattern: "to maximum lightning resistance",
+        armour_val: 1.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Azcapa",
+        weapon_pattern: "to spirit",
+        weapon_val: 15.0,
+        armour_pattern: "rarity of items found",
+        armour_val: 10.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Topotante",
+        weapon_pattern: "penetrates",
+        weapon_val: 15.0,
+        armour_pattern: "elemental ailment threshold",
+        armour_val: 15.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Quipolatl",
+        weapon_pattern: "increased attack speed",
+        weapon_val: 5.0,
+        armour_pattern: "slowing potency",
+        armour_val: 10.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Ticaba",
+        weapon_pattern: "critical damage bonus",
+        weapon_val: 12.0,
+        armour_pattern: "reduced extra damage from critical",
+        armour_val: 10.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Atmohua",
+        weapon_pattern: "convert",
+        weapon_val: 20.0,
+        armour_pattern: "increased energy shield",
+        armour_val: 15.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Cholotl",
+        weapon_pattern: "projectile speed",
+        weapon_val: 20.0,
+        armour_pattern: "to stun threshold",
+        armour_val: 30.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
+    SocketableSpec {
+        name: "Soul Core of Zantipi",
+        weapon_pattern: "intelligence",
+        weapon_val: 10.0,
+        armour_pattern: "to all attributes",
+        armour_val: 5.0,
+        local_phys_pct: 0.0,
+        local_def_pct: 0.0,
+    },
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,7 +275,11 @@ pub fn lookup_socketable(name: &str) -> Option<&'static SocketableSpec> {
         .find(|s| s.name.to_ascii_lowercase() == low)
 }
 
-fn infer_socketables_from_rune_mod(text: &str, value: f64, is_weapon: bool) -> Vec<&'static SocketableSpec> {
+fn infer_socketables_from_rune_mod(
+    text: &str,
+    value: f64,
+    is_weapon: bool,
+) -> Vec<&'static SocketableSpec> {
     let low = text.to_ascii_lowercase();
     let spec = SOCKETABLE_TABLE.iter().find(|s| {
         let pat = if is_weapon {
@@ -97,6 +309,7 @@ fn infer_socketables_from_rune_mod(text: &str, value: f64, is_weapon: bool) -> V
 /// recalculating uncorrupted weapon/armour stats to a standardized 20% quality baseline.
 pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> NormalizedItemSummary {
     let is_weapon = item.is_weapon_class();
+    let unmodifiable = item.is_unmodifiable();
     let mut socketed_names = Vec::new();
     let mut socketable_value_ex = 0.0;
     let mut stripped_local_phys_pct = 0.0;
@@ -107,15 +320,24 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
             continue;
         }
         let val = m.values.first().copied().unwrap_or(0.0);
+        let low = m.text.to_ascii_lowercase();
         for spec in infer_socketables_from_rune_mod(&m.text, val, is_weapon) {
             socketed_names.push(spec.name.to_string());
             if let Some(p) = ninja.lookup(spec.name) {
                 socketable_value_ex += p;
             }
-            if is_weapon {
-                stripped_local_phys_pct += spec.local_phys_pct;
-            } else {
-                stripped_local_def_pct += spec.local_def_pct;
+        }
+        // Use the actual parsed rune percentage instead of stale 0.1.0 table constants.
+        if val > 0.0 {
+            if is_weapon && low.contains("increased physical damage") {
+                stripped_local_phys_pct += val;
+            } else if !is_weapon
+                && low.contains("increased ")
+                && (low.contains("armour")
+                    || low.contains("evasion")
+                    || low.contains("energy shield"))
+            {
+                stripped_local_def_pct += val;
             }
         }
     }
@@ -126,7 +348,9 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
         .iter()
         .filter(|m| {
             m.kind != ModKind::Rune
-                && m.text.to_ascii_lowercase().contains("increased physical damage")
+                && m.text
+                    .to_ascii_lowercase()
+                    .contains("increased physical damage")
         })
         .filter_map(|m| m.values.first().copied())
         .sum();
@@ -139,19 +363,21 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
         }
         let l = m.text.to_ascii_lowercase();
         let v = m.values.first().copied().unwrap_or(0.0);
-        if l.contains("increased armour") {
-            existing_ar_pct += v;
-        }
-        if l.contains("increased evasion") {
-            existing_ev_pct += v;
-        }
-        if l.contains("increased energy shield") {
-            existing_es_pct += v;
+        if l.contains("increased ") {
+            if l.contains("armour") {
+                existing_ar_pct += v;
+            }
+            if l.contains("evasion") {
+                existing_ev_pct += v;
+            }
+            if l.contains("energy shield") {
+                existing_es_pct += v;
+            }
         }
     }
 
     let (q20_pdps, q20_edps, q20_dps) = if let Some(ref wp) = item.weapon_props {
-        let mut pdps = wp.q20_pdps(item.quality, item.corrupted);
+        let mut pdps = wp.q20_pdps(item.quality, unmodifiable);
         if let Some(ref mut p) = pdps {
             if stripped_local_phys_pct > 0.0 {
                 let base_mult = 1.0 + existing_local_phys_pct / 100.0;
@@ -160,8 +386,8 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
             }
         }
         let edps = wp.edps();
-        let dps = wp.q20_dps(item.quality, item.corrupted).map(|d| {
-            if let (Some(raw_p), Some(adj_p)) = (wp.q20_pdps(item.quality, item.corrupted), pdps) {
+        let dps = wp.q20_dps(item.quality, unmodifiable).map(|d| {
+            if let (Some(raw_p), Some(adj_p)) = (wp.q20_pdps(item.quality, unmodifiable), pdps) {
                 (d - raw_p + adj_p).max(0.0)
             } else {
                 d
@@ -186,9 +412,9 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
 
     let (q20_ar, q20_ev, q20_es) = if let Some(ref ap) = item.armour_props {
         (
-            def_strip(ap.q20_ar(item.quality, item.corrupted), existing_ar_pct),
-            def_strip(ap.q20_ev(item.quality, item.corrupted), existing_ev_pct),
-            def_strip(ap.q20_es(item.quality, item.corrupted), existing_es_pct),
+            def_strip(ap.q20_ar(item.quality, unmodifiable), existing_ar_pct),
+            def_strip(ap.q20_ev(item.quality, unmodifiable), existing_ev_pct),
+            def_strip(ap.q20_es(item.quality, unmodifiable), existing_es_pct),
         )
     } else {
         (None, None, None)
@@ -208,7 +434,8 @@ pub fn normalize_user_item(item: &ParsedItem, ninja: &NinjaPrices) -> Normalized
     }
 }
 
-/// Computes `listing.socketable_value_ex` and `listing.adjusted_price_ex = raw - socketables`.
+/// Computes informational `listing.socketable_value_ex` without mutating `adjusted_price_ex`.
+/// In PoE 2, extracting augments costs an Orb of Extraction and overwriting destroys them.
 pub fn normalize_listing_price(listing: &mut Listing, ninja: &NinjaPrices) {
     let mut sock_val = 0.0;
     if !listing.item_summary.socketed_items.is_empty() {
@@ -232,11 +459,5 @@ pub fn normalize_listing_price(listing: &mut Listing, ninja: &NinjaPrices) {
         }
     }
     listing.socketable_value_ex = sock_val;
-    listing.adjusted_price_ex = listing.price_ex.map(|raw| {
-        if sock_val > 0.0 && raw > sock_val {
-            (raw - sock_val).max(0.1)
-        } else {
-            raw
-        }
-    });
+    listing.adjusted_price_ex = listing.price_ex;
 }

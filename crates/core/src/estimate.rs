@@ -119,7 +119,8 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         }
         match per_account.get(&acct) {
             Some(existing) => {
-                let ex_q = existing.buyout_kind.weight() * existing.similarity_weight.clamp(0.15, 1.0);
+                let ex_q =
+                    existing.buyout_kind.weight() * existing.similarity_weight.clamp(0.15, 1.0);
                 if quality > ex_q + 1e-6
                     || ((quality - ex_q).abs() <= 1e-6 && price < existing.price_ex.unwrap())
                 {
@@ -136,14 +137,20 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     deduped.extend(anon_kept);
     let dropped_dupes = n_raw.saturating_sub(deduped.len());
     if dropped_dupes > 0 {
-        notes.push(format!("deduped {} duplicate/unpriced listings", dropped_dupes));
+        notes.push(format!(
+            "deduped {} duplicate/unpriced listings",
+            dropped_dupes
+        ));
     }
 
     deduped.sort_by(|a, b| {
         a.price_ex
             .unwrap()
-            .partial_cmp(&b.price_ex.unwrap())
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.price_ex.unwrap())
+            .then_with(|| a.buyout_kind.weight().total_cmp(&b.buyout_kind.weight()))
+            .then_with(|| a.similarity_weight.total_cmp(&b.similarity_weight))
+            .then_with(|| a.indexed.cmp(&b.indexed))
+            .then_with(|| a.account.cmp(&b.account))
     });
 
     // 3. Generalized low price-fixer trim + extreme upper-tail dreamer trim.
@@ -221,7 +228,12 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         return PriceEstimate::empty(n_raw, "All listings were filtered out.");
     }
 
-    let raw_med = simple_median(&filtered.iter().map(|s| s.price_ex.unwrap()).collect::<Vec<_>>());
+    let raw_med = simple_median(
+        &filtered
+            .iter()
+            .map(|s| s.price_ex.unwrap())
+            .collect::<Vec<_>>(),
+    );
     let scarce_high_value = n_used < 5 && raw_med >= 100.0;
 
     // 4. Combined weighting: buyout_weight * time_decay_weight.
@@ -255,7 +267,7 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
         })
         .collect();
 
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     // 5. Weighted quantiles & quick-sell cluster.
     let fair_low_ex = weighted_quantile(&pairs, 0.25);
@@ -310,17 +322,43 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     } else {
         f64::INFINITY
     };
-    let sample_score = (n_eff / 10.0).clamp(0.0, 1.0);
+    let known_sellers = filtered
+        .iter()
+        .filter(|sample| !sample.account.trim().is_empty())
+        .count();
+    let seller_coverage = known_sellers as f64 / n_used as f64;
+    let mean_similarity = filtered
+        .iter()
+        .map(|sample| sample.similarity_weight.clamp(0.15, 1.0))
+        .sum::<f64>()
+        / n_used as f64;
+    let fresh_count = filtered
+        .iter()
+        .filter(|sample| {
+            sample
+                .indexed
+                .is_some_and(|at| at <= now && now - at <= Duration::days(3))
+        })
+        .count();
+    let fresh_fraction = fresh_count as f64 / n_used as f64;
+    let sample_score = (n_eff / 10.0).clamp(0.0, 1.0) * seller_coverage;
     let spread_score = (1.0 - (log_width / 1.4)).clamp(0.0, 1.0);
-    let stale_ratio = (stale_count as f64) / (n_used as f64);
-    let freshness_score = (1.0 - stale_ratio * 0.4).clamp(0.5, 1.0);
-    let mut conf_pct = ((0.45 * sample_score + 0.35 * spread_score + 0.20 * freshness_score) * 100.0)
+    let mut conf_pct = ((0.35 * sample_score
+        + 0.25 * spread_score
+        + 0.20 * fresh_fraction
+        + 0.20 * mean_similarity)
+        * 100.0)
         .round()
         .clamp(0.0, 100.0) as u8;
 
-    let mut confidence = if n_eff >= 7.0 && log_width < 0.65 {
+    let mut confidence = if n_eff >= 7.0
+        && log_width < 0.65
+        && known_sellers >= 7
+        && fresh_fraction >= 0.60
+        && mean_similarity >= 0.72
+    {
         Confidence::High
-    } else if n_eff >= 3.5 || n_used >= 5 {
+    } else if known_sellers >= 3 && mean_similarity >= 0.50 && (n_eff >= 3.5 || n_used >= 5) {
         Confidence::Medium
     } else if n_used >= 1 {
         Confidence::Low
@@ -352,6 +390,14 @@ pub fn estimate(samples: &[ListingSample], now: DateTime<Utc>) -> PriceEstimate 
     }
     if stale_count > 0 {
         notes.push(format!("{} stale listing(s) (>72h)", stale_count));
+    }
+    if mean_similarity < 0.72 {
+        notes.push("Comparable items have a different stat mix".into());
+    }
+    if known_sellers < n_used {
+        notes.push(format!(
+            "{known_sellers} identifiable sellers across {n_used} comparables"
+        ));
     }
 
     PriceEstimate {
@@ -396,18 +442,26 @@ pub fn weighted_quantile(sorted_pairs: &[(f64, f64)], q: f64) -> f64 {
     let mut cum = 0.0;
     let mut prev_pos = 0.0;
     let mut prev_val = sorted_pairs[0].0;
-    for (i, &(val, w)) in sorted_pairs.iter().enumerate() {
-        let w_pos = w.max(0.0);
-        let mid_pos = (cum + 0.5 * w_pos) / total_w;
-        if i == 0 && target <= mid_pos {
+    for (i, group) in sorted_pairs.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        let val = group[0].0;
+        let w_pos = group.iter().map(|(_, weight)| weight.max(0.0)).sum::<f64>();
+        // A tie occupies the same percentile interval as equally weighted
+        // samples sharing its combined weight. Interpolation only crosses prices.
+        let half_sample = 0.5 * w_pos / group.len() as f64;
+        let first_pos = (cum + half_sample) / total_w;
+        let last_pos = (cum + w_pos - half_sample) / total_w;
+        if i == 0 && target <= first_pos {
             return val;
         }
-        if target <= mid_pos {
-            let span = (mid_pos - prev_pos).max(1e-12);
+        if target <= first_pos {
+            let span = (first_pos - prev_pos).max(1e-12);
             let t = ((target - prev_pos) / span).clamp(0.0, 1.0);
             return prev_val + t * (val - prev_val);
         }
-        prev_pos = mid_pos;
+        if target <= last_pos {
+            return val;
+        }
+        prev_pos = last_pos;
         prev_val = val;
         cum += w_pos;
     }
@@ -457,11 +511,7 @@ pub fn format_price_short(ex: f64, divine_in_ex: Option<f64>) -> String {
 
 /// Returns true when a mid-tier Exalted value should be displayed primarily in Chaos Orbs
 /// (below 1 Divine, Chaos worth >= 2 ex, and price >= max(3 * chaos_in_ex, 30 ex)).
-pub fn should_display_chaos(
-    ex: f64,
-    divine_in_ex: Option<f64>,
-    chaos_in_ex: Option<f64>,
-) -> bool {
+pub fn should_display_chaos(ex: f64, divine_in_ex: Option<f64>, chaos_in_ex: Option<f64>) -> bool {
     if !ex.is_finite() || ex <= 0.0 {
         return false;
     }
@@ -478,11 +528,7 @@ pub fn should_display_chaos(
 
 /// Formats a price in the currency PoE 2 players actually list in: Exalted (<30 ex / <3 c),
 /// Chaos (mid-tier up to 1 div, with Exalted in parens), or Divine (>= 1 div, with Exalted in parens).
-pub fn format_price_market(
-    ex: f64,
-    divine_in_ex: Option<f64>,
-    chaos_in_ex: Option<f64>,
-) -> String {
+pub fn format_price_market(ex: f64, divine_in_ex: Option<f64>, chaos_in_ex: Option<f64>) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "—".to_string();
     }
@@ -577,4 +623,40 @@ pub fn format_range_tooltip(
         ));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_combines_tied_asks_independently_of_input_order() {
+        let now = DateTime::from_timestamp(1_798_283_628, 0).unwrap();
+        let samples = [
+            (69.6996, 0.6, "first"),
+            (69.6996, 0.8, "second"),
+            (181.21896, 1.0, "third"),
+        ]
+        .map(|(price, weight, account)| ListingSample {
+            price_ex: Some(price),
+            indexed: Some(now),
+            account: account.into(),
+            buyout_kind: BuyoutKind::InstantBuyout,
+            similarity_weight: weight,
+        });
+        let result = estimate(&samples, now);
+        assert!((result.list_price_ex - 89.379487059).abs() < 1e-6);
+        assert_eq!(result.n_used, 3);
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let reordered = order.map(|idx| samples[idx].clone());
+            assert_eq!(estimate(&reordered, now), result);
+        }
+    }
 }

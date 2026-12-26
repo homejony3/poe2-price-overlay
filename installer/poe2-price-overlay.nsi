@@ -1,13 +1,18 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "PoE2 Price Overlay"
-!define APP_VERSION "0.1.10"
 !define APP_PUBLISHER "homejony3"
 !define APP_EXE "poe2-price-overlay.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 Name "${APP_NAME} ${APP_VERSION}"
-OutFile "..\dist\PoE2-Price-Overlay-${APP_VERSION}-Setup.exe"
+OutFile "${SETUP_OUTPUT}"
+VIProductVersion "${APP_VERSION}.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}"
 InstallDir "$LOCALAPPDATA\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_NAME}" "InstallDir"
 RequestExecutionLevel user
@@ -36,8 +41,10 @@ Section "Install"
   Pop $1
 
   SetOutPath "$INSTDIR"
-  File "..\target\release\${APP_EXE}"
+  File "${PAYLOAD_PATH}"
   File "..\README.md"
+  File "..\LICENSE"
+  File "${NOTICE_PATH}"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -69,6 +76,8 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\README.md"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

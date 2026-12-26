@@ -13,7 +13,8 @@ use poe2_price_core::{
     parse_item_text_with_bases, rarity_label, should_display_chaos, triage_item, BuyoutKind,
     Confidence, FilterRow, FloorBracket, ItemRoute, Listing, ParsedItem, PriceEngine,
     PriceEstimate, PriceResult, PriceSource, Rarity, RateLimitStatus, SearchMode, SellerStatus,
-    TradeClient, TriageBadge,
+    TradeClient, TradeCurrency, TriageBadge, VALIDATION_MIN_MINUTES, VALIDATION_MIN_SELLERS,
+    VALIDATION_WINDOW_HOURS,
 };
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -34,7 +35,6 @@ pub struct SessionJob {
     pub item: ParsedItem,
 }
 
-#[derive(Debug)]
 pub enum AppEvent {
     PriceCheck {
         raw_text: String,
@@ -42,17 +42,17 @@ pub enum AppEvent {
     },
     PriceResult {
         seq: u64,
-        result: PriceResult,
+        result: Box<PriceResult>,
     },
     SessionQueued {
         id: u64,
-        item: ParsedItem,
+        item: Box<ParsedItem>,
         raw_text: String,
-        instant: PriceResult,
+        instant: Box<PriceResult>,
     },
     SessionPriced {
         id: u64,
-        result: PriceResult,
+        result: Box<PriceResult>,
     },
     MarketRefreshed {
         stats_count: usize,
@@ -68,7 +68,10 @@ pub enum AppEvent {
         error: Option<String>,
     },
     ObsCountUpdated(usize),
-    LoginFinished(Result<String, String>),
+    LoginFinished {
+        attempt: u64,
+        result: Result<String, String>,
+    },
     FracturedFloorResult {
         seq: u64,
         estimate: Option<PriceEstimate>,
@@ -176,7 +179,10 @@ pub struct OverlayApp {
     ninja_last_update: String,
     market_refreshing: bool,
     trends_syncing: bool,
-    login_in_progress: bool,
+    login_task: Option<tokio::task::JoinHandle<()>>,
+    login_attempt: u64,
+    manual_session: String,
+    sign_out_pending: bool,
     settings_msg: Option<String>,
 }
 
@@ -202,7 +208,10 @@ impl OverlayApp {
         theme::apply_poe2_theme(&ctx);
         ctx.set_zoom_factor(config.ui_scale.clamp(0.75, 1.35));
 
-        let engine = engine_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let engine = engine_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let stats_count = engine
             .stats
             .read()
@@ -290,7 +299,10 @@ impl OverlayApp {
             ninja_last_update,
             market_refreshing: false,
             trends_syncing: false,
-            login_in_progress: false,
+            login_task: None,
+            login_attempt: 0,
+            manual_session: String::new(),
+            sign_out_pending: false,
             settings_msg: None,
         };
 
@@ -331,8 +343,14 @@ impl OverlayApp {
                     .map(|s| s.to_string())
             });
         let poe2db_name = (direct_url.is_none() && allow_poe2db).then(|| name.to_string());
-        self.icon_cache
-            .get_or_request(name, direct_url, poe2db_name, self.trade.http(), &self.rt, ctx)
+        self.icon_cache.get_or_request(
+            name,
+            direct_url,
+            poe2db_name,
+            self.trade.http(),
+            &self.rt,
+            ctx,
+        )
     }
 
     fn resolve_item_icon(
@@ -363,23 +381,61 @@ impl OverlayApp {
                     .map(|s| s.to_string())
             });
         let poe2db_name = direct_url.is_none().then(|| key.to_string());
-        self.icon_cache
-            .get_or_request(key, direct_url, poe2db_name, self.trade.http(), &self.rt, ctx)
+        self.icon_cache.get_or_request(
+            key,
+            direct_url,
+            poe2db_name,
+            self.trade.http(),
+            &self.rt,
+            ctx,
+        )
     }
 
     fn start_ggg_login(&mut self, ctx: egui::Context) {
-        if self.login_in_progress {
+        if self.login_task.is_some() {
             return;
         }
-        self.login_in_progress = true;
+        self.login_attempt = self.login_attempt.wrapping_add(1);
+        let attempt = self.login_attempt;
         self.settings_msg = Some("Opening Path of Exile login window…".to_string());
-        let http = self.trade.http().clone();
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let res = auth::run_interactive_login(http).await;
-            let _ = tx.send(AppEvent::LoginFinished(res));
+        self.login_task = Some(self.rt.spawn(async move {
+            let result = auth::run_interactive_login().await;
+            let _ = tx.send(AppEvent::LoginFinished { attempt, result });
             ctx.request_repaint();
-        });
+        }));
+    }
+
+    fn cancel_ggg_login(&mut self) {
+        if let Some(task) = self.login_task.take() {
+            task.abort();
+        }
+    }
+
+    fn save_session(&mut self, sid: &str) -> Result<(), String> {
+        self.config.set_session(sid)?;
+        self.trade
+            .set_poesessid(self.config.session().map(str::to_owned));
+        self.sign_out_pending = false;
+        Ok(())
+    }
+
+    fn sign_out(&mut self) {
+        self.cancel_ggg_login();
+        self.manual_session.clear();
+        self.trade.set_poesessid(None);
+        let session_removed = self.config.clear_session().is_ok();
+        let profile_removed = auth::clear_auth_profile().is_ok();
+        self.sign_out_pending = !session_removed || !profile_removed;
+        let message = if !session_removed {
+            "Signed out for this run. Could not remove the saved session. Retry Sign Out."
+        } else if !profile_removed {
+            "Signed out. Could not remove the previous browser profile. Retry Sign Out."
+        } else {
+            "Signed out"
+        };
+        self.settings_msg = Some(message.to_string());
+        self.set_toast(message, 4);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, secs: u64) {
@@ -507,15 +563,21 @@ impl OverlayApp {
         };
 
         let t0 = Instant::now();
-        let mut instant = engine.predict_instant_with_config(&item, mode, Some(&cfg_override));
+        let mut instant = engine.predict_instant_with_filters(
+            &item,
+            mode,
+            Some(&cfg_override),
+            overrides.clone(),
+        );
         self.last_check_ms = Some(t0.elapsed().as_millis());
-        if overrides.is_none() {
-            self.editable_filters = instant.filters.clone();
-        }
+        self.editable_filters = instant.filters.clone();
         self.divine_in_ex = instant.divine_in_ex.or(self.divine_in_ex);
         let is_ninja = instant.source == PriceSource::Ninja;
+        let has_unique_roll_filters =
+            !poe2_price_core::unique_roll_filters(&item, &instant.filters).is_empty();
         let smart_skip = !force_live
             && self.config.smart_live_refine
+            && !has_unique_roll_filters
             && instant.estimate.confidence == Confidence::High
             && !is_magic_or_normal_crafting_base(&item);
         let safe_skip_trash = !force_live
@@ -523,6 +585,7 @@ impl OverlayApp {
             && is_safe_auto_skip_trash(&item, &instant.triage, instant.estimate.list_price_ex);
         let safe_skip_unique = !force_live
             && overrides.is_none()
+            && !has_unique_roll_filters
             && instant.triage.route == ItemRoute::Unique
             && instant.source == PriceSource::LocalModel
             && {
@@ -537,13 +600,14 @@ impl OverlayApp {
             );
         } else if safe_skip_unique {
             instant.source = PriceSource::Ninja;
-            instant.estimate.notes = vec![
-                "poe.ninja floor (average roll) — click Live to check Trade2".to_string(),
-            ];
+            instant.estimate.notes =
+                vec!["poe.ninja floor (average roll) — click Live to check Trade2".to_string()];
         }
-        let will_live_search =
-            !((is_ninja && overrides.is_none()) || smart_skip || safe_skip_trash || safe_skip_unique)
-                && (force_live || self.config.auto_live_search);
+        let will_live_search = !((is_ninja && overrides.as_ref().is_none_or(Vec::is_empty))
+            || smart_skip
+            || safe_skip_trash
+            || safe_skip_unique)
+            && (force_live || self.config.auto_live_search);
         if also_add_to_session {
             self.enqueue_session_item(item.clone(), item.raw_text.clone(), false);
         }
@@ -562,14 +626,21 @@ impl OverlayApp {
             let result = engine
                 .check_with_config(item, mode, overrides, Some(cfg_override))
                 .await;
-            let _ = tx.send(AppEvent::PriceResult { seq, result });
+            let _ = tx.send(AppEvent::PriceResult {
+                seq,
+                result: Box::new(result),
+            });
             ctx_clone.request_repaint();
         });
         self.active_price_task = Some(handle);
     }
 
     fn enqueue_session_item(&mut self, item: ParsedItem, raw_text: String, auto_queue: bool) {
-        if let Some(pos) = self.session_items.iter().position(|e| e.raw_text == raw_text) {
+        if let Some(pos) = self
+            .session_items
+            .iter()
+            .position(|e| e.raw_text == raw_text)
+        {
             let existing = self.session_items.remove(pos);
             self.session_items.push(existing);
             return;
@@ -609,7 +680,11 @@ impl OverlayApp {
             .listings
             .first()
             .and_then(|l| l.item_summary.icon.clone());
-        if let Some(entry) = self.session_items.iter_mut().find(|e| e.raw_text == raw_text) {
+        if let Some(entry) = self
+            .session_items
+            .iter_mut()
+            .find(|e| e.raw_text == raw_text)
+        {
             entry.status = if let Some(err) = &result.error {
                 SessionItemStatus::Error(err.clone())
             } else if still_refining {
@@ -617,10 +692,10 @@ impl OverlayApp {
             } else {
                 SessionItemStatus::Done
             };
-            entry.list_price_ex = (result.estimate.list_price_ex > 0.0)
-                .then_some(result.estimate.list_price_ex);
-            entry.quick_sell_ex = (result.estimate.quick_sell_ex > 0.0)
-                .then_some(result.estimate.quick_sell_ex);
+            entry.list_price_ex =
+                (result.estimate.list_price_ex > 0.0).then_some(result.estimate.list_price_ex);
+            entry.quick_sell_ex =
+                (result.estimate.quick_sell_ex > 0.0).then_some(result.estimate.quick_sell_ex);
             entry.confidence = result.estimate.confidence;
             entry.recommendation = result.recommendation.clone();
             entry.source = Some(result.source);
@@ -658,12 +733,14 @@ impl OverlayApp {
                         }
                     }
                 }
-                AppEvent::PriceResult { seq, mut result } => {
+                AppEvent::PriceResult { seq, result } => {
+                    let mut result = *result;
                     self.obs_count = self.current_engine().observation_count();
                     if seq == self.current_seq {
                         if result.error.is_none() {
                             if let Some(prev) = self.current_result.as_ref() {
                                 if prev.item.raw_text == result.item.raw_text
+                                    && prev.same_listing_currency(&result)
                                     && !prev.listing_pool.is_empty()
                                 {
                                     let mut seen: std::collections::HashSet<String> = result
@@ -712,7 +789,7 @@ impl OverlayApp {
                     if !self.session_items.iter().any(|e| e.raw_text == raw_text) {
                         self.session_items.push(SessionEntry {
                             id,
-                            item,
+                            item: *item,
                             status: if instant.source == PriceSource::Ninja {
                                 SessionItemStatus::Done
                             } else {
@@ -727,7 +804,7 @@ impl OverlayApp {
                             source: Some(instant.source),
                             icon_url: None,
                             raw_text,
-                            last_result: Some(instant),
+                            last_result: Some(*instant),
                         });
                     }
                 }
@@ -754,7 +831,7 @@ impl OverlayApp {
                         if icon_url.is_some() {
                             entry.icon_url = icon_url;
                         }
-                        entry.last_result = Some(result);
+                        entry.last_result = Some(*result);
                     }
                 }
                 AppEvent::MarketRefreshed {
@@ -774,9 +851,8 @@ impl OverlayApp {
                     if chaos_in_ex.is_some() {
                         self.chaos_in_ex = chaos_in_ex;
                     }
-                    self.ninja_last_update = chrono::Utc::now()
-                        .format("%Y-%m-%d %H:%M UTC")
-                        .to_string();
+                    self.ninja_last_update =
+                        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
                     if !leagues.is_empty() {
                         let cur_missing = !leagues.iter().any(|l| l == &self.config.league);
                         if cur_missing {
@@ -818,19 +894,19 @@ impl OverlayApp {
                 AppEvent::ObsCountUpdated(total) => {
                     self.obs_count = total;
                 }
-                AppEvent::LoginFinished(res) => {
-                    self.login_in_progress = false;
-                    match res {
-                        Ok(sid) => {
-                            self.config.poesessid = sid.clone();
-                            let _ = self.config.save();
-                            self.trade.set_poesessid(Some(sid));
-                            self.settings_msg = Some("Signed in to Path of Exile (account rate limits active).".to_string());
+                AppEvent::LoginFinished { attempt, result } => {
+                    if attempt != self.login_attempt || self.login_task.take().is_none() {
+                        continue;
+                    }
+                    match result.and_then(|sid| self.save_session(&sid)) {
+                        Ok(()) => {
+                            self.manual_session.clear();
+                            self.settings_msg = Some("Signed in to Path of Exile.".to_string());
                             self.set_toast("Signed in to Path of Exile", 4);
                         }
                         Err(err) => {
-                            self.settings_msg = Some(format!("Login failed: {}", err));
-                            self.set_toast(format!("Login failed: {}", err), 5);
+                            self.settings_msg = Some(format!("Login failed: {err}"));
+                            self.set_toast(format!("Login failed: {err}"), 5);
                         }
                     }
                 }
@@ -971,12 +1047,8 @@ impl OverlayApp {
         let icon_for = |re: win::ResizeEdge| match re {
             win::ResizeEdge::Left | win::ResizeEdge::Right => egui::CursorIcon::ResizeHorizontal,
             win::ResizeEdge::Top | win::ResizeEdge::Bottom => egui::CursorIcon::ResizeVertical,
-            win::ResizeEdge::TopLeft | win::ResizeEdge::BottomRight => {
-                egui::CursorIcon::ResizeNwSe
-            }
-            win::ResizeEdge::TopRight | win::ResizeEdge::BottomLeft => {
-                egui::CursorIcon::ResizeNeSw
-            }
+            win::ResizeEdge::TopLeft | win::ResizeEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
+            win::ResizeEdge::TopRight | win::ResizeEdge::BottomLeft => egui::CursorIcon::ResizeNeSw,
         };
 
         if let Some(ar) = self.active_resize {
@@ -994,8 +1066,15 @@ impl OverlayApp {
                 let cur = win::cursor_pos();
                 let dx = cur.0 - ar.start_cursor.0;
                 let dy = cur.1 - ar.start_cursor.1;
-                let (nx, ny, nw, nh) =
-                    win::compute_resized_rect(ar.edge, ar.start_rect, dx, dy, min_w, min_h, ar.work);
+                let (nx, ny, nw, nh) = win::compute_resized_rect(
+                    ar.edge,
+                    ar.start_rect,
+                    dx,
+                    dy,
+                    min_w,
+                    min_h,
+                    ar.work,
+                );
                 if let Some((cl, ct, cr, cb)) = win::window_rect(hwnd) {
                     if (nx, ny, nw, nh) != (cl, ct, cr - cl, cb - ct) {
                         win::set_window_rect(hwnd, nx, ny, nw, nh);
@@ -1068,10 +1147,8 @@ impl OverlayApp {
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     if let Some(start_rect) = win::window_rect(hwnd) {
                         let start_cursor = win::cursor_pos();
-                        let work = win::monitor_work_area_for_point(
-                            start_rect.0 + 8,
-                            start_rect.1 + 8,
-                        );
+                        let work =
+                            win::monitor_work_area_for_point(start_rect.0 + 8, start_rect.1 + 8);
                         self.active_resize = Some(ActiveWindowResize {
                             edge: re,
                             start_cursor,
@@ -1197,7 +1274,8 @@ impl OverlayApp {
             });
 
         let new_cmp_w = cmp_resp.response.rect.width().round().clamp(340.0, 720.0);
-        if !ctx.input(|i| i.pointer.any_down()) && (new_cmp_w - self.config.compare_width).abs() >= 2.0
+        if !ctx.input(|i| i.pointer.any_down())
+            && (new_cmp_w - self.config.compare_width).abs() >= 2.0
         {
             self.config.compare_width = new_cmp_w;
             let _ = self.config.save();
@@ -1257,9 +1335,6 @@ impl OverlayApp {
             .store(self.config.background_harvest, Ordering::Relaxed);
         self.hide_on_focus_loss
             .store(self.config.hide_on_focus_loss, Ordering::Relaxed);
-        let sid = (!self.config.poesessid.trim().is_empty())
-            .then(|| self.config.poesessid.trim().to_string());
-        self.trade.set_poesessid(sid);
         let new_engine = Arc::new(PriceEngine::new(
             self.trade.clone(),
             stats,
@@ -1413,7 +1488,7 @@ impl OverlayApp {
                             }
                         }
                         ui.add_space(4.0);
-                        if self.login_in_progress {
+                        if self.login_task.is_some() {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new("Signing in…")
@@ -1423,7 +1498,7 @@ impl OverlayApp {
                                 .selectable(false),
                             );
                             ui.spinner();
-                        } else if self.config.poesessid.trim().is_empty() {
+                        } else if self.config.session().is_none() {
                             if ui
                                 .add(theme::primary_btn("GGG Login"))
                                 .on_hover_text(
@@ -1560,6 +1635,49 @@ impl OverlayApp {
                     }
                 });
                 theme::gothic_divider(ui);
+
+                if let Some(result) = self.current_result.as_ref() {
+                    if let Some(comparison) = result.ask_comparison.as_ref() {
+                        let now = chrono::Utc::now();
+                        if !comparison.is_current_at(now) {
+                            ui.label("The saved asking-price check expired.");
+                        } else {
+                            let minutes = (comparison.later_at - comparison.earlier_at).num_minutes();
+                            let elapsed = if minutes < 60 {
+                                format!("{minutes}m")
+                            } else {
+                                format!("{:.1}h", minutes as f64 / 60.0)
+                            };
+                            let title = if comparison.is_new
+                                && now - comparison.later_at < chrono::Duration::minutes(1)
+                            {
+                                "New asking-price check"
+                            } else {
+                                "Saved asking-price check"
+                            };
+                            ui.label(RichText::new(title).strong().color(theme::GOLD));
+                            ui.label(format!(
+                                "{:.2} ex estimate (n={}) → {:.2} ex median ask ({} sellers)",
+                                comparison.earlier_estimate_ex, comparison.earlier_samples,
+                                comparison.later_median_ask_ex, comparison.later_sellers,
+                            ));
+                            ui.label(format!("{:+.1}% over {elapsed}", comparison.change_pct()));
+                            ui.label(
+                                RichText::new(format!("Sampled {}", comparison.later_at.format("%Y-%m-%d %H:%M UTC")))
+                                    .size(theme::FONT_SM).color(theme::TEXT_MUTED)
+                            );
+                        }
+                        theme::gothic_divider(ui);
+                    } else if result.source == PriceSource::Trade && result.error.is_none() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Asking-price check needs two fresh equivalent searches, {}m to {}d apart, with at least {} sellers each.",
+                                VALIDATION_MIN_MINUTES, VALIDATION_WINDOW_HOURS / 24, VALIDATION_MIN_SELLERS,
+                            )).size(theme::FONT_SM).color(theme::TEXT_MUTED)
+                        );
+                        theme::gothic_divider(ui);
+                    }
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("history_scroll")
@@ -1763,6 +1881,19 @@ impl OverlayApp {
         } else if let Some(idx) = select_idx {
             if let Some(entry) = self.session_items.get(idx).cloned() {
                 if let Some(res) = entry.last_result {
+                    if res.query_json.is_some()
+                        && !res.matches_listing_currency(self.config.trade_currency)
+                    {
+                        self.start_price_check(
+                            entry.item,
+                            res.mode,
+                            Some(res.filters),
+                            ctx,
+                            false,
+                            false,
+                        );
+                        return;
+                    }
                     self.current_seq += 1;
                     self.loading = false;
                     self.local_filter_dirty = false;
@@ -1773,7 +1904,14 @@ impl OverlayApp {
                     self.current_result = Some(res);
                     self.paste_error = None;
                 } else {
-                    self.start_price_check(entry.item, SearchMode::Standard, None, ctx, false, false);
+                    self.start_price_check(
+                        entry.item,
+                        SearchMode::Standard,
+                        None,
+                        ctx,
+                        false,
+                        false,
+                    );
                 }
             }
         }
@@ -1933,9 +2071,10 @@ impl OverlayApp {
                                             item.item_class.trim().to_ascii_lowercase().as_str(),
                                             "wands" | "wand" | "sceptres" | "sceptre" | "staves" | "staff"
                                         );
-                                        let q20_pdps = wp.q20_pdps(item.quality, item.corrupted).unwrap_or(0.0);
+                                        let unmod = item.is_unmodifiable();
+                                        let q20_pdps = wp.q20_pdps(item.quality, unmod).unwrap_or(0.0);
                                         let edps = wp.edps().unwrap_or(0.0);
-                                        let q20_dps = wp.q20_dps(item.quality, item.corrupted).unwrap_or(0.0);
+                                        let q20_dps = wp.q20_dps(item.quality, unmod).unwrap_or(0.0);
                                         if q20_dps >= 25.0 && (!caster_slot || q20_pdps >= 60.0) {
                                             let dps_lbl = if q20_pdps >= 0.70 * q20_dps {
                                                 format!("pDPS {:.0}", q20_pdps)
@@ -1944,7 +2083,7 @@ impl OverlayApp {
                                             } else {
                                                 format!("DPS {:.0}", q20_dps)
                                             };
-                                            let q_note = if !item.corrupted && item.quality.unwrap_or(0) < 20 {
+                                            let q_note = if !unmod && item.quality.unwrap_or(0) < 20 {
                                                 format!(
                                                     " (normalized to 20% quality; raw pDPS {:.0})",
                                                     wp.pdps().unwrap_or(0.0)
@@ -1986,15 +2125,42 @@ impl OverlayApp {
                                         };
                                         theme::meta_pill(ui, &unid_lbl, theme::STATUS_WARN);
                                     }
+                                    if item.item_class.to_ascii_lowercase().contains("sceptre") {
+                                        if let Some(q20_sp) = item.q20_spirit().filter(|&v| v >= 50.0) {
+                                            let unmod = item.is_unmodifiable();
+                                            let tip = if !unmod && item.quality.unwrap_or(0) < 20 {
+                                                format!(
+                                                    "Spirit: {:.0} (Q20; raw {:.0})",
+                                                    q20_sp,
+                                                    item.spirit.unwrap_or(0.0)
+                                                )
+                                            } else {
+                                                format!("Spirit: {:.0}", q20_sp)
+                                            };
+                                            if draw_equip_toggle_pill(
+                                                ui,
+                                                &format!("Spirit {:.0}", q20_sp),
+                                                has_equip_rows,
+                                                equip_active,
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                                && has_equip_rows
+                                            {
+                                                equip_pill_toggled = true;
+                                            }
+                                        }
+                                    }
                                     let triage = triage_item(&item);
                                     if item.rarity.is_gear() && triage.route != ItemRoute::CraftingBase {
                                         if let Some(ap) = &item.armour_props {
-                                            let q20_ar = ap.q20_ar(item.quality, item.corrupted).unwrap_or(0.0);
-                                            let q20_ev = ap.q20_ev(item.quality, item.corrupted).unwrap_or(0.0);
-                                            let q20_es = ap.q20_es(item.quality, item.corrupted).unwrap_or(0.0);
+                                            let unmod = item.is_unmodifiable();
+                                            let q20_ar = ap.q20_ar(item.quality, unmod).unwrap_or(0.0);
+                                            let q20_ev = ap.q20_ev(item.quality, unmod).unwrap_or(0.0);
+                                            let q20_es = ap.q20_es(item.quality, unmod).unwrap_or(0.0);
                                             let mut parts = Vec::new();
                                             let mut tip_lines = Vec::new();
-                                            let show_raw = !item.corrupted && item.quality.unwrap_or(0) < 20;
+                                            let show_raw = !unmod && item.quality.unwrap_or(0) < 20;
                                             if q20_ar >= 50.0 {
                                                 parts.push(format!("AR {:.0}", q20_ar));
                                                 if show_raw {
@@ -2079,9 +2245,7 @@ impl OverlayApp {
                                         if item.rarity.is_gear()
                                             && !item.corrupted
                                             && !item.mirrored
-                                            && !item.sanctified
-                                        {
-                                            if draw_micro_link_btn(ui, "CoE2")
+                                            && !item.sanctified && draw_micro_link_btn(ui, "CoE2")
                                                 .on_hover_text("Import into Craft of Exile 2")
                                                 .clicked()
                                             {
@@ -2090,7 +2254,6 @@ impl OverlayApp {
                                                     percent_encode_query(&item.raw_text)
                                                 ));
                                             }
-                                        }
                                     }
                                 });
                             });
@@ -2475,34 +2638,21 @@ impl OverlayApp {
                                     });
                             }
 
-                            if res.socketable_value_ex >= 0.5 && est.list_price_ex > 0.0 {
+                            if res.socketable_value_ex >= 5.0 && est.list_price_ex > 0.0 {
                                 ui.add_space(3.0);
-                                let base_ex = (est.list_price_ex - res.socketable_value_ex).max(0.0);
                                 let sock_tip = format!(
-                                    "Base item:\n{}\n\nSocketed runes/cores:\n{}\n\nTotal:\n{}",
-                                    format_price_tooltip(base_ex, res.divine_in_ex, chaos_ex),
+                                    "Socketed augments value (~cur exchange):\n{}\n\nNot added to item price: extraction requires an Orb of Extraction and overwriting destroys them.",
                                     format_price_tooltip(
                                         res.socketable_value_ex,
                                         res.divine_in_ex,
                                         chaos_ex
-                                    ),
-                                    hero_tip
+                                    )
                                 );
                                 ui.label(
                                     RichText::new(format!(
-                                        "Item: {}  +  Sockets: {}  =  {}",
-                                        format_price_short_market(
-                                            base_ex,
-                                            res.divine_in_ex,
-                                            chaos_ex
-                                        ),
+                                        "Socketed augments: ~{} (not added to item price)",
                                         format_price_short_market(
                                             res.socketable_value_ex,
-                                            res.divine_in_ex,
-                                            chaos_ex
-                                        ),
-                                        format_price_short_market(
-                                            est.list_price_ex,
                                             res.divine_in_ex,
                                             chaos_ex
                                         )
@@ -2871,8 +3021,7 @@ impl OverlayApp {
                                     &item,
                                     &self.editable_filters,
                                 );
-                                if !subsets.is_empty() {
-                                    if ui
+                                if !subsets.is_empty() && ui
                                         .add(theme::secondary_btn("Find Floor"))
                                         .on_hover_text(format!(
                                             "Test up to {} Leave-One-Out subsets to establish a minimum price floor",
@@ -2920,15 +3069,12 @@ impl OverlayApp {
                                         });
                                         self.active_price_task = Some(handle);
                                     }
-                                }
                             }
                             if item.is_fractured
                                 && !item.corrupted
                                 && res.estimate.list_price_ex < 60.0
                                 && res.source == PriceSource::Trade
-                                && !self.loading
-                            {
-                                if ui
+                                && !self.loading && ui
                                     .add(theme::secondary_btn("Fractured Base"))
                                     .on_hover_text("Check price of the fractured base alone (1 search)")
                                     .clicked()
@@ -2959,6 +3105,25 @@ impl OverlayApp {
                                         ctx_c.request_repaint();
                                     });
                                     self.active_price_task = Some(handle);
+                                }
+                            if !(item.is_ninja_candidate() && res.source == PriceSource::Ninja) {
+                                let mut currency = self.config.trade_currency;
+                                egui::ComboBox::from_id_salt("trade_listing_currency")
+                                    .selected_text(currency.label())
+                                    .show_ui(ui, |ui| {
+                                        for option in TradeCurrency::OPTIONS {
+                                            ui.selectable_value(&mut currency, option, option.label());
+                                        }
+                                    });
+                                if currency != self.config.trade_currency {
+                                    self.config.trade_currency = currency;
+                                    let _ = self.config.save();
+                                    self.current_engine().set_trade_currency(currency);
+                                    self.start_price_check(
+                                        item.clone(), self.current_mode, Some(self.editable_filters.clone()),
+                                        ctx, false, true,
+                                    );
+                                    return;
                                 }
                             }
                             let live_trade_url = if self.local_filter_dirty || res.trade_url.is_none() {
@@ -3017,6 +3182,11 @@ impl OverlayApp {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Filters").strong().color(theme::GOLD));
+                                    let preset = poe2_price_core::unique_roll_filters(&item, &self.editable_filters);
+                                    if !preset.is_empty() {
+                                        ui.label(RichText::new("Matching unique rolls").color(theme::TEXT_MUTED))
+                                            .on_hover_text(preset.join(" · "));
+                                    }
                                     if pool_count > 0 {
                                         theme::meta_pill(
                                             ui,
@@ -3484,9 +3654,9 @@ impl OverlayApp {
                                                     )
                                                 })
                                                 .unwrap_or_default();
-                                            if l.socketable_value_ex >= 0.5 {
+                                            if l.socketable_value_ex >= 5.0 {
                                                 let sock_line = format!(
-                                                    "Raw - Sockets ({}) = Adjusted",
+                                                    "Includes socketed augments (~{})",
                                                     format_price_short(
                                                         l.socketable_value_ex,
                                                         res.divine_in_ex
@@ -3657,8 +3827,16 @@ impl OverlayApp {
     }
 
     fn render_session_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_quick: f64 = self.session_items.iter().filter_map(|e| e.quick_sell_ex).sum();
-        let total_list: f64 = self.session_items.iter().filter_map(|e| e.list_price_ex).sum();
+        let total_quick: f64 = self
+            .session_items
+            .iter()
+            .filter_map(|e| e.quick_sell_ex)
+            .sum();
+        let total_list: f64 = self
+            .session_items
+            .iter()
+            .filter_map(|e| e.list_price_ex)
+            .sum();
         let mut n_vendor = 0usize;
         let mut n_narrow = 0usize;
         let mut n_list = 0usize;
@@ -3699,8 +3877,10 @@ impl OverlayApp {
             });
 
             ui.add_space(6.0);
-            let list_tot_tip = format_price_tooltip(total_list, self.divine_in_ex, self.chaos_in_ex);
-            let quick_tot_tip = format_price_tooltip(total_quick, self.divine_in_ex, self.chaos_in_ex);
+            let list_tot_tip =
+                format_price_tooltip(total_list, self.divine_in_ex, self.chaos_in_ex);
+            let quick_tot_tip =
+                format_price_tooltip(total_quick, self.divine_in_ex, self.chaos_in_ex);
             ui.columns(2, |cols| {
                 kpi_mini_tile(
                     &mut cols[0],
@@ -3741,7 +3921,11 @@ impl OverlayApp {
                 }
             });
             if let Some(msg) = &self.last_export_msg {
-                ui.label(RichText::new(msg).size(theme::FONT_SM).color(theme::STATUS_GOOD));
+                ui.label(
+                    RichText::new(msg)
+                        .size(theme::FONT_SM)
+                        .color(theme::STATUS_GOOD),
+                );
             }
         });
 
@@ -3777,8 +3961,10 @@ impl OverlayApp {
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("No items yet. Turn Capture ON or press Alt+E on an item.")
-                                .color(theme::TEXT_MUTED),
+                            RichText::new(
+                                "No items yet. Turn Capture ON or press Alt+E on an item.",
+                            )
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                     return;
@@ -3798,7 +3984,9 @@ impl OverlayApp {
                                 &e.item.base_type,
                             );
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(e.item.display_name()).strong().color(r_col));
+                                ui.label(
+                                    RichText::new(e.item.display_name()).strong().color(r_col),
+                                );
                                 let price_str = e
                                     .list_price_ex
                                     .map(|v| {
@@ -3816,7 +4004,11 @@ impl OverlayApp {
                                             theme::meta_pill(ui, "Pending", theme::TEXT_MUTED);
                                         }
                                         SessionItemStatus::Pricing => {
-                                            theme::meta_pill(ui, "Refining...", theme::TEXT_SECONDARY);
+                                            theme::meta_pill(
+                                                ui,
+                                                "Refining...",
+                                                theme::TEXT_SECONDARY,
+                                            );
                                         }
                                         SessionItemStatus::Error(err) => {
                                             theme::meta_pill(
@@ -3840,14 +4032,17 @@ impl OverlayApp {
                                     }
                                 });
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(theme::danger_btn("x")).clicked() {
-                                    remove_idx = Some(idx);
-                                }
-                                if ui.add(theme::secondary_btn("Narrow")).clicked() {
-                                    run_narrow_for = Some(e.item.clone());
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(theme::danger_btn("x")).clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                    if ui.add(theme::secondary_btn("Narrow")).clicked() {
+                                        run_narrow_for = Some(e.item.clone());
+                                    }
+                                },
+                            );
                         });
                     });
                     ui.add_space(5.0);
@@ -3897,14 +4092,14 @@ impl OverlayApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        let signed_in = !self.config.poesessid.trim().is_empty();
+                        let signed_in = self.config.session().is_some();
                         ui.label("GGG Account:");
                         if signed_in {
                             theme::meta_pill(ui, "Signed in (Account limits)", theme::STATUS_GOOD);
                         } else {
                             theme::meta_pill(ui, "Not signed in (Strict IP limits)", theme::STATUS_WARN);
                         }
-                        let btn_lbl = if self.login_in_progress {
+                        let btn_lbl = if self.login_task.is_some() {
                             "Waiting for login…"
                         } else if signed_in {
                             "Re-Login"
@@ -3912,26 +4107,24 @@ impl OverlayApp {
                             "Login to Path of Exile"
                         };
                         if ui
-                            .add_enabled(!self.login_in_progress, theme::primary_btn(btn_lbl))
+                            .add_enabled(!self.login_task.is_some(), theme::primary_btn(btn_lbl))
                             .clicked()
                         {
                             self.start_ggg_login(ctx.clone());
                         }
-                        if signed_in && ui.add(theme::danger_btn("Sign Out")).clicked() {
-                            self.config.poesessid.clear();
-                            let _ = self.config.save();
-                            self.trade.set_poesessid(None);
-                            auth::clear_auth_profile();
-                            self.set_toast("Signed out", 3);
+                        if (self.config.has_saved_session() || self.login_task.is_some() || self.sign_out_pending)
+                            && ui.add(theme::danger_btn("Sign Out")).clicked()
+                        {
+                            self.sign_out();
                         }
-                        if self.login_in_progress {
+                        if self.login_task.is_some() {
                             ui.spinner();
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Manual POESESSID:");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.config.poesessid)
+                            egui::TextEdit::singleline(&mut self.manual_session)
                                 .password(true)
                                 .desired_width(220.0)
                                 .hint_text("Fallback if browser login unavailable"),
@@ -3953,6 +4146,25 @@ impl OverlayApp {
                         }
                         if self.market_refreshing || self.trends_syncing {
                             ui.spinner();
+                        }
+                    });
+                    ui.collapsing("Equipped item samples", |ui| {
+                        ui.label("Optional: add anonymized rare equipment from real builds in your current league. Keep account and character names out of the file.");
+                        ui.monospace(app_data_dir().join("cache").join("equipped_samples.json").display().to_string());
+                        ui.label("Use a JSON object with league (your exact league name), sampled_at (UTC ISO 8601), and items (an array of item clipboard texts). Use samples less than seven days old and at least eight distinct items per slot.");
+                        if ui.add(theme::secondary_btn("Reload equipped samples")).clicked() {
+                            let engine = self.current_engine();
+                            let tx = self.tx.clone();
+                            let ctx = ctx.clone();
+                            self.rt.spawn(async move {
+                                let message = match engine.reload_equipped_samples().await {
+                                    Ok(0) => "No equipped slots met the import requirements".to_string(),
+                                    Ok(count) => format!("Loaded {count} equipped samples from qualified slots"),
+                                    Err(error) => format!("Equipment reload failed: {error}"),
+                                };
+                                let _ = tx.send(AppEvent::Toast(message));
+                                ctx.request_repaint();
+                            });
                         }
                     });
                 });
@@ -4188,7 +4400,19 @@ impl OverlayApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary_btn("Save Settings")).clicked() {
-                            match self.config.save() {
+                            let saved = if self.manual_session.trim().is_empty() {
+                                self.config.save()
+                            } else {
+                                let sid = std::mem::take(&mut self.manual_session);
+                                let result = self.save_session(&sid);
+                                if result.is_ok() {
+                                    self.cancel_ggg_login();
+                                } else {
+                                    self.manual_session = sid;
+                                }
+                                result
+                            };
+                            match saved {
                                 Ok(()) => {
                                     self.rebuild_engine_with_config();
                                     self.settings_msg = Some("Settings saved.".to_string());
@@ -4263,7 +4487,14 @@ impl OverlayApp {
     fn render_footer_bar(&mut self, ctx: &egui::Context) {
         let (s_status, f_status) = self.current_engine().rate_limit_status();
         let (pill_txt, pill_col, need_tick) = match (s_status, f_status) {
-            (RateLimitStatus::RateLimited { retry_after_secs: a }, RateLimitStatus::RateLimited { retry_after_secs: b }) => (
+            (
+                RateLimitStatus::RateLimited {
+                    retry_after_secs: a,
+                },
+                RateLimitStatus::RateLimited {
+                    retry_after_secs: b,
+                },
+            ) => (
                 format!("Rate Limited ({}s)", a.max(b)),
                 theme::STATUS_BAD,
                 true,
@@ -4274,7 +4505,10 @@ impl OverlayApp {
                 theme::STATUS_BAD,
                 true,
             ),
-            (RateLimitStatus::Throttled { wait_secs: a }, RateLimitStatus::Throttled { wait_secs: b }) => (
+            (
+                RateLimitStatus::Throttled { wait_secs: a },
+                RateLimitStatus::Throttled { wait_secs: b },
+            ) => (
                 format!("Throttled (waiting {}s)", a.max(b)),
                 theme::STATUS_WARN,
                 true,
@@ -4292,7 +4526,10 @@ impl OverlayApp {
         }
 
         let fmt_tok = |st: RateLimitStatus| match st {
-            RateLimitStatus::Ready { spare_tokens, max_tokens } => {
+            RateLimitStatus::Ready {
+                spare_tokens,
+                max_tokens,
+            } => {
                 format!("{}/{} safe tokens", spare_tokens, max_tokens)
             }
             RateLimitStatus::Throttled { wait_secs } => format!("waiting {}s", wait_secs),
@@ -4498,8 +4735,14 @@ fn draw_close_button(ui: &mut egui::Ui) -> egui::Response {
         let c = rect.center();
         let d = 3.8_f32;
         let st = Stroke::new(1.4_f32, col);
-        p.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], st);
-        p.line_segment([egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)], st);
+        p.line_segment(
+            [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+            st,
+        );
+        p.line_segment(
+            [egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)],
+            st,
+        );
     }
     resp
 }
@@ -4624,17 +4867,28 @@ fn mod_family(tpl: &str) -> &'static str {
         "mana"
     } else if tpl.contains("energy shield") {
         "es"
-    } else if tpl.contains("to armour") || tpl.contains("to evasion rating") || tpl.contains("increased armour") || tpl.contains("increased evasion") {
+    } else if tpl.contains("to armour")
+        || tpl.contains("to evasion rating")
+        || tpl.contains("increased armour")
+        || tpl.contains("increased evasion")
+    {
         "armour_ev"
     } else if tpl.contains("damage to attacks") {
         "flat_atk"
     } else if tpl.starts_with("adds ") {
         "flat_dmg"
-    } else if tpl.contains("movement speed") || tpl.contains("attack speed") || tpl.contains("cast speed") {
+    } else if tpl.contains("movement speed")
+        || tpl.contains("attack speed")
+        || tpl.contains("cast speed")
+    {
         "speed"
     } else if tpl.contains("critical") {
         "crit"
-    } else if tpl.contains("to strength") || tpl.contains("to dexterity") || tpl.contains("to intelligence") || tpl.contains("to all attributes") {
+    } else if tpl.contains("to strength")
+        || tpl.contains("to dexterity")
+        || tpl.contains("to intelligence")
+        || tpl.contains("to all attributes")
+    {
         "attr"
     } else if tpl.contains("to level of ") {
         "skills"
@@ -4927,7 +5181,11 @@ fn render_compare_columns(
                     );
                 }
                 if let Some(dps) = s.dps {
-                    let u_dps = user.weapon_props.as_ref().and_then(|w| w.dps()).unwrap_or(0.0);
+                    let u_dps = user
+                        .weapon_props
+                        .as_ref()
+                        .and_then(|w| w.dps())
+                        .unwrap_or(0.0);
                     let diff = dps - u_dps;
                     let dc = if diff > 0.5 {
                         theme::STATUS_GOOD
@@ -4950,20 +5208,27 @@ fn render_compare_columns(
                 }
                 let mut def_parts = Vec::new();
                 if let Some(v) = s.ar {
-                    let d = v - user.armour_props.as_ref().and_then(|a| a.armour).unwrap_or(0.0);
+                    let d = v - user
+                        .armour_props
+                        .as_ref()
+                        .and_then(|a| a.armour)
+                        .unwrap_or(0.0);
                     def_parts.push(format!("AR {:.0} ({:+.0})", v, d));
                 }
                 if let Some(v) = s.ev {
-                    let d = v - user.armour_props.as_ref().and_then(|a| a.evasion).unwrap_or(0.0);
+                    let d = v - user
+                        .armour_props
+                        .as_ref()
+                        .and_then(|a| a.evasion)
+                        .unwrap_or(0.0);
                     def_parts.push(format!("EV {:.0} ({:+.0})", v, d));
                 }
                 if let Some(v) = s.es {
-                    let d = v
-                        - user
-                            .armour_props
-                            .as_ref()
-                            .and_then(|a| a.energy_shield)
-                            .unwrap_or(0.0);
+                    let d = v - user
+                        .armour_props
+                        .as_ref()
+                        .and_then(|a| a.energy_shield)
+                        .unwrap_or(0.0);
                     def_parts.push(format!("ES {:.0} ({:+.0})", v, d));
                 }
                 if !def_parts.is_empty() {
@@ -4987,18 +5252,34 @@ fn render_compare_columns(
     for m in &user.mods {
         match m.kind {
             poe2_price_core::ModKind::Implicit => {
-                left_top.push(mk_compare_mod(m.text.replace('\n', " / "), theme::TEXT_SECONDARY, None));
+                left_top.push(mk_compare_mod(
+                    m.text.replace('\n', " / "),
+                    theme::TEXT_SECONDARY,
+                    None,
+                ));
             }
             poe2_price_core::ModKind::Enchant => {
-                left_top.push(mk_compare_mod(m.text.replace('\n', " / "), theme::GOLD, None));
+                left_top.push(mk_compare_mod(
+                    m.text.replace('\n', " / "),
+                    theme::GOLD,
+                    None,
+                ));
             }
             poe2_price_core::ModKind::Rune => {
-                left_top.push(mk_compare_mod(m.text.replace('\n', " / "), Color32::from_rgb(138, 198, 224), None));
+                left_top.push(mk_compare_mod(
+                    m.text.replace('\n', " / "),
+                    Color32::from_rgb(138, 198, 224),
+                    None,
+                ));
             }
             _ => {
                 let tag = m.affix_tier_tag();
                 for line in m.text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    left_body.push(mk_compare_mod(line.to_string(), theme::TEXT_PRIMARY, tag.clone()));
+                    left_body.push(mk_compare_mod(
+                        line.to_string(),
+                        theme::TEXT_PRIMARY,
+                        tag.clone(),
+                    ));
                 }
             }
         }
@@ -5016,7 +5297,11 @@ fn render_compare_columns(
         right_top.push(mk_compare_mod(m.clone(), theme::GOLD, None));
     }
     for m in &s.rune_mods {
-        right_top.push(mk_compare_mod(m.clone(), Color32::from_rgb(138, 198, 224), None));
+        right_top.push(mk_compare_mod(
+            m.clone(),
+            Color32::from_rgb(138, 198, 224),
+            None,
+        ));
     }
     for (i, m) in s.fractured_mods.iter().enumerate() {
         let tag = s.fractured_tiers.get(i).cloned().flatten();
@@ -5111,11 +5396,7 @@ fn render_compare_columns(
                                     } else {
                                         None
                                     };
-                                    let r_col = if *exact {
-                                        theme::TEXT_PRIMARY
-                                    } else {
-                                        r.color
-                                    };
+                                    let r_col = if *exact { theme::TEXT_PRIMARY } else { r.color };
                                     let tag_w = match r.affix_tag.as_deref() {
                                         Some(t) if t.len() > 3 => 46.0,
                                         Some(_) => 26.0,
@@ -5227,9 +5508,7 @@ fn kpi_mini_tile(
                 )
                 .wrap(),
             );
-            ui.add(
-                egui::Label::new(RichText::new(value).size(14.0).strong().color(fg)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(value).size(14.0).strong().color(fg)).wrap());
         })
         .response;
     if let Some(tip) = tooltip {
@@ -5343,14 +5622,20 @@ fn group_display_listings(listings: &[Listing]) -> Vec<(usize, usize)> {
             continue;
         }
         let out_len = out.len();
-        if let Some(entry) = out.iter_mut().enumerate().find(|(pos, (other_idx, _))| {
-            let o = &listings[*other_idx];
-            let same_acct = o.buyout_kind != BuyoutKind::InstantBuyout
-                && o.account.trim().eq_ignore_ascii_case(acct);
-            let exact_same = o.currency == l.currency && (o.price_amount - l.price_amount).abs() < 1e-6;
-            let adjacent_ladder = out_len.saturating_sub(*pos) <= 2;
-            same_acct && (exact_same || adjacent_ladder)
-        }).map(|(_, e)| e) {
+        if let Some(entry) = out
+            .iter_mut()
+            .enumerate()
+            .find(|(pos, (other_idx, _))| {
+                let o = &listings[*other_idx];
+                let same_acct = o.buyout_kind != BuyoutKind::InstantBuyout
+                    && o.account.trim().eq_ignore_ascii_case(acct);
+                let exact_same =
+                    o.currency == l.currency && (o.price_amount - l.price_amount).abs() < 1e-6;
+                let adjacent_ladder = out_len.saturating_sub(*pos) <= 2;
+                same_acct && (exact_same || adjacent_ladder)
+            })
+            .map(|(_, e)| e)
+        {
             entry.1 += 1;
         } else {
             out.push((idx, 1));
@@ -5374,20 +5659,44 @@ mod tests {
     #[test]
     fn align_compare_mods_pairs_exact_and_family_mods() {
         let left = vec![
-            mk_compare_mod("Adds 10 to 17 Physical Damage to Attacks".into(), theme::TEXT_PRIMARY, None),
+            mk_compare_mod(
+                "Adds 10 to 17 Physical Damage to Attacks".into(),
+                theme::TEXT_PRIMARY,
+                None,
+            ),
             mk_compare_mod("+133 to maximum Life".into(), theme::TEXT_PRIMARY, None),
-            mk_compare_mod("Adds 2 to 3 Fire damage to Attacks".into(), theme::TEXT_PRIMARY, None),
+            mk_compare_mod(
+                "Adds 2 to 3 Fire damage to Attacks".into(),
+                theme::TEXT_PRIMARY,
+                None,
+            ),
             mk_compare_mod("+40% to Cold Resistance".into(), theme::TEXT_PRIMARY, None),
             mk_compare_mod("+32% to Fire Resistance".into(), theme::TEXT_PRIMARY, None),
             mk_compare_mod("15% increased Cast Speed".into(), theme::TEXT_PRIMARY, None),
         ];
         let right = vec![
-            mk_compare_mod("Adds 7 to 17 Physical Damage to Attacks".into(), theme::TEXT_SECONDARY, None),
+            mk_compare_mod(
+                "Adds 7 to 17 Physical Damage to Attacks".into(),
+                theme::TEXT_SECONDARY,
+                None,
+            ),
             mk_compare_mod("+149 to Evasion Rating".into(), theme::TEXT_SECONDARY, None),
             mk_compare_mod("+139 to maximum Life".into(), theme::TEXT_SECONDARY, None),
-            mk_compare_mod("16% increased Cast Speed".into(), theme::TEXT_SECONDARY, None),
-            mk_compare_mod("+38% to Fire Resistance".into(), theme::TEXT_SECONDARY, None),
-            mk_compare_mod("+31% to Lightning Resistance".into(), theme::TEXT_SECONDARY, None),
+            mk_compare_mod(
+                "16% increased Cast Speed".into(),
+                theme::TEXT_SECONDARY,
+                None,
+            ),
+            mk_compare_mod(
+                "+38% to Fire Resistance".into(),
+                theme::TEXT_SECONDARY,
+                None,
+            ),
+            mk_compare_mod(
+                "+31% to Lightning Resistance".into(),
+                theme::TEXT_SECONDARY,
+                None,
+            ),
         ];
         let rows = align_compare_mods(left, right);
         let find_left = |needle: &str| {
@@ -5399,7 +5708,11 @@ mod tests {
         let (l_phys, r_phys, ex_phys) = find_left("Physical Damage");
         assert!(*ex_phys);
         assert!(r_phys.as_ref().unwrap().text.contains("7 to 17"));
-        assert!((r_phys.as_ref().unwrap().val.unwrap() - l_phys.as_ref().unwrap().val.unwrap() + 1.5).abs() < 1e-6);
+        assert!(
+            (r_phys.as_ref().unwrap().val.unwrap() - l_phys.as_ref().unwrap().val.unwrap() + 1.5)
+                .abs()
+                < 1e-6
+        );
 
         assert!(find_left("maximum Life").2);
         assert!(find_left("Cast Speed").2);
@@ -5407,12 +5720,19 @@ mod tests {
 
         let (_, r_cold, ex_cold) = find_left("Cold Resistance");
         assert!(!ex_cold);
-        assert!(r_cold.as_ref().unwrap().text.contains("Lightning Resistance"));
+        assert!(r_cold
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Lightning Resistance"));
 
         assert!(find_left("Fire damage to Attacks").1.is_none());
         let ev_row = rows
             .iter()
-            .find(|(_, r, _)| r.as_ref().is_some_and(|m| m.text.contains("Evasion Rating")))
+            .find(|(_, r, _)| {
+                r.as_ref()
+                    .is_some_and(|m| m.text.contains("Evasion Rating"))
+            })
             .unwrap();
         assert!(ev_row.0.is_none());
     }
@@ -5442,6 +5762,7 @@ mod tests {
                 ar: None,
                 ev: None,
                 es: None,
+                spirit: None,
                 icon: None,
                 quality: None,
                 sockets: 0,

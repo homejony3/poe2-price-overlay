@@ -3,7 +3,7 @@
   <Product Id="*"
            Name="PoE2 Price Overlay"
            Language="1033"
-           Version="0.1.10"
+           Version="$(var.AppVersion)"
            Manufacturer="homejony3"
            UpgradeCode="6F7B6C89-3B74-4A72-9C7C-34B05D1D91A1">
     <Package InstallerVersion="500"
@@ -34,7 +34,7 @@
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E001" Win64="yes">
         <File Id="PoE2PriceOverlayExe"
-              Source="..\target\release\poe2-price-overlay.exe" />
+              Source="$(var.PayloadPath)" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RegistryValue Root="HKCU"
                        Key="Software\homejony3\PoE2 Price Overlay"
@@ -49,6 +49,24 @@
         <RegistryValue Root="HKCU"
                        Key="Software\homejony3\PoE2 Price Overlay"
                        Name="readme"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E005" Win64="yes">
+        <File Id="ProjectLicense" Source="..\LICENSE" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="license"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="NoticeFile" Guid="B3E95C2B-5F31-41F5-8C6E-6D2730B6E006" Win64="yes">
+        <File Id="ThirdPartyNotices" Source="$(var.NoticePath)" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\homejony3\PoE2 Price Overlay"
+                       Name="third_party_notices"
                        Type="integer"
                        Value="1"
                        KeyPath="yes" />
